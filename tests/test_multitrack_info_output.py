@@ -42,6 +42,12 @@ class _CustomType(_PortType):
     pass
 
 
+class _MultiType:
+    @staticmethod
+    def Input(port, types):
+        return port
+
+
 class _NodeOutput:
     def __init__(self, *values, **kwargs):
         self.values = values
@@ -182,6 +188,7 @@ def _load_basic_module():
         LatentUpscaleModel=_PortType,
         Mask=_PortType,
         Model=_PortType,
+        MultiType=_MultiType,
         NodeOutput=_NodeOutput,
         Schema=_Schema,
         String=_PortType,
@@ -222,6 +229,7 @@ def _load_basic_module():
     nodes_package.__path__ = []
     utils_module = types.ModuleType("easy_media.utils")
     utils_module.__path__ = []
+    utils_module.unload_comfyui_models = lambda: None
     utils_module.FFMPEG_RESIZE_METHODS = frozenset({
         "stretch", "resize", "pad", "pad (white)", "crop",
     })
@@ -296,6 +304,8 @@ def _load_basic_module():
     utils_module.video_frame_data_uris = lambda values, **kwargs: []
     utils_module.LLAMACPP_MODEL = "llama.cpp (local)"
     utils_module.MINIMAX_MODEL = "h3-context-ir (MiniMax official)"
+    utils_module.OPENAI_COMPATIBLE_MODEL = "openai_compatible (local)"
+    utils_module.OPENAI_LOCAL_DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
     utils_module.PROMPT_ENHANCER_MODELS = [
         utils_module.MINIMAX_MODEL,
         "doubao (Volcengine)",
@@ -303,6 +313,7 @@ def _load_basic_module():
         "doubao (RunningHub)",
         "glm (RunningHub)",
         utils_module.LLAMACPP_MODEL,
+        utils_module.OPENAI_COMPATIBLE_MODEL,
     ]
     utils_module.PROMPT_ENHANCER_MAX_TOKENS = {
         "doubao (Volcengine)": (4096, 131072),
@@ -4900,6 +4911,16 @@ def test_multitrack_prompt_enhancer_schema_exposes_requested_inputs_and_outputs(
         value_name = "max_size" if model_name == module.LLAMACPP_MODEL else "max_tokens"
         assert child_inputs[value_name].kwargs["default"] == default
         assert child_inputs[value_name].kwargs["max"] == maximum
+    strata_inputs = {port.name: port for port in model_options[module.OPENAI_COMPATIBLE_MODEL]}
+    assert set(strata_inputs) == {
+        "apikey", "base_url", "model_name", "force_unload", "reasoning_effort", "temperature", "max_tokens",
+    }
+    assert strata_inputs["max_tokens"].kwargs["default"] == ""
+    assert strata_inputs["base_url"].kwargs["default"] == ""
+    assert strata_inputs["model_name"].kwargs["default"] == ""
+    assert strata_inputs["reasoning_effort"].kwargs["default"] == "high"
+    assert strata_inputs["force_unload"].kwargs["default"] is False
+    assert "without sending max_tokens" in strata_inputs["max_tokens"].kwargs["tooltip"]
     assert all(input_port.kwargs.get("tooltip") for input_port in schema.inputs)
     assert all(output_port.kwargs.get("tooltip") for output_port in schema.outputs)
     assert [output.name for output in schema.outputs] == [
@@ -5202,6 +5223,7 @@ def test_multitrack_prompt_enhance_to_project_has_chinese_localization():
     assert "媒体" in translation["description"]
     assert "纯文本" not in json.dumps(translation, ensure_ascii=False)
     assert set(translation["inputs"]) == {
+        "base_url", "model_name", "force_unload", "reasoning_effort", "temperature",
         "tracks_info",
         "llama_model",
         "model",
@@ -5247,6 +5269,130 @@ def test_multitrack_prompt_enhancer_returns_user_prompt_unchanged_when_disabled(
 
     assert output.values == ("Keep this prompt unchanged", "", "")
     assert output.expand is None
+
+
+@pytest.mark.parametrize(("output_limit", "expected_limit"), [(8192, 8192), ("", None)])
+@pytest.mark.parametrize("base_url", ["", "http://host:8080/v1"])
+def test_multitrack_strata_project_forwards_options_and_writes_final_prompts(monkeypatch, output_limit, expected_limit, base_url):
+    module = _load_basic_module()
+    calls = []
+    events = []
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: events.append("comfy_cleanup"))
+
+    class FakeClient:
+        def __init__(self, model, api_key, **kwargs):
+            calls.append((model, api_key, kwargs))
+
+        def enhance(self, **kwargs):
+            events.append("strata_request")
+            assert kwargs["max_tokens"] == expected_limit
+            return types.SimpleNamespace(prompt=f"enhanced-{len(calls)}", task_id="", file_ids="")
+
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    info = {
+        "frame_rate": 24, "format": "MiniMax", "media": {},
+        "tracks": [{"type": "task", "segments": [
+            {"start_frame": 0, "end_frame": 120, "content": {"user_prompt": "first"}},
+            {"start_frame": 120, "end_frame": 240, "content": {"user_prompt": "second"}},
+        ]}],
+    }
+    options = {
+        "model": [module.OPENAI_COMPATIBLE_MODEL], "base_url": [base_url], "model_name": ["qwen-local"],
+        "apikey": ["local-key"], "force_unload": [False],
+        "reasoning_effort": ["low"], "temperature": [0.4], "max_tokens": [output_limit],
+    }
+    updated, prompts = module.MultiTrackPromptEnhanceToProject.execute(
+        tracks_info=[info], model=[options], seed=[42],
+    ).values
+    assert prompts == ["enhanced-1", "enhanced-2"]
+    assert [item["content"]["user_prompt"] for item in updated["tracks"][0]["segments"]] == prompts
+    assert info["tracks"][0]["segments"][0]["content"]["user_prompt"] == "first"
+    expected_options = {key: value[0] for key, value in options.items() if key not in {"model", "apikey", "max_tokens"}}
+    expected_options["timeout"] = 600.0
+    assert calls == [(module.OPENAI_COMPATIBLE_MODEL, "local-key", expected_options)] * 2
+    assert events == ["comfy_cleanup", "strata_request"] * 2
+
+
+@pytest.mark.parametrize("force_unload", [False, True])
+@pytest.mark.parametrize(("output_limit", "expected_limit"), [
+    (None, None), ("", None), ("  ", None), ([""], None),
+    ("32768", 32768), ([32768], 32768), (131072, 131072),
+])
+def test_multitrack_strata_cleans_comfyui_before_request(monkeypatch, force_unload, output_limit, expected_limit):
+    module = _load_basic_module()
+    events = []
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: events.append("comfy_cleanup"))
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            assert _kwargs["base_url"] == ""
+
+        def enhance(self, **kwargs):
+            events.append("strata_request")
+            assert kwargs["max_tokens"] == expected_limit
+            return types.SimpleNamespace(prompt="enhanced", task_id="", file_ids="")
+
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    output = module.MultiTrackPromptEnhancer.execute(
+        system_prompt=["System"], user_prompt=["User"],
+        model=[{"model": module.OPENAI_COMPATIBLE_MODEL, "force_unload": force_unload, "max_tokens": output_limit}],
+    )
+    assert output.values == ("enhanced", "", "")
+    assert events == ["comfy_cleanup", "strata_request"]
+
+
+@pytest.mark.parametrize("output_limit", ["invalid", "32768.5", "0", "-1"])
+def test_multitrack_strata_rejects_invalid_output_limits_before_inference(monkeypatch, output_limit):
+    module = _load_basic_module()
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: pytest.fail("Invalid request must not unload models"))
+    monkeypatch.setattr(module, "PromptEnhancerClient", lambda *_args, **_kwargs: pytest.fail("Invalid request must not create a client"))
+    with pytest.raises(RuntimeError, match="Prompt enhancement failed"):
+        module.MultiTrackPromptEnhancer.execute(
+            system_prompt=["System"], user_prompt=["User"],
+            model=[{"model": module.OPENAI_COMPATIBLE_MODEL, "max_tokens": output_limit}],
+        )
+
+
+def test_multitrack_strata_stops_before_request_when_comfyui_cleanup_fails(monkeypatch):
+    module = _load_basic_module()
+
+    def fail_cleanup():
+        raise RuntimeError("Failed to release ComfyUI model memory")
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def enhance(self, **kwargs):
+            pytest.fail("Strata must not be requested after cleanup failure")
+
+    monkeypatch.setattr(module, "unload_comfyui_models", fail_cleanup)
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    with pytest.raises(RuntimeError, match="Failed to release ComfyUI model memory"):
+        module.MultiTrackPromptEnhancer.execute(
+            system_prompt=["System"], user_prompt=["User"],
+            model=[{"model": module.OPENAI_COMPATIBLE_MODEL}],
+        )
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_multitrack_cloud_or_disabled_enhancer_keeps_comfyui_models(monkeypatch, enabled):
+    module = _load_basic_module()
+    monkeypatch.setattr(module, "unload_comfyui_models", lambda: pytest.fail("Unexpected model cleanup"))
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            assert enabled
+
+        def enhance(self, **kwargs):
+            return types.SimpleNamespace(prompt="enhanced", task_id="", file_ids="")
+
+    monkeypatch.setattr(module, "PromptEnhancerClient", FakeClient)
+    output = module.MultiTrackPromptEnhancer.execute(
+        system_prompt=["System"], user_prompt=["User"], enabled=[enabled],
+        model=[{"model": module.PROMPT_ENHANCER_MODELS[1] if enabled else module.OPENAI_COMPATIBLE_MODEL}],
+    )
+    assert output.values == ("enhanced" if enabled else "User", "", "")
 
 
 def test_multitrack_prompt_enhance_to_project_resolves_deferred_reference_video(
@@ -5623,6 +5769,7 @@ def test_multitrack_prompt_enhancer_has_complete_chinese_localization():
     translation = node_defs["easy multiTrackPromptEnhancer"]
 
     assert set(translation["inputs"]) == {
+        "base_url", "model_name", "force_unload", "reasoning_effort", "temperature",
         "system_prompt",
         "user_prompt",
         "type",
