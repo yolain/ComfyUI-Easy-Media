@@ -47,7 +47,28 @@ git clone https://github.com/yolain/ComfyUI-Easy-Media.git
 
 ## ✨ 核心功能
 
-### 🎞️ (新)多轨项目流水线 MultiTrack Project Pipeline
+<a id="face-beauty"></a>
+
+### 🪄 (New) 面部美化 Face Beauty
+
+![faceBeautify](https://github.com/user-attachments/assets/fd448328-b604-4b61-9fb0-afe50f86c62a)
+
+位于 `EasyUse/Image` 分类，支持面部、比例、眼睛、鼻子、眉毛和嘴巴重塑，以及肤质与妆容调节。
+
+- **`easy faceBeautify`**：选图或连接 IMAGE，通过滑块实时预览，并对比处理前后的效果。
+- **`easy faceBeautifyStatic`**：原生数值控件，唇色与腮红使用十六进制颜色；需将 IMAGE 输出接到预览或保存节点执行。
+
+两个节点均输出处理后的 IMAGE 和 `preset_json`。将 JSON 接入静态版的可选 `preset` 插槽，即可复用调节设置处理其他图片。
+
+在 ComfyUI 的 Python 环境安装可选依赖并重启，首次使用时会自动下载 Face Landmarker 模型：
+
+```bash
+python -m pip install 'mediapipe>=0.10.20,<0.11'
+```
+
+每张图片处理一张人脸，未检测到人脸时保留原图。IMAGE 批次逐帧处理并保留输入分辨率，编辑器预览第一帧；视频处理暂不支持时序稳定。
+
+### 🎞️ 多轨项目流水线 MultiTrack Project Pipeline
 
 ![pipeline](https://github.com/user-attachments/assets/0170ae6f-149e-41ba-9bdf-03ec31b0625e)
 
@@ -122,6 +143,12 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 - 选中任务片段可设置图片、任务类型、用户提示词/系统提示词（根据任务类型会有默认值也可以自行编写）
 - 在 `多轨信息输出` 节点将输出视频的宽高尺寸、视频总帧数、帧率、任务数量
 - 在 `多轨任务输出` 节点将输出对应片段任务的 用户提示词&系统提示词，用户可自行抉择是否外接LLM节点以进行提示词扩写或结合片段中图像进行反推
+
+#### MiniMax H3 参考模组（RefMod）
+
+安装 `ComfyUI-MiniMaxH3Mod`，将 `.safetensors` 模组放入 `ComfyUI/models/refmods/`。通过 **添加模组** 为每个任务片段添加最多 8 个模组，参考图像单独计数。将同名缩略图放在模组文件旁，即可在用户提示词的 `@` 引用菜单中预览和选择。
+
+多轨项目会自动应用模组。自定义工作流可将多轨任务输出的 `mods` 接到 `MiniMaxH3RefModApply`。**媒体列表转 H3 RefMod 引用** 和 **保存 H3 RefMods 与缩略图** 节点可用于准备创建模组所需的素材，以及保存模组和可选的缩略图。
 
 <a id="multitrack-lazy-loading"></a>
 
@@ -537,6 +564,7 @@ bun run build:release
 - [H3 Motion Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context)
 - [Drift Control for H3 motion context](https://github.com/ethanfel/ComfyUI-MiniMaxH3-Context-Loop)
 - [MiniMax H3 Latent Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler)
+- [ComfyUI-MiniMaxH3Mod](https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod)
 - [SelfLift for H3 Sampling](https://github.com/facok/comfyui-SelfLift)
 - [Nvidia-RTX-VSR for video](https://github.com/glarsson/fast-rtxvsr)
 

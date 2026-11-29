@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import folder_paths
 import nodes as comfy_nodes
@@ -43,10 +43,19 @@ from ..utils.project_memory import (
     SEGMENT_META,
     install_project_memory_cleanup,
 )
+from ..utils.refmods import (
+    REFMOD_OUTPUT_INDEX,
+    RefModLoadCache,
+    task_refmod_names,
+    track_refmod_fingerprint,
+)
 from ..utils.multitrack import (
     MULTITRACK_RUNTIME_CACHE_KEY,
     multitrack_runtime_cache,
 )
+
+if TYPE_CHECKING:
+    from comfy_api.latest import Input
 
 
 TYPE_FAST_MODEL_LOADER = io.Custom(io_type="FAST_MODEL_LOADER")
@@ -109,6 +118,20 @@ def _require_minimax_h3_model(model: Any) -> None:
 def _h3_node_mapping(node_id: str) -> Any | None:
     mappings = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {})
     return mappings.get(node_id) if isinstance(mappings, dict) else None
+
+
+def _h3_project_preview_vae(loader: dict[str, Any]) -> Any:
+    preview_vae = loader.get("preview_vae")
+    if preview_vae is not None:
+        return preview_vae
+    params = loader.get("params")
+    filename = params.get("preview_vae_name") if isinstance(params, dict) else None
+    if not isinstance(filename, str) or filename.lower() in ("", "none"):
+        return None
+
+    from ..utils.sampling_preview import load_kj_tiny_preview_vae
+
+    return load_kj_tiny_preview_vae(filename, _h3_node_mapping("ModelPreviewOverrideKJ"))
 
 
 def _h3_required_node_defaults(node_id: str) -> dict[str, Any]:
@@ -273,6 +296,7 @@ def _timed_h3_project_graph(
         "VAEEncodeAudio",
         "VAEDecode",
         "VAEDecodeAudio",
+        "MiniMaxH3RefModApply",
     }
     persistent_media_types = {
         "easy h3ProjectStaticPrepare",
@@ -463,7 +487,7 @@ class EasyH3SamplingPreviewSampler(io.ComfyNode):
         return io.Schema(
             node_id="easy h3SamplingPreviewSampler",
             display_name="H3 Sampling Preview Sampler",
-            category="EasyUse/H3/dev",
+            category="EasyUse/Minimax/dev",
             inputs=[
                 io.Noise.Input("noise"),
                 io.Guider.Input("guider"),
@@ -619,7 +643,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
         return io.Schema(
             node_id="easy h3ProjectStaticPrepare",
             display_name="H3 Project Static Prepare",
-            category="EasyUse/H3/dev",
+            category="EasyUse/Minimax/dev",
             is_dev_only=True,
             enable_expand=True,
             inputs=[
@@ -646,6 +670,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                 io.Boolean.Input("run_second_pass", default=False, optional=True),
                 io.Boolean.Input("has_context_second_pass", default=False, optional=True),
                 io.Boolean.Input("turbo_hint", default=False, optional=True),
+                io.AnyType.Input("refmod_context", optional=True),
             ],
             outputs=[
                 TYPE_H3_PROJECT_STATIC_DATA.Output("PROJECT_STATIC"),
@@ -682,6 +707,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
         run_second_pass: bool = False,
         has_context_second_pass: bool = False,
         turbo_hint: bool = False,
+        refmod_context: dict[str, Any] | None = None,
     ) -> io.NodeOutput:
         del previous
         try:
@@ -711,6 +737,8 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                         **project_static.get("_cache_status", {}),
                         "segment_media": "restored from cache",
                     }
+                    if refmod_context is not None:
+                        cached_task_info = {**cached_task_info, "_refmod_context": refmod_context}
                     return io.NodeOutput(
                         project_static,
                         cached_task_info,
@@ -743,6 +771,8 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                         task_info,
                         task_locked_audio,
                     )
+                if refmod_context is not None:
+                    task_info = {**task_info, "_refmod_context": refmod_context}
                 return io.NodeOutput(
                     project_static, task_info, None, None, None, None, None,
                     None, task_locked_audio,
@@ -801,7 +831,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
             if not isinstance(loader, dict):
                 raise TypeError("model_loader must contain a FAST_MODEL_LOADER dictionary")
             model, clip, vae = loader.get("model"), loader.get("clip"), loader.get("vae")
-            audio_vae, preview_vae = loader.get("audio_vae"), loader.get("preview_vae")
+            audio_vae, preview_vae = loader.get("audio_vae"), _h3_project_preview_vae(loader)
             missing = [name for name, value in (("model", model), ("clip", clip),
                        ("vae", vae), ("audio_vae", audio_vae)) if value is None]
             if missing:
@@ -1035,6 +1065,16 @@ class EasyMultiTrackProject(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(
+        cls,
+        tracks_info: list | tuple | dict | str | None = None,
+        **kwargs: Any,
+    ) -> tuple[Any, ...]:
+        if _first_input(tracks_info) is None:
+            return ()
+        return track_refmod_fingerprint(parse_tracks_info(tracks_info))
+
+    @classmethod
     def execute(cls, **kwargs: Any) -> io.NodeOutput:
         node_name = "MultiTrack Project"
         progress_total = 100
@@ -1059,12 +1099,16 @@ class EasyMultiTrackProject(io.ComfyNode):
         clip = None if uses_linked_prepare else selected_model_loader.get("clip")
         vae = None if uses_linked_prepare else selected_model_loader.get("vae")
         audio_vae = None if uses_linked_prepare else selected_model_loader.get("audio_vae")
-        preview_vae = None if uses_linked_prepare else selected_model_loader.get("preview_vae")
         preview_node_id = str(
             _first_input(
                 getattr(getattr(cls, "hidden", None), "unique_id", None),
                 "",
             )
+        )
+        preview_vae = (
+            _h3_project_preview_vae(selected_model_loader)
+            if not uses_linked_prepare and preview_node_id
+            else None
         )
         has_sampling_preview = bool(preview_node_id) and (uses_linked_prepare or preview_vae is not None)
         missing_components = [] if uses_linked_prepare else [
@@ -1275,6 +1319,21 @@ class EasyMultiTrackProject(io.ComfyNode):
                     f"Resuming segment {first_selected_index} from its first-pass checkpoint",
                 )
 
+        if first_pass_only and has_second_pass:
+            selected_entries = selected_entries[:1]
+        segment_refmods = {
+            task_index: task_refmod_names(info, entry)
+            for task_index, entry in selected_entries
+        }
+        active_refmods = any(
+            segment_refmods[task_index]
+            for task_index, entry in selected_entries
+            if not is_passthrough and not h3_task_is_passthrough(entry)
+        )
+        if active_refmods and not _h3_node_mapping("MiniMaxH3RefModApply"):
+            raise RuntimeError("Install ComfyUI-MiniMaxH3Mod to apply multitrack RefMods.")
+        refmod_cache = RefModLoadCache() if active_refmods else None
+
         if project_save == "override" and segment_count == -1:
             clear_h3_project_segments_from(
                 safe_project_name,
@@ -1287,8 +1346,6 @@ class EasyMultiTrackProject(io.ComfyNode):
             )
             report_step(19)
 
-        if first_pass_only and has_second_pass:
-            selected_entries = selected_entries[:1]
         log_node_info(
             node_name,
             f"Found {len(all_entries)} segments; processing {len(selected_entries)}",
@@ -1419,6 +1476,15 @@ class EasyMultiTrackProject(io.ComfyNode):
             task = entry.get("task", {})
             content = task.get("content", {}) if isinstance(task, dict) else {}
             task_is_passthrough = is_passthrough or h3_task_is_passthrough(entry)
+            refmod_names = [] if task_is_passthrough else segment_refmods[task_index]
+            refmod_context = (
+                {
+                    "names": refmod_names,
+                    "cache": refmod_cache,
+                    "use_track_video": generation_mode == "reference",
+                }
+                if segment_refmods[task_index] else None
+            )
             locked_audio_track = h3_locked_audio_track(entry, info)
             locked_video_track = h3_locked_video_track(entry, info)
             has_task_locked_audio = locked_audio_track is not None
@@ -1450,6 +1516,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     task_index=task_index,
                     task_duration_frames=task_duration_frames, fps=fps,
                     generation_mode="reference" if task_is_passthrough else generation_mode,
+                    **({"refmod_context": refmod_context} if refmod_context is not None else {}),
                     **(
                         {"previous": previous_artifact}
                         if previous_artifact is not None
@@ -1478,6 +1545,8 @@ class EasyMultiTrackProject(io.ComfyNode):
                     task_shared_video if generation_mode == "reference" or task_is_passthrough else [],
                     task_entry=entry,
                 )
+                if refmod_context is not None:
+                    task_tracks_info["_refmod_context"] = refmod_context
                 task_output = graph.node(
                     "easy multiTrackTaskOutput", id=f"task_{task_index}",
                     tracks_info=task_tracks_info,
@@ -1622,6 +1691,13 @@ class EasyMultiTrackProject(io.ComfyNode):
                 latent=encoded_conditioning.out(1),
             )
             base_positive = second_pass_positive = conditioning.out(0)
+            if refmod_names:
+                base_positive = second_pass_positive = graph.node(
+                    "MiniMaxH3RefModApply",
+                    id=f"refmods_{task_index}",
+                    conditioning=base_positive,
+                    mods=task_output.out(REFMOD_OUTPUT_INDEX),
+                ).out(0)
             # Reference conditioning has no canvas-sized keyframes. Its text and
             # media embeddings can be shared by both sampling resolutions.
             if run_second_pass and generation_mode != "reference" and (
@@ -1638,6 +1714,13 @@ class EasyMultiTrackProject(io.ComfyNode):
                     id=f"second_pass_conditioning_{task_index}",
                     **second_inputs,
                 ).out(0)
+                if refmod_names:
+                    second_pass_positive = graph.node(
+                        "MiniMaxH3RefModApply",
+                        id=f"second_pass_refmods_{task_index}",
+                        conditioning=second_pass_positive,
+                        mods=task_output.out(REFMOD_OUTPUT_INDEX),
+                    ).out(0)
             initial_latent = conditioning.out(1)
             positive = base_positive
 
@@ -2364,3 +2447,104 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
             InputImpl.VideoFromFile(str(composed_path)),
             h3_project_filename_prefix(safe_name),
         )
+
+
+def _project_video_range_inputs() -> list[io.Input]:
+    return [
+        io.String.Input("project_name", default=""),
+        io.Int.Input("segment_start_number", default=1, min=1, max=0x7FFFFFFF, step=1),
+        io.Int.Input(
+            "segment_count", default=-1, min=-1, max=0x7FFFFFFF, step=1,
+            tooltip="Maximum segment range from the start number. Use -1 for all remaining segments.",
+        ),
+    ]
+
+
+class EasyGetVideosFromProject(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy getVideosFromProject",
+            display_name="Get Videos from Project",
+            category="EasyUse/MultiTrackEditor",
+            description="Output the active H3 project videos in segment order and pass through the project and segment range.",
+            inputs=_project_video_range_inputs(),
+            outputs=[
+                io.Video.Output("VIDEO", is_output_list=True),
+                io.String.Output("project_name"),
+                io.Int.Output("segment_start_number"),
+                io.Int.Output("segment_count"),
+            ],
+            not_idempotent=True,
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs: Any) -> float:
+        return float("nan")
+
+    @classmethod
+    def execute(cls, project_name: str, segment_start_number: int, segment_count: int) -> io.NodeOutput:
+        from ..utils.h3_project_video import load_h3_project_video_paths
+
+        paths = load_h3_project_video_paths(project_name, segment_start_number, segment_count)
+        videos = [InputImpl.VideoFromFile(str(path)) for path in paths]
+        return io.NodeOutput(videos, project_name, segment_start_number, segment_count)
+
+
+class EasySaveVideosToProject(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy saveProjectVideos",
+            display_name="Save Videos to Project",
+            category="EasyUse/MultiTrackEditor",
+            description="Save H3 project videos as new versions or overwrite the active versions.",
+            inputs=[
+                io.Video.Input("video", tooltip="One replacement video per segment, in project order."),
+                io.Latent.Input(
+                    "latent", optional=True,
+                    tooltip=(
+                        "H3 video or joint audiovisual latent per replacement video. "
+                        "A video latent reuses the saved H3 audio context."
+                    ),
+                ),
+                *_project_video_range_inputs(),
+                io.Combo.Input(
+                    "project_save", options=["new", "override"], default="new", optional=True,
+                    tooltip="Save a new version or overwrite the active version of each segment.",
+                ),
+            ],
+            outputs=[io.String.Output("project_name")],
+            is_input_list=True,
+            is_output_node=True,
+            not_idempotent=True,
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs: Any) -> float:
+        return float("nan")
+
+    @classmethod
+    def execute(
+        cls,
+        video: list[Input.Video],
+        project_name: list[str],
+        segment_start_number: list[int],
+        segment_count: list[int],
+        latent: list[dict[str, Any]] | None = None,
+        project_save: list[str] | None = None,
+    ) -> io.NodeOutput:
+        from ..utils.h3_project_video import save_h3_project_videos
+        from .minimax import _notify_multitrack_project_refresh
+
+        save_modes = ["new"] if project_save is None else project_save
+        if any(len(value) != 1 for value in (project_name, segment_start_number, segment_count, save_modes)):
+            raise ValueError("Save Videos to Project accepts one project, segment range, and save mode per run")
+        safe_name = safe_h3_project_name(project_name[0])
+        index = save_h3_project_videos(
+            safe_name, segment_start_number[0], segment_count[0], video,
+            project_save=save_modes[0], latents=latent,
+        )
+        # The combine widget reloads the whole project once the batch is published.
+        _notify_multitrack_project_refresh(safe_name, "after_save", index)
+        return io.NodeOutput(safe_name)

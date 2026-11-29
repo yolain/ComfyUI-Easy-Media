@@ -86,7 +86,7 @@ def _load_basic_module(monkeypatch):
     comfy_api.latest = latest
 
     utils = types.ModuleType("easy_media.utils")
-    utils.__path__ = []
+    utils.__path__ = [str(Path(__file__).resolve().parents[1] / "utils")]
     utils.unload_comfyui_models = lambda: None
     utils.FFMPEG_RESIZE_METHODS = frozenset()
     utils.audio_db_to_gain = lambda value: value
@@ -115,6 +115,7 @@ def _load_basic_module(monkeypatch):
     utils.multitrack_slot_media_types = lambda *args, **kwargs: set()
     utils.multitrack_task_images_with_shared = lambda images, shared: images
     utils.resize_video_with_ffmpeg = lambda *args, **kwargs: None
+    utils.render_single_video_segment_with_ffmpeg = lambda *args, **kwargs: None
     utils.resolve_video_path = lambda *args, **kwargs: None
     utils.silence = lambda *args, **kwargs: None
     utils.split_list_outputs = lambda values, output_count=10: (

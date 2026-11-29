@@ -45,7 +45,28 @@ By default, the Skill only generates JSON. When explicitly asked to run the work
 
 ## ✨ Features
 
-### 🎞️ (New) MultiTrack Project Pipeline
+<a id="face-beauty"></a>
+
+### 🪄 (New) Face Beauty
+
+![faceBeautify](https://github.com/user-attachments/assets/fd448328-b604-4b61-9fb0-afe50f86c62a)
+
+Portrait reshaping, skin retouching and makeup adjustments in `EasyUse/Image`, with controls for the face, proportions, eyes, nose, brows and mouth.
+
+- **`easy faceBeautify`**: select a portrait or connect an IMAGE, adjust sliders with live preview, and compare before/after results.
+- **`easy faceBeautifyStatic`**: native numeric controls with hexadecimal lip/blush colors. Connect its IMAGE output to a preview or save node to execute it.
+
+Both output the processed IMAGE and `preset_json`. Connect this JSON to the static node's optional `preset` input to reuse adjustments on another image.
+
+Install the optional dependency in ComfyUI's Python environment and restart ComfyUI; the Face Landmarker model downloads automatically on first use:
+
+```bash
+python -m pip install 'mediapipe>=0.10.20,<0.11'
+```
+
+One face per image; no detected face leaves the image unchanged. IMAGE batches process every frame at the input resolution, while the editor previews the first. Video processing has no temporal stabilization.
+
+### 🎞️ MultiTrack Project Pipeline
 
 ![pipeline](https://github.com/user-attachments/assets/0170ae6f-149e-41ba-9bdf-03ec31b0625e)
 
@@ -120,6 +141,12 @@ Connect `PROJECT_NAME` to the combine node to preview saved segments, choose a v
 - Selecting a task segment allows you to set image, task type, and user prompt / system prompt (defaults exist based on task type, or you can write your own)
 - The MultiTrack Info Output node outputs video dimensions, total frame count, frame rate, and task count
 - The MultiTrack Task Output node outputs user prompt & system prompt for corresponding segments; users can decide whether to connect LLM nodes for prompt expansion or use images in segments for reverse inference
+
+#### MiniMax H3 RefMods
+
+Install `ComfyUI-MiniMaxH3Mod` and place your `.safetensors` RefMods in `ComfyUI/models/refmods/`. Use **Add Mod** to add up to eight RefMods per task segment, with a separate limit for reference images. Put a thumbnail with the same base filename next to the model and use `@` in the user prompt to select the mod.
+
+MultiTrack Project applies RefMods automatically. For custom workflows, connect the `mods` output of MultiTrack Task Output to `MiniMaxH3RefModApply`. The **Media to H3 RefMod Refs** and **Save H3 RefMods** nodes help prepare media for RefMod creation and save mods with optional thumbnails.
 
 <a id="multitrack-lazy-loading"></a>
 
@@ -530,6 +557,7 @@ bun run build:release
 - [H3 Motion Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context)
 - [Drift Control for h3 motion context](https://github.com/ethanfel/ComfyUI-MiniMaxH3-Context-Loop)
 - [MiniMax H3 Latent Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler)
+- [ComfyUI-MiniMaxH3Mod](https://github.com/Luisacaotica/ComfyUI-MiniMaxH3Mod)
 - [SelfLift for H3 Sampling](https://github.com/facok/comfyui-SelfLift)
 - [Nvidia-RTX-VSR for video](https://github.com/glarsson/fast-rtxvsr)
 

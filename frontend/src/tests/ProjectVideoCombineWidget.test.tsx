@@ -95,6 +95,30 @@ beforeEach(() => {
 })
 
 describe('ProjectVideoCombineWidget', () => {
+  it('searches a long project list and selects a matching project', async () => {
+    const { props, api } = widgetProps()
+    const names = Array.from({ length: 80 }, (_, index) => `project-${index}`)
+    api.fetchApi.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => url === '/easy-media/projects'
+        ? { projects: names }
+        : { ...projectData, project_name: 'project-79' },
+    }))
+    render(<ProjectVideoCombineWidget {...props} />)
+    fireEvent.click(screen.getByRole('combobox', { name: 'Select project' }))
+    await screen.findByRole('option', { name: 'project-79' })
+    const search = screen.getByRole('textbox', { name: 'Search projects…' })
+    fireEvent.change(search, { target: { value: 'PROJECT-79' } })
+    expect(screen.getAllByRole('option')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('option', { name: 'project-79' }))
+    await waitFor(() => expect(api.fetchApi).toHaveBeenCalledWith('/easy-media/project?project_name=project-79'))
+    expect(screen.queryByRole('listbox')).toBeNull()
+    await act(async () => fireEvent.click(screen.getByRole('combobox', { name: 'Select project' })))
+    expect(screen.getByRole('textbox', { name: 'Search projects…' })).toHaveProperty('value', '')
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search projects…' }), { target: { value: 'missing' } })
+    expect(screen.getByText('No matching projects')).not.toBeNull()
+  })
+
   function renderComparison() {
     let animationFrame: FrameRequestCallback | undefined
     vi.stubGlobal('requestAnimationFrame', vi.fn((callback: FrameRequestCallback) => {
@@ -366,6 +390,44 @@ describe('ProjectVideoCombineWidget', () => {
       clips: [],
     }))
     await waitFor(() => expect(props.onChange).toHaveBeenCalledWith(refreshedData))
+  })
+
+  it('keeps refreshing the saved project when execution completes during the save refresh', async () => {
+    let refreshHandler: ((event: CustomEvent<unknown>) => void) | undefined
+    let successHandler: (() => void) | undefined
+    const refreshedData: ProjectData = {
+      ...projectData,
+      project_name: 'saved-project',
+      clips: [{
+        ...projectData.clips[0],
+        file_path: 'easy_media/projects/saved-project/video_0_2.mp4',
+        file_name: 'video_0_2.mp4',
+        media_revision: '1000000002',
+      }],
+    }
+    const { props, api } = widgetProps()
+    api.addCustomEventListener.mockImplementation((name: string, handler: (event: CustomEvent<unknown>) => void) => {
+      if (name === 'easy_multitrack_project_refresh') refreshHandler = handler
+    })
+    api.addEventListener.mockImplementation((name: string, handler: () => void) => {
+      if (name === 'execution_success') successHandler = handler
+    })
+    api.fetchApi.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => url.endsWith('saved-project') ? refreshedData : projectData,
+    }))
+
+    render(<ProjectVideoCombineWidget {...props} />)
+    await act(async () => {
+      refreshHandler?.(new CustomEvent('easy_multitrack_project_refresh', {
+        detail: { project_name: 'saved-project', phase: 'after_save', segment_index: 0 },
+      }))
+      successHandler?.()
+    })
+
+    expect(api.fetchApi).toHaveBeenCalledWith('/easy-media/project?project_name=saved-project')
+    expect(api.fetchApi).not.toHaveBeenCalledWith('/easy-media/project?project_name=demo')
+    expect(props.onChange).toHaveBeenLastCalledWith(refreshedData)
   })
 
   it('does not queue manual combine while ComfyUI has queued work', async () => {
