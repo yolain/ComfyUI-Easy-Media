@@ -1,26 +1,26 @@
-# MultiTrack 数据与编排规则
+# MultiTrack Data and Arrangement Rules
 
-本参考用于创建或调整 `easy multiTrackEditor` 的 TRACK_DATA。当前项目的前端类型定义位于 `frontend/src/types/multitrack.ts`，实际执行逻辑位于 `nodes/basic.py`。
+This reference is for creating or adjusting TRACK_DATA for `easy multiTrackEditor`. The frontend type definitions are in `frontend/src/types/multitrack.ts`, and the execution logic is in `nodes/basic.py`.
 
-## 动态分辨率
+## Dynamic resolution
 
-`resolution` 是 `easy multiTrackEditor` 的 DynamicCombo widget。它不属于 TRACK_DATA；修改时必须按所选模式重建对应的子 widget，并同步工作流已有的 `widgets_values_named`。使用 `patch_workflow.py` 的 `editor.resolution` 写入，不要手工假设数组下标。
+`resolution` is the DynamicCombo widget of `easy multiTrackEditor`. It is not part of TRACK_DATA. When changing it, rebuild the child widgets for the selected mode and synchronize the existing `widgets_values_named` in the workflow. Use `patch_workflow.py` to write `editor.resolution`; do not assume array indexes manually.
 
-| 需求 | `resolution` 标签 | 必需子字段 |
+| Requirement | `resolution` label | Required child fields |
 | --- | --- | --- |
-| 输出固定预设尺寸 | 如 `1344 x 768 (16:9)` | 可选 `resize_method`，默认 `stretch` |
-| 明确自定义宽高 | `width x height (custom)` | `width`、`height`，可选 `resize_method` |
-| 跟随首个视频比例 | `width x height (auto)` | 可选 `resize_method` |
-| 固定短边或长边 | `width x height (shortest)` / `width x height (longest)` | `resize_to_pixel`，可选 `resize_method` |
-| 按比例和总像素预算 | `width x height (megapixels)` | `aspect_ratio`、`megapixels` |
+| Output a fixed preset size | For example, `1344 x 768 (16:9)` | Optional `resize_method`, default `stretch` |
+| Explicit custom width and height | `width x height (custom)` | `width`, `height`, optional `resize_method` |
+| Follow the first video's aspect ratio | `width x height (auto)` | Optional `resize_method` |
+| Fix the shortest or longest edge | `width x height (shortest)` / `width x height (longest)` | `resize_to_pixel`, optional `resize_method` |
+| Use an aspect ratio and total pixel budget | `width x height (megapixels)` | `aspect_ratio`, `megapixels` |
 
-选择顺序：用户给出精确宽高时用已有 fixed preset，若没有对应预设则用 custom；只给横竖屏或画幅比例与质量/像素预算时用 megapixels；要求保持源视频比例时用 auto；要求“短边/长边为 N”时用 shortest/longest。用户没有表达分辨率意图时保留当前设置。模型 format 的默认尺寸只是参考，不能覆盖用户明确要求。
+Selection order: when the user gives exact dimensions, use an existing fixed preset, or custom when no matching preset exists; when the user gives only landscape/portrait or an aspect ratio with a quality/pixel budget, use megapixels; when the user asks to preserve the source-video ratio, use auto; when the user asks for a shortest/longest edge of N, use shortest/longest. Preserve the current setting when the user has not expressed a resolution intent. The model format's default size is only a reference and must not override an explicit request.
 
-### 自然语言中的 MP 与比例
+### MP and aspect ratios in natural language
 
-把不区分大小写的 `mp`、`Mpx`、`megapixel(s)` 或“百万像素”视为 megapixels 单位。`0.9mp`、`1 MP`、`0.8 megapixels` 等表达直接选择 megapixels 模式，并原样提取数值。同句中的比例映射为 DynamicCombo 的完整 `aspect_ratio` 值：
+Treat case-insensitive `mp`, `Mpx`, `megapixel(s)`, and the Chinese term for megapixels as megapixel units. Expressions such as `0.9mp`, `1 MP`, and `0.8 megapixels` directly select megapixels mode and preserve the numeric value. Map an aspect ratio in the same sentence to the complete DynamicCombo `aspect_ratio` value:
 
-| 用户比例 | `aspect_ratio` |
+| User ratio | `aspect_ratio` |
 | --- | --- |
 | `1:1` | `1:1 (Square)` |
 | `2:3` | `2:3 (Portrait Photo)` |
@@ -31,7 +31,7 @@
 | `16:9` | `16:9 (Widescreen)` |
 | `21:9` | `21:9 (Ultrawide)` |
 
-例如“生成 16:9 0.9mp 大小的视频”无需追问，直接规范化为：
+For example, “generate a 16:9 video at 0.9mp” can be normalized directly without asking a follow-up question:
 
 ```json
 {
@@ -41,9 +41,9 @@
 }
 ```
 
-MP 数值不得换算为宽高或四舍五入。若只有 MP：当前已经是 megapixels 模式则保留其 `aspect_ratio`；否则可根据明确的横屏/竖屏语义选择 `16:9`/`9:16`，仍无法确定时询问。精确宽高、比例与 MP 互相矛盾时也应询问。
+Do not convert or round the MP value into dimensions. If only MP is given and the current mode is already megapixels, preserve its `aspect_ratio`; otherwise use `16:9` or `9:16` when the user clearly indicates landscape or portrait, and ask when the orientation remains unclear. Ask when exact dimensions, aspect ratio, and MP contradict one another.
 
-custom 示例：
+Custom example:
 
 ```json
 {
@@ -54,17 +54,17 @@ custom 示例：
 }
 ```
 
-可用 `resize_method` 为 `stretch`、`resize`、`pad`、`pad (white)`、`pad_edge`、`pad_edge_pixel`、`crop`、`pillarbox_blur`。需要保留完整画面时优先 pad/resize，需要铺满画布且允许裁边时选 crop；不要在用户未提出时擅自改变已有 resize method。
+Available `resize_method` values are `stretch`, `resize`, `pad`, `pad (white)`, `pad_edge`, `pad_edge_pixel`, `crop`, and `pillarbox_blur`. Prefer pad/resize when the complete frame must be preserved; choose crop when the canvas must be filled and edge cropping is acceptable. Do not change an existing resize method unless the user asks.
 
-## 时间语义
+## Time semantics
 
-- `start_frame` 包含，`end_frame` 不包含；片段帧数为 `end_frame - start_frame`。
-- 秒转帧使用 `round(seconds * frame_rate)`，每个片段至少 1 帧。
-- 同一轨道中的片段按 `start_frame` 排序且不得重叠；允许间隙。不同同类轨道可独立编排。
-- 有片段时，`total_length` 应为所有轨道最大 `end_frame`。无片段时可保留编辑器当前默认长度。
-- 修改 FPS 时，应按时间比例重映射所有片段边界、`origin_start_frame` 和 task marker，而不是只改 `frame_rate`。
+- `start_frame` is inclusive and `end_frame` is exclusive; segment frame count is `end_frame - start_frame`.
+- Convert seconds to frames with `round(seconds * frame_rate)`; every segment must have at least 1 frame.
+- Segments on one track are sorted by `start_frame` and must not overlap; gaps are allowed. Different tracks of the same type may be arranged independently.
+- When segments exist, `total_length` should be the largest `end_frame` across all tracks. When no segments exist, the editor's current default length may be preserved.
+- When changing FPS, remap all segment boundaries, `origin_start_frame`, and task markers proportionally in time rather than changing only `frame_rate`.
 
-## 顶层对象
+## Top-level object
 
 ```json
 {
@@ -78,9 +78,9 @@ custom 示例：
 }
 ```
 
-轨道 `type` 为 `task`、`video`、`audio` 或 `subtitle`。保留现有未知字段，以兼容新版本。
+Track `type` is `task`, `video`, `audio`, or `subtitle`. Preserve existing unknown fields for compatibility with newer versions.
 
-## 通用轨道与片段
+## Generic tracks and segments
 
 ```json
 {
@@ -104,9 +104,9 @@ custom 示例：
 }
 ```
 
-新建轨道时优先使用项目已有颜色 token：task 为 `var(--multitrack-task-bg)`，video 为 `var(--primary)`。保留现有轨道自己的颜色。
+When creating a track, prefer the project's existing color tokens: task uses `var(--multitrack-task-bg)` and video uses `var(--primary)`. Preserve the track-specific color of an existing track.
 
-## 任务片段
+## Task segments
 
 ```json
 {
@@ -115,7 +115,7 @@ custom 示例：
   "continuity_mode": "shot",
   "ref_image_size": "match",
   "images": [],
-  "user_prompt": "用户提示词",
+  "user_prompt": "User prompt",
   "system_prompt": "",
   "user_prompt_variant": "a",
   "user_prompt_b": "",
@@ -124,14 +124,14 @@ custom 示例：
 }
 ```
 
-- `task_mode`: `default`、`l2v`、`ref`、`edit`。
-- `continuity_mode`: `shot`（独立镜头）、`context`（普通上下文衔接）或 `context_drift`（上下文漂移控制）；旧值 `context_swap` 仍可读取。
-- `ref_image_size`: `match` 或 `max`。
-- `images` 最多 9 张，顺序决定 Picture 引用顺序。
-- 编辑已有任务时保留未要求改变的 `system_prompt`、prompt variant、连续性和参考图策略。
-- 若当前 variant 为 `b`，应修改 `user_prompt_b`；否则修改 `user_prompt`。不要无意切换 variant。
+- `task_mode`: `default`, `l2v`, `ref`, or `edit`.
+- `continuity_mode`: `shot` (an independent shot), `context` (normal context continuity), or `context_swap` (context subject replacement).
+- `ref_image_size`: `match` or `max`.
+- `images` allows up to 9 images; order determines Picture-reference order.
+- When editing an existing task, preserve its `system_prompt`, prompt variant, continuity, and reference-image strategy unless the user asks to change them.
+- If the current variant is `b`, modify `user_prompt_b`; otherwise modify `user_prompt`. Do not switch variants unintentionally.
 
-任务参考图：
+Task reference image:
 
 ```json
 {
@@ -142,37 +142,21 @@ custom 示例：
 }
 ```
 
-`source_type` 可为 `input`、`output`、`local`、`url` 或 `slot`。字段必须与来源匹配：input/output 用 `file_path`，local 用 `local_path`，url 用 `url`，slot 用 `slot_name`。不要把本机绝对路径标成 `input`。
+`source_type` may be `input`, `output`, `local`, `url`, or `slot`. Fields must match the source: use `file_path` for input/output, `local_path` for local, `url` for URL, and `slot_name` for slot. Do not label a local absolute path as `input`.
 
-上下文分段需要反复使用同一张参考图时，可在图片项上设置 `"shared_reference": true`。该图片会成为公用图片，自动排在每个任务片段的私有图片之前；公用和私有图片合计仍不得超过 9 张。当前前端的 `synchronizeSharedTaskImages` 会在后续任务缺少公用图片元数据时生成新 UUID，因此多次归一化相同稀疏原始数据会得到不同 ID；仅凭此代码不能确认 React maximum update depth 或 widget 卸载的完整触发链。未验证目标前端能稳定加载此类数据时，每个任务显式保存私有图片项（`shared_reference: false`）及固定 ID，指向同一已上传文件即可，无需复制或重新上传文件。切换 continuity 模式本身不能修复这个问题。
+When context segments repeatedly use the same reference image, set `"shared_reference": true` on the image item. The image becomes a shared image and is automatically placed before each task's private images; the combined total of shared and private images must still be no more than 9. Do not manually copy the same image into every task just to share it.
 
-## 上下文漂移控制模式
+## Context subject-replacement mode
 
-`context_drift` 是“上下文漂移控制”衔接模式：沿用前一段的场景和运动上下文，同时允许模型根据参考视频替换主体、人物、物体或局部区域。用户提供视频作为主体替换、人物替换、物体替换、服装/脸部等局部替换参考时，按以下规则编排：
+`context_swap` is the “context subject replacement” continuity mode: it retains the scene and motion context from the previous segment while allowing the model to replace a subject, person, object, or local region based on a reference video. When the user provides a video as a subject-replacement, person-replacement, object-replacement, clothing/face, or other partial-replacement reference, arrange it as follows:
 
-- 将本次范围内所有 task segment 的 `content.continuity_mode` 设为 `context_drift`；不要只修改第二段或后续片段。首段虽然没有前序生成上下文，也保持同一模式，以便项目元数据和后续重生成一致。
-- 参考视频放在 video track，并覆盖需要动作参考的目标 task segment；若工程还有不依赖舞蹈视频的主歌等段落，保留同一完整工程，由完整锁定音频覆盖全部任务，视频只覆盖对应部分。若它还需要跨任务作为模型参考，在视频片段 `content` 上设置 `shared_reference: true`。
-- 在该 video track 设置轨道级 `audio_locked: true`，让源视频时间驱动生成；同时只把其他 video track 的 `audio_locked` 显式设为 `false`。若要替换原声，可另锁定一条 audio track，后者会优先作为音频来源。仅沿用视频原声时，锁定前确认视频包含可用音轨并覆盖全部目标 task segment。
-- 用户明确指定片段长度或边界时以用户要求为准。否则按连续 10 秒拆分 task segment：每段帧数为 `round(10 * frame_rate)`，最后一段使用参考视频的剩余帧，不补齐、不丢弃余数，也不创建空末段。参考视频本身可保留为覆盖完整范围的单个 video segment，无需为每个 task segment 重复复制。
-- 用户明确要求去掉、替换或不保留参考视频原声时，不自动锁定该 video track，并按用户指定的音频方案处理。
+- Set `content.continuity_mode` to `context_swap` for every task segment in the requested range; do not change only the second or later segments. Although the first segment has no previous generated context, keep the same mode so project metadata and later regeneration remain consistent.
+- Put the reference video on a video track covering the full target task range. If it must also be used as a cross-task model reference, set `shared_reference: true` on the video segment's `content`.
+- Set track-level `audio_locked: true` on that video track so the source video drives generation. Explicitly set `audio_locked: false` on other video tracks. If the original audio should be replaced, lock a separate audio track; it takes priority as the audio source. When preserving only the video's original audio, confirm before locking that the video contains a usable audio track and covers every target task segment.
+- Follow explicitly specified segment lengths or boundaries. Otherwise split task segments into consecutive 10-second intervals: each segment has `round(10 * frame_rate)` frames, and the final segment uses the remaining reference-video frames without padding, dropping remainder frames, or creating an empty final segment. The reference video itself may remain one video segment covering the full range; do not duplicate it for every task segment.
+- When the user explicitly asks to remove, replace, or not preserve the reference video's original audio, do not automatically lock that video track; follow the user's audio plan.
 
-## 上下文分段提示词
-
-适用于 `task_mode: "ref"` 且 `continuity_mode: "context"` 的任务；`context_drift`（含旧值 `context_swap`）不适用。该片段的起点是上一段**实际交付**的尾部（22 帧，24 fps 下约 0.92 秒），构图和镜头运动可能与上一段提示词设想的结尾不同，而这些帧是锁定的：与之矛盾的文字往往被渲染成“叠加”而不是“替换”。写或改 `user_prompt` 时：
-
-- **先保持再变化**：开头只写“镜头保持来时的方向与构图，主体保持来时的姿态、动作和光线”，不要把上一段想要的结尾当事实描述，也不要在开头引入新的构图、人物布局或场景。
-- **让保持有动作**：给人物一次呼吸、重心转移或视线变化，避免被渲染成定格。
-- **变化放在后面**：约 `00:02.000` 之前不切镜、不说台词、不出现新的关键动作；要求的构图或场景变化写成明确的切镜。
-- **动作从中途开始**：接缝处已经在进行的事物从运动中开始，不要写成第一帧已经结束。
-- **自成一体**：模型看不到前一段提示词；完整定义每个 `<Subject N>`，写明场景和光线，身份和场景不要用“同一个”“和之前一样”。
-- **图片只定义身份**：`<Picture N>` 不作为 `[Shot 1]` 的首帧或构图锚点；衔接不使用 `<Video N>` 或 `[video continuation]`。
-- **后面还有 `context` 片段时以运动收尾**：不写“结束”“到达”“落定”“居中”“放慢”；最后一秒不切镜、不开始新台词。
-- **需要明确的新构图**：改用 `shot` 片段并配关键帧，而不是 `context`。
-- **时间戳**：提示词里的时间戳对应生成出的片段，起点比保存的片段早约 0.92 秒，节点不会自动平移。
-
-`system_prompt` 为空时，任务输出节点会自动把同样的规则追加到默认的 MiniMax 参考系统提示词（进入规则：该片段不是第一段且使用 `context`；收尾规则：下一段使用 `context`）。规则只通过 `api` 和 `llm` 提示词格式送达改写用的 LLM，`default` 与 `promptRelay` 不输出系统提示词。填写了自定义 `system_prompt` 时不会追加，需要自行写入。
-
-## 视频与音频片段
+## Video and audio segments
 
 ```json
 {
@@ -187,11 +171,11 @@ custom 示例：
 }
 ```
 
-音频把 `media_type` 改为 `audio`。素材原始时长可用 `ffprobe` 获取；时间线时长按用户目标、裁切和速度决定。若用户要求素材与任务片段对齐，应复用相同的 `[start_frame, end_frame)`，不要仅依靠相近秒数。
+For audio, change `media_type` to `audio`. Obtain the original media duration with `ffprobe` when available; timeline duration is determined by the user's target, cropping, and speed. When the user asks to align media with task segments, reuse the same `[start_frame, end_frame)` instead of relying only on approximately matching seconds.
 
-## 音频锁定决策
+## Audio-lock decisions
 
-`audio_locked` 是 audio/video 轨道级字段。锁定 audio track 会沿用其音频；锁定 video track 会让生成画面遵循视频轨道时间线，并在没有锁定 audio track 时沿用视频原声。两种锁可以同时存在；此时 audio track 优先作为 `audio_lock` 的音频来源，video track 仍负责画面时间线。它与轨道的 `locked` 不同：`locked` 只禁止时间线编辑，不能代替 `audio_locked`。
+`audio_locked` is a track-level field on audio/video tracks. Locking an audio track preserves its audio; locking a video track makes generated visuals follow the video track's timeline and preserves the video's original audio when no audio track is locked. Both locks may coexist; in that case the audio track takes priority as the `audio_lock` source while the video track continues to control the visual timeline. This differs from the track's `locked` field: `locked` only prevents timeline editing and cannot replace `audio_locked`.
 
 ```json
 {
@@ -216,31 +200,29 @@ custom 示例：
 }
 ```
 
-完整锁定 audio track 可与局部锁定 video track 并存。运行时在当前任务与视频没有交集时不传入视频，仍使用主音频；不要因为部分任务没有视频参考就拆工程或拉伸视频。校验仅在锁定音频连续覆盖选定任务时放行局部视频锁（允许多个首尾相接的音频片段）；没有完整主音频时仍检查锁定媒体与各任务的交集。
+One TrackData may have at most one audio track with `audio_locked: true` and one video track with `audio_locked: true`. When switching the locked source of one type, explicitly set the other tracks of that type to `false`; do not clear the lock of the other type. Do not write `audio_locked` inside media-segment `content`; the legacy segment-level field exists only for compatibility migration.
 
-同一个 TrackData 最多可有一条 `audio_locked: true` 的 audio track 和一条 `audio_locked: true` 的 video track。切换同类型锁定来源时，应把该类型的其他轨道显式设为 `false`，不要清除另一种类型的锁。不要把 `audio_locked` 写进媒体片段的 `content`；旧版片段级字段仅用于兼容迁移。
+Use the following order when interpreting context:
 
-根据上下文按以下顺序判断：
+1. When the user provides a video for subject or partial replacement and does not ask to remove or replace its audio, lock that video track.
+2. When the user explicitly says “lock,” “primary audio,” “keep the original audio,” or “do not regenerate audio,” use the specified audio/video track.
+3. For music videos, lyric videos, beat-synced videos, dance videos, or visuals generated to a song's beat or complete duration, lock the song/music primary track.
+4. An announcer, podcast, or dialogue track may also be locked when it is the sole basis for video duration and shot rhythm.
+5. Do not automatically treat ordinary background music, ambience, sound effects, character-reference audio, or temporary placeholder audio as the primary locked track unless the user's wording says it drives generation.
+6. Preserve an existing locked media track when the user has not asked to replace it, but check that it intersects the task segments being generated.
 
-1. 用户提供视频用于主体或局部替换且未要求移除/替换原声时，锁定该 video track。
-2. 用户明确指定“锁定”“主音轨”“沿用原声”“不要重生成音频”时，使用其指定的 audio/video 轨。
-3. MV、音乐视频、歌词视频、卡点视频、舞蹈视频、按歌曲节拍或完整歌曲时长生成画面时，将歌曲/配乐主轨锁定。
-4. 旁白、播客或对白是视频时长与镜头节奏的唯一基准时，也可锁定该旁白主轨。
-5. 普通背景音乐、环境声、音效、角色参考音频或临时占位音频不自动视为主锁定音轨，除非用户语义表明它负责驱动生成。
-6. 已有一条锁定媒体轨且用户未要求更换时，优先保留；但仍要检查它是否与本次要生成的任务片段范围相交。
+When multiple audio tracks exist, use names, filenames, durations, track contents, and the user's description to resolve ambiguity. For example, `Master Song` or `Full Song` normally takes priority over `SFX` or `Ambience`. If two or more candidates remain reasonable, stop before generating a patch and ask the user, listing each candidate's track ID, name, filename, and time range. Never choose based only on track order, the first track, or the longest duration.
 
-有多条音轨时先利用名称、文件名、素材时长、轨道内容和用户描述消歧。例如 `Master Song`、`完整歌曲` 通常优先于 `SFX`、`环境声`。如果仍有两条或更多合理候选，停止生成补丁并询问用户，至少列出每个候选的轨道 ID、名称、文件名和时间范围。不得按轨道顺序、第一条音轨或最长时长擅自决定。
+Before locking, check:
 
-锁定前还要检查：
+- The locked track contains at least one media segment of the matching type: an audio track must contain `media_type: "audio"`, and a video track must contain `media_type: "video"`. When preserving video audio, also confirm that the source video actually contains an audio track.
+- Locked media segments intersect `[start_frame, end_frame)` for every target task segment; when they do not, adjust the timeline or ask the user first.
+- A primary audio track normally remains `muted: false`. Do not change unrelated solo, volume, or timeline-edit-lock states just to lock it.
+- When the context clearly does not require preserving any original audio, ensure every audio/video track has `audio_locked: false`.
 
-- 锁定轨至少包含一个与轨道类型一致的媒体片段：audio track 对应 `media_type: "audio"`，video track 对应 `media_type: "video"`；锁定视频原声时还要确认源视频确实包含音轨。
-- 锁定媒体片段应与本次每个目标 task segment 的 `[start_frame, end_frame)` 相交；不相交时，先调整时间线或询问用户。
-- 作为主音频使用时通常保持 `muted: false`。不要为了“锁定”而修改无关的 solo、音量或轨道编辑锁状态。
-- 如果上下文明确不需要保留任何原音频，应确保所有 audio/video track 的 `audio_locked` 为 `false`。
+## Shared media
 
-## 公用媒体
-
-`shared_reference` 是任务图片项以及音频/视频片段 `content` 中的布尔字段。当多个上下文任务分段需要使用同一张图片、同一段音频或同一段视频作为参考时，将对应媒体设置为公用媒体；它不要求在时间线上与每个任务片段重叠。
+`shared_reference` is a Boolean field on task image items and on the `content` of audio/video segments. When multiple context tasks need the same image, audio clip, or video as a reference, mark that media as shared; it does not need to overlap each task segment on the timeline.
 
 ```json
 {
@@ -257,41 +239,41 @@ custom 示例：
 }
 ```
 
-决策规则：
+Decision rules:
 
-- 用户说“设为公用媒体”“所有上下文分段都参考这张图/这段音频/这个视频”或表达相同语义时，标记其指定媒体；不要只因文件名相同就自动共享。
-- 任务图片的标记写在 `content.images[]` 项上，可以有多张公用图片；它们会排在每个任务的私有图片之前，公用和私有图片总数仍最多为 9。
-- 音频/视频的标记写在对应媒体片段 `content` 上，同一音频轨或视频轨最多一个；切换时把该轨其他片段显式设为 `false`。
-- 公用音频从源文件开头使用，最多 15 秒；公用视频使用该源视频作为各任务的参考视频。
-- 公用媒体是跨任务参考，不等于时间线原声复用。不要仅因为音频设为公用就同时设置 `audio_locked`；只有用户还要求原样保留音频并用它驱动时间线时，才分别评估 `audio_locked`。
-- 若用户既要某段音频/视频作为公用参考，又要它按普通时间线语义输出，应使用独立轨道或片段表达两个角色，并在交付摘要中说明。
-- `speaker_reference` 是旧版音频参考字段，只用于读取和迁移旧工作流；新建或更新工作流统一写 `shared_reference`。
-- 多个候选无法消歧时，列出媒体项或片段 ID、轨道名称、文件名、时长或帧范围，请用户指定；不要按第一项或最长片段选择。
+- When the user says “make this shared media,” “use this image/audio/video as a shared reference for all context segments,” or expresses the same meaning, mark the specified media; do not share media merely because filenames match.
+- Put the marker on `content.images[]` for task images. Multiple shared images are allowed; they precede private images for every task, and the total remains at most 9.
+- Put the marker on the corresponding media segment's `content` for audio/video. Each audio or video track may have at most one shared segment; when switching it, explicitly set other segments on that track to `false`.
+- Shared audio uses the first 15 seconds of the source; shared video uses the source video as the reference video for each task.
+- Shared media is cross-task reference media, not timeline audio reuse. Do not set `audio_locked` merely because an audio clip is shared; evaluate `audio_locked` separately only when the user also wants to preserve that audio exactly and use it to drive the timeline.
+- When the user wants an audio/video item both as a shared reference and as ordinary timeline output, represent the two roles with separate tracks or segments and mention both roles in the delivery summary.
+- `speaker_reference` is a legacy audio-reference field used only to read and migrate old workflows; new or updated workflows should use `shared_reference`.
+- When several candidates cannot be distinguished, list the media-item or segment IDs, track names, filenames, durations, or frame ranges and ask the user to choose; do not select the first or longest segment.
 
-## 自动编排决策
+## Automatic arrangement decisions
 
-- 用户给出明确镜头/片段长度时优先采用；否则按素材时长或提示词中的时间信息推导，并说明推导。
-- 主体或局部视频替换模式在用户未指定片段长度时，固定按 10 秒连续拆分 task segment，最后一段使用剩余时长。
-- “每段 N 秒”意味着连续片段 `[0,N*fps)`、`[N*fps,2N*fps)`……；不要在边界额外加 1 帧。
-- 将提示词放入对应 task segment；参考图放入该 task segment 的 `images`；主视频和音频放入各自 media track。
-- 对主体替换视频、MV 或其他主音频驱动项目，在完成时间线编排后锁定唯一的 audio/video 轨，并复核它覆盖目标任务范围。
-- 默认保留轨道间空隙。只有用户要求紧凑排列时才消除间隙并顺移后续片段。
-- 调整已有片段时尽量保留 segment ID；新建片段、轨道、图片项才生成新 UUID。
+- Prefer explicitly specified shot/segment lengths; otherwise infer them from media duration or timing information in the prompt and state the inference.
+- For subject or partial video replacement, split task segments into consecutive 10-second intervals when the user has not specified a segment length; use the remaining duration for the final segment.
+- “N seconds per segment” means consecutive ranges `[0,N*fps)`, `[N*fps,2N*fps)`, and so on; do not add an extra boundary frame.
+- Put each prompt in its corresponding task segment, reference images in that task segment's `images`, and primary video/audio in their respective media tracks.
+- For subject-replacement videos, music videos, or other primary-audio-driven projects, lock the unique audio/video track after arranging the timeline and verify that it covers the target task range.
+- Preserve gaps between tracks by default. Remove gaps and shift later segments only when the user requests a compact arrangement.
+- Preserve existing segment IDs when adjusting segments whenever possible; generate new UUIDs only for new segments, tracks, or image items.
 
-## MultiTrack Project 参数
+## MultiTrack Project parameters
 
-- `segment_start_number` 为从 1 开始的任务片段编号；执行逻辑使用 `segment_start_number - 1` 转换为内部索引。
-- `segment_count = -1` 表示从起始索引处理到末尾；非负数限制本次任务片段数量。
-- `project_save`: `new` 或 `override`。在 `override` 且 count 为 `-1` 时，执行逻辑会删除起始索引之后的已保存片段再生成；修改前向用户清楚说明。
-- `sampling_mode`: `single` 或 `dual`；`sampling_plan` 必须是当前节点可用预设。不要仅凭另一份流程中的值假设当前环境支持。
-- 编辑器分辨率是一采尺寸；`dual` 不会反算缩小一采。二采宽高分别为 `round(编辑器尺寸 * upscale_by / 32) * 32`，采用 Python `round` 就近对齐，恰好居中时取偶数，不是固定向上对齐。
-- `upscale_by` 是 Project 的独立参数，默认 `1.250`，三位小数，步长 `0.001`；旧工作流保留已保存的值。两条放大路径及合并导出均使用放大并对齐后的尺寸。例如 `1344 × 768`、倍率 `1.250` 的二采为 `1664 × 960`。若用户指定最终输出尺寸，应同时核对编辑器尺寸与倍率，不能将编辑器尺寸直接当作双采样的最终尺寸。
-- 单采样、仅一采预览保持编辑器尺寸；`upscale_by = 1.000` 不放大但可二采；纯音频项目（`32 × 32`）不放大。旧版反算缩小尺寸的一采检查点和上下文潜空间应重新生成后再按新规则续跑。
-- `1st_pass_only` 仅适用于显式的一阶段检查点流程；不要自动开启。
+- `segment_start_number` is a 1-based task-segment number; execution converts it to a zero-based internal index with `segment_start_number - 1`.
+- `segment_count = -1` processes from the starting index to the end; a nonnegative value limits the number of task segments processed in this run.
+- `project_save` is `new` or `override`. With `override` and `count = -1`, execution deletes saved segments after the starting index before generating new ones; explain this clearly before editing.
+- `sampling_mode` is `single` or `dual`; `sampling_plan` must be a preset available in the current node. Do not assume that a value from another workflow is supported in the current environment.
+- Editor resolution is the first-pass size; `dual` does not reverse-calculate a smaller first pass. Second-pass width and height are `round(editor dimension * upscale_by / 32) * 32`, using Python `round` to choose the nearest multiple and the even integer for exact ties; it is not always rounded upward.
+- `upscale_by` is an independent Project parameter with default `1.250`, three decimal places, and step `0.001`; existing workflows retain their saved value. Both upscale paths and combined export use the upscaled, aligned size. For example, `1344 × 768` at `1.250` produces a second pass of `1664 × 960`. If the user specifies a final output size, check both editor dimensions and the multiplier; do not treat editor dimensions directly as the final dual-sampling size.
+- Single sampling and first-pass-only previews retain editor dimensions; `upscale_by = 1.000` does not upscale but can still run a second pass; audio-only projects (`32 × 32`) do not upscale. Legacy first-pass checkpoints and context latents that were generated with reverse-calculated smaller dimensions must be regenerated before continuing under the new rules.
+- `1st_pass_only` applies only to an explicitly requested first-stage-checkpoint workflow; do not enable it automatically.
 
-## 补丁 Plan
+## Patch plan
 
-Plan 只包含实际变更。`node_id` 可省略并由拓扑定位；`editor.resolution` 是完整 DynamicCombo 设置，`editor.track_data` 是完整 TRACK_DATA。不要把整份节点或工作流放入 plan。
+The plan contains only actual changes. `node_id` may be omitted and located by topology; `editor.resolution` is a complete DynamicCombo setting, and `editor.track_data` is complete TRACK_DATA. Do not put an entire node or workflow in the plan.
 
 ```json
 {

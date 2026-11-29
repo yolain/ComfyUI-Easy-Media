@@ -3,26 +3,26 @@ name: easy-media-multitrack-workflow
 description: "Create, edit, and optionally run ComfyUI Easy Media MultiTrack workflows from a blank bundled template or a user-provided workflow, including media upload, timeline arrangement, subject or partial video replacement continuity, audio roles, resolution, and MultiTrack Project settings."
 ---
 
-# Easy Media MultiTrack 工作流
+# Easy Media MultiTrack Workflow
 
-根据用户需求生成一份可复核的新工作流 JSON；用户明确要求实际生成视频时，也可以上传素材并提交到 ComfyUI 执行。
+Generate a new workflow JSON that can be reviewed. When the user explicitly requests actual video generation, upload assets and submit the workflow to ComfyUI for execution.
 
-## 选择基线
+## Select the baseline
 
-只有两条路径：
+There are only two paths:
 
-1. **空模板生成**：用户明确要求新建、从空模板开始，或没有提供可编辑工作流时，使用 `assets/templates/v1.3.0-blank-workflow.json`。需要模板节点替换时阅读 [references/template-workflow.md](references/template-workflow.md)。
-2. **已有工作流生成**：用户提供了工作流/模板时，以该文件为唯一基线，只打补丁；保留未涉及的节点、连线、节点 ID、分组、布局和配置。即使其节点图与内置模板不同，也不得用内置模板覆盖。
+1. **Generate from the blank template**: When the user explicitly requests a new workflow, starting from a blank template, or has not provided an editable workflow, use `assets/templates/v1.3.0-blank-workflow.json`. Read [references/template-workflow.md](references/template-workflow.md) when template nodes need to be replaced.
+2. **Generate from an existing workflow**: When the user provides a workflow or template, use that file as the sole baseline and apply only patches; preserve uninvolved nodes, links, node IDs, groups, layout, and settings. Even if its node graph differs from the bundled template, never replace it with the bundled template.
 
-用户同时提供工作流又明确要求“从空模板重建”时，遵循空模板路径；否则优先已有工作流路径。
+If the user provides a workflow but explicitly requests rebuilding from a blank template, follow the blank-template path; otherwise prefer the existing-workflow path.
 
-## 编辑流程
+## Editing workflow
 
-1. 保留源文件，运行 `scripts/patch_workflow.py inspect WORKFLOW.json`，确认连接的 `easy multiTrackEditor` / `easy multitrackProject`、分辨率、format、FPS、轨道和项目参数。
-2. 需要时间线、分辨率或音频角色时阅读 [references/multitrack-schema.md](references/multitrack-schema.md)，生成完整的新 `track_data`。空模板必须用目标内容替换空 TRACK_DATA；已有对象保留 ID 和未知字段，只为新增对象生成 UUID。
-3. 仅当用户明确要求上传或执行时，阅读 [references/upload-api.md](references/upload-api.md) 并把本地/URL 素材交给 ComfyUI。使用用户地址，未提供地址时先读取 Easy Media 节点包 `config.yaml` 的 `COMFYUI_URL`，文件或字段不存在（含空值）时才回退至 `http://127.0.0.1:8188`；TRACK_DATA 只写接口返回的媒体路径。
-4. 用户明确要求受支持的 loader/attention 替换时，按 [references/template-workflow.md](references/template-workflow.md) 原位处理；其他情况不改节点图。
-5. 按 [references/multitrack-schema.md](references/multitrack-schema.md#补丁-plan) 生成只包含实际变更的 plan，先 dry-run，再写入新文件并重新 inspect：
+1. Preserve the source file. Run `scripts/patch_workflow.py inspect WORKFLOW.json` to confirm the connected `easy multiTrackEditor` / `easy multitrackProject`, resolution, format, FPS, tracks, and project settings.
+2. When timeline, resolution, or audio roles need to change, read [references/multitrack-schema.md](references/multitrack-schema.md) and generate complete new `track_data`. For a blank template, replace its empty TRACK_DATA with the target content; for an existing object, preserve its ID and unknown fields and generate UUIDs only for new objects.
+3. Read [references/upload-api.md](references/upload-api.md) and pass local/URL assets to ComfyUI only when the user explicitly requests upload or execution. Use the user's address; if none is provided, first read `COMFYUI_URL` from the Easy Media package's `config.yaml`, falling back to `http://127.0.0.1:8188` only when the file or field is missing, including an empty value. Write only the paths returned by the interface into TRACK_DATA.
+4. When the user explicitly requests a supported loader or attention replacement, perform it in place according to [references/template-workflow.md](references/template-workflow.md); otherwise do not change the node graph.
+5. Generate a plan containing only actual changes according to [references/multitrack-schema.md#patch-plan](references/multitrack-schema.md#patch-plan), run a dry run first, then write a new file and inspect it again:
 
    ```bash
    python3 scripts/patch_workflow.py apply SOURCE.json --plan PLAN.json
@@ -30,25 +30,22 @@ description: "Create, edit, and optionally run ComfyUI Easy Media MultiTrack wor
    python3 scripts/patch_workflow.py inspect RESULT.json
    ```
 
-6. 复核节点数、link 数和非目标节点不变量；用户要求同步时，还要确认真实页面的自定义 widget 可见，不能以 loaded 回执代替 UI 验证。脚本报告目标歧义、schema 不兼容或媒体无效时停止，不绕过校验。
+6. Recheck node counts, link counts, and non-target-node invariants. Stop when the script reports an ambiguous target, an incompatible schema, or invalid media; do not bypass validation.
 
-## 关键决策
+## Key decisions
 
-- **分辨率**：用户未表达意图时保留现值。`16:9 0.9mp` 等表达选择 megapixels 模式，并映射完整 `aspect_ratio`；精确尺寸、auto、短/长边和 custom 规则见 schema 参考。
-- **上下文漂移控制**：用户提供视频作为主体或局部替换参考时，将全部目标 task segment 的 `content.continuity_mode` 设为 `context_drift`，并在该视频轨设置 `audio_locked: true` 以保留画面时间线。未另设音频锁时沿用视频原声；另有锁定 audio track 时优先用其音频替换。用户未指定片段长度时，默认把任务范围按连续 10 秒拆分，末段使用剩余时长；完整规则见 schema 参考。
-- **上下文分段提示词**：为 `task_mode: "ref"` 且 `continuity_mode: "context"` 的任务写或改 `user_prompt` 时，按 schema 参考的“上下文分段提示词”处理：先保持进入状态再变化，不把上一段提示词设想的结尾当作事实；需要明确的新构图时改用 `shot` 并配关键帧。
-- **主音频/视频原声**：需要原样沿用并驱动任务时长/节奏时，在目标 audio 或 video 轨设置 `audio_locked: true`。同类型最多锁一条；video 与 audio 可各锁一条，并存时 audio 优先执行音频锁定，video 继续约束画面时间线。
-- **单一完整时间线**：完整主音频搭配局部舞蹈参考时，保留同一工作流与完整任务时间线；音频锁覆盖全部任务，视频锁只在交集内生效。不得为了满足校验而拆成多个工程、补长视频或重复短音频。
-- **公用图片兼容**：当前前端对稀疏公用图片（仅首任务有图、后续为空）在归一化时会为缺失引用生成 UUID，多次归一化相同原始数据时 ID 不稳定。未验证目标前端能稳定加载此类数据时，为每个任务写入私有图片引用（shared_reference: false），沿用同一资源路径、保存固定图片 ID；不要重复上传。细节见 schema 参考。
-- **公用媒体**：上下文分段需要使用同一张图片、同一段音频或同一段视频作为参考时，将对应媒体设置为 `shared_reference: true`。任务图片把字段写在 `content.images[]` 项上；音频/视频把字段写在媒体片段的 `content` 上。公用图片会排在各任务私有图片之前且每个任务合计仍最多 9 张；同一音频或视频轨最多一个公用片段，公用音频最多使用源文件开头 15 秒。它是跨任务参考，不等于轨道级 `audio_locked`。`speaker_reference` 仅作为旧工作流兼容字段，新工作流不再写入。
-- **项目范围**：排队前复核 `segment_start_number`、`segment_count`、`project_save` 和 sampling 设置，尤其是 `override` 的覆盖范围。
+- **Resolution**: Preserve the current value when the user has not expressed an intention. Expressions such as `16:9 0.9mp` select megapixels mode and map the complete `aspect_ratio`; see the schema reference for exact dimensions, auto, shortest/longest, and custom rules.
+- **Context subject replacement**: When the user provides a video as a subject or partial-replacement reference, set `content.continuity_mode` to `context_swap` for every target task segment and set `audio_locked: true` on that video track to preserve its visual timeline. When no separate audio lock is specified, use the video's original audio; when a separate audio track is locked, use that audio instead. If the user does not specify segment length, split the task range into consecutive 10-second segments, with the final segment using the remaining duration. See the schema reference for the complete rules.
+- **Primary audio / original video audio**: When the original audio must be preserved and drive task duration or rhythm, set `audio_locked: true` on the target audio or video track. At most one track of each type may be locked; one video and one audio track may coexist, with audio taking priority for the locked audio while video continues to constrain the visual timeline.
+- **Shared media**: When context segments need the same image, audio clip, or video as a reference, set `shared_reference: true` on that media. For task images, put the field on the `content.images[]` item; for audio/video, put it on the media segment's `content`. Shared images precede private task images and each task still has a maximum of 9 images; each audio or video track may have at most one shared segment, and shared audio uses at most the first 15 seconds of the source. This is cross-task reference media, not track-level `audio_locked`. `speaker_reference` is retained only for legacy workflow compatibility and should not be written in new workflows.
+- **Project scope**: Before queueing, recheck `segment_start_number`, `segment_count`, `project_save`, and sampling settings, especially the scope of `override`.
 
-## 可选：提交生成
+## Optional: submit for generation
 
-“创建/生成一个工作流”只授权生成 JSON；“运行、执行、开始生成、提交队列、直接出片”等明确意图才授权上传素材并执行。
+“Create a workflow” authorizes JSON generation only; phrases such as “run,” “execute,” “start generation,” “submit to the queue,” or “generate the media now” explicitly authorize uploading assets and execution.
 
-用户要求在 ComfyUI 中打开或执行时，阅读 [references/execution-api.md](references/execution-api.md)，使用 `scripts/submit_workflow.py` 提交 **UI workflow JSON**。默认新开工作流 tab，再通过前端原生运行入口入队；只要求打开时传 `--no-queue`，明确要求覆盖当前 tab 时传 `--mode replace`。不改用 API-format prompt 或直接 POST `/prompt`。未指定目标且只有一个在线页面时自动选择；多个页面时列出客户端让用户指定，不猜测。使用用户地址，未提供地址时先读取 Easy Media 节点包 `config.yaml` 的 `COMFYUI_URL`，文件或字段不存在（含空值）时才回退至 `http://127.0.0.1:8188`；所有素材必须上传到同一实例。执行后记录 `request_id` 和 `prompt_id`，等待到成功、失败或用户要求的停止条件，不以“已排队”冒充“已生成”。
+When the user asks to open or execute in ComfyUI, read [references/execution-api.md](references/execution-api.md) and use `scripts/submit_workflow.py` to submit **UI workflow JSON**. By default, open a new workflow tab and queue it through the native frontend run entry point; use `--no-queue` when the user only wants it opened, and `--mode replace` when the user explicitly wants to replace the current tab. Do not switch to an API-format prompt or POST directly to `/prompt`. If no target is specified and only one page is online, select it automatically; when multiple pages are online, list the clients and ask the user to choose. Use the user's address; if none is provided, read `COMFYUI_URL` from the Easy Media package's `config.yaml`, falling back to `http://127.0.0.1:8188` only when the file or field is missing, including an empty value. All assets must be uploaded to the same instance. After execution, record `request_id` and `prompt_id`, and wait for success, failure, or the user's requested stopping condition; do not report “queued” as “generated.”
 
-## 交付
+## Delivery
 
-说明基线路径、输出文件、目标节点 ID、分辨率、时间线摘要、媒体路径、上下文漂移控制衔接模式、锁定媒体轨/公用媒体、项目参数和图结构是否保持。若已执行，再报告 ComfyUI 地址、`prompt_id`、最终状态和输出摘要。
+Report the baseline path, output file, target node IDs, resolution, timeline summary, media paths, subject-replacement continuity mode, locked/shared media tracks, project settings, and whether the graph structure was preserved. If execution occurred, also report the ComfyUI address, `prompt_id`, final status, and output summary.
