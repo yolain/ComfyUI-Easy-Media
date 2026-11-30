@@ -13,6 +13,33 @@ from modules.motion_context import core
 from modules.motion_context import drift_control_av
 
 
+@pytest.fixture(autouse=True)
+def isolate_comfy_layout(monkeypatch):
+    """These tensor tests do not import the installed ComfyUI model."""
+    monkeypatch.setattr(core, "_ensure_native_layout", lambda: None)
+
+
+@pytest.mark.parametrize("audio_position", [float, int])
+def test_native_layout_checks_fractional_audio_positions(audio_position):
+    class Layout:
+        def __init__(self, *args, keyframes, refs):
+            origin = 15.0 if refs else 7.0
+            offsets = [keyframe["resolved_frame_index"] for keyframe in keyframes]
+            audio_start = origin + core.FRAME_RESCALE * audio_position(offsets[2])
+            audio_positions = torch.arange(40, dtype=torch.float64) + audio_start
+            positions = [origin + index * core.FRAME_RESCALE for index in offsets[:2]]
+            self.position_ids = torch.tensor(
+                positions + audio_positions.tolist() * 2 + [origin], dtype=torch.float64
+            ).unsqueeze(1)
+            self.segments = [(0, 1, "cond"), (1, 2, "cond"), (2, 82, "cond_audio"), (82, 83, "video")]
+
+    if audio_position is int:
+        with pytest.raises(RuntimeError, match="fractional negative audio keyframe"):
+            core._check_native_layout(Layout)
+    else:
+        core._check_native_layout(Layout)
+
+
 class _NestedTensor:
     is_nested = True
 
@@ -110,6 +137,137 @@ def test_h3_motion_context_rejects_latent_resolution_change():
             context_length="5",
             context_latent=_av_latent(width=3),
         )
+
+
+def test_masked_hold_copies_av_and_preserves_locked_values_and_later_guides(nested_tensor_module):
+    previous = _av_latent(video_steps=12)
+    target = _av_latent(video_steps=17)
+    video, audio = target["samples"]
+    video_mask = torch.ones_like(video[:, :1])
+    audio_mask = torch.ones_like(audio[:, :1])
+    video_mask[:, :, 1, 0, 0] = 0
+    audio_mask[..., 3] = 0
+    audio_mask[..., -1] = 0
+    target["noise_mask"] = _NestedTensor((video_mask, audio_mask))
+    before_video, before_audio = video.clone(), audio.clone()
+    previous_video, previous_audio = previous["samples"]
+
+    head_guide = {"resolved_frame_index": 0, "latent": video[:, :, :1]}
+    later_video = {"resolved_frame_index": 22, "latent": video[:, :, :1]}
+    later_audio = {"resolved_frame_index": 25, "audio_latent": audio[..., :5]}
+    references = [{"kind": "audio"}]
+    metadata = {"minimax_keyframes": [head_guide, later_video, later_audio], "minimax_refs": references}
+
+    conditioned, trim_frames, output = core.apply_masked_motion_context(
+        [[None, metadata]], target, previous
+    )
+
+    actual_video, actual_audio = output["samples"].unbind()
+    expected_video = video.clone()
+    expected_video[:, :, :7] = previous_video[:, :, -7:]
+    expected_video[:, :, 1, 0, 0] = video[:, :, 1, 0, 0]
+    expected_audio = audio.clone()
+    expected_audio[..., :37] = previous_audio[..., -37:]
+    expected_audio[..., 3] = audio[..., 3]
+    torch.testing.assert_close(actual_video, expected_video)
+    torch.testing.assert_close(actual_audio, expected_audio)
+    torch.testing.assert_close(video, before_video)
+    torch.testing.assert_close(audio, before_audio)
+    out_video_mask, out_audio_mask = output["noise_mask"].unbind()
+    assert torch.all(out_video_mask[:, :, :7] == 0)
+    assert torch.all(out_video_mask[:, :, 7:] == 1)
+    assert torch.all(out_audio_mask[..., :37] == 0)
+    assert torch.all(out_audio_mask[..., 37:-1] == 1)
+    assert torch.all(out_audio_mask[..., -1] == 0)
+    assert trim_frames == 22
+    assert conditioned[0][1]["minimax_refs"] is references
+    assert conditioned[0][1]["minimax_keyframes"] == [later_video, later_audio]
+    assert metadata["minimax_keyframes"] == [head_guide, later_video, later_audio]
+
+
+def test_masked_hold_rejects_audio_shorter_than_the_video_context(nested_tensor_module):
+    previous = _av_latent(video_steps=7)
+    video, audio = previous["samples"]
+    previous["samples"] = [video, audio[..., :-1]]
+    with pytest.raises(ValueError, match="previous audio cannot fill"):
+        core.apply_masked_motion_context([[None, {}]], _av_latent(video_steps=12), previous)
+
+
+def test_masked_hold_accepts_saved_five_frame_context(nested_tensor_module):
+    previous = _av_latent(video_steps=2)
+    target = _av_latent(video_steps=12)
+
+    _, trim_frames, output = core.apply_masked_motion_context([[None, {}]], target, previous)
+
+    assert trim_frames == 5
+    video_mask, audio_mask = output["noise_mask"].unbind()
+    assert torch.count_nonzero(video_mask[:, :, :2]) == 0
+    assert torch.count_nonzero(audio_mask[..., :8]) == 0
+    assert torch.all(video_mask[:, :, 2:] == 1)
+    assert torch.all(audio_mask[..., 8:] == 1)
+
+
+@pytest.mark.parametrize("target_steps, held_steps", [(17, 57), (8, 42)])
+def test_geiru_hold_releases_only_after_the_join(nested_tensor_module, target_steps, held_steps):
+    previous = _av_latent(video_steps=7)
+    raw = _av_latent(video_steps=52)
+    raw_audio = raw["samples"][1]
+    join = round(146 * core.FRAME_RESCALE)
+    # Older project files stored a fixed 28-step audio tail without metadata.
+    previous["geiru_audio"] = raw_audio[..., join - 37 : join + 28].clone()
+
+    target = _av_latent(video_steps=target_steps)
+    _, trim_frames, output = core.apply_masked_motion_context([[None, {}]], target, previous, geiru_drop=True)
+    video, audio = output["samples"].unbind()
+    video_mask, audio_mask = output["noise_mask"].unbind()
+    assert trim_frames == 22
+    torch.testing.assert_close(video[:, :, :7], previous["samples"][0])
+    torch.testing.assert_close(audio[..., :37], previous["samples"][1])
+    torch.testing.assert_close(audio[..., 37:held_steps], raw_audio[..., join : join + held_steps - 37])
+    torch.testing.assert_close(audio[..., held_steps:], target["samples"][1][..., held_steps:])
+    assert torch.all(video_mask[:, :, :7] == 0)
+    release = min(12, held_steps - 37)
+    assert torch.all(audio_mask[..., :held_steps - release] == 0)
+    torch.testing.assert_close(
+        audio_mask[0, 0, 0, held_steps - release : held_steps],
+        torch.arange(1, release + 1) / (release + 1),
+    )
+    assert torch.all(audio_mask[..., held_steps:] == 1)
+
+
+def test_geiru_accepts_context_saved_without_an_audio_handoff(nested_tensor_module):
+    previous = _av_latent(video_steps=7)
+    target = _av_latent(video_steps=17)
+    _, _, output = core.apply_masked_motion_context([[None, {}]], target, previous, geiru_drop=True)
+    _, audio_mask = output["noise_mask"].unbind()
+    assert torch.all(audio_mask[..., :37] == 0)
+    assert torch.all(audio_mask[..., 37:] == 1)
+
+
+def test_geiru_adds_tail_audio_to_the_normal_context(nested_tensor_module):
+    raw = _av_latent(video_steps=47)  # 158 sampled frames
+    previous = _av_latent(video_steps=7)
+    previous.update(core.capture_geiru_audio(raw, 22 + 124))
+    assert previous["geiru_audio"].untyped_storage().data_ptr() != raw["samples"][1].untyped_storage().data_ptr()
+    context = core.trim_motion_context_latent(previous)
+    assert context["geiru_audio_tail_steps"].item() == 20
+    assert context["geiru_audio"].shape[-1] == 20
+
+    _, baseline_trim, baseline = core.apply_masked_motion_context([[None, {}]], raw, context)
+    _, geiru_trim, output = core.apply_masked_motion_context([[None, {}]], raw, context, geiru_drop=True)
+
+    video, audio = output["samples"].unbind()
+    video_mask, audio_mask = output["noise_mask"].unbind()
+    baseline_video, baseline_audio = baseline["samples"].unbind()
+    join = round((22 + 124) * core.FRAME_RESCALE)
+    assert baseline_trim == geiru_trim == 22
+    torch.testing.assert_close(video, baseline_video)
+    torch.testing.assert_close(video_mask, baseline["noise_mask"].unbind()[0])
+    torch.testing.assert_close(audio[..., :37], baseline_audio[..., :37])
+    torch.testing.assert_close(audio[..., 37:57], raw["samples"][1][..., join : join + 20])
+    assert torch.all(audio_mask[..., :45] == 0)
+    torch.testing.assert_close(audio_mask[0, 0, 0, 45:57], torch.arange(1, 13) / 13)
+    assert torch.all(audio_mask[..., 57:] == 1)
 
 
 def test_h3_hard_context_copies_matching_video_and_audio_windows(

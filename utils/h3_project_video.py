@@ -274,6 +274,7 @@ def save_h3_project_videos(
                 # The trimmed replacement context cannot resume an old sampling pass.
                 if generation.get("sampling_pass") == "first":
                     generation["sampling_pass"] = "single"
+                    generation.pop("first_pass_full_span", None)
             elif create_generation:
                 for field in ("context_latent", "context_latent_low"):
                     previous_filename = source_generation.get(field)

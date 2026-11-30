@@ -11,6 +11,7 @@ from comfy_api.latest import InputImpl, io
 from comfy_execution.graph_utils import ExecutionBlocker, GraphBuilder, is_link
 from comfy.utils import ProgressBar
 
+from ..modules.motion_context.core import FPS as H3_NATIVE_FPS
 from ..utils import instrument_node_timing, log_node_info
 from ..utils.h3_presets import get_h3_preset_keys, load_h3_presets, select_h3_preset
 from ..utils.h3_project import (
@@ -64,12 +65,20 @@ TYPE_PROJECT_DATA = io.Custom(io_type="PROJECT_DATA")
 TYPE_H3_PROJECT_STATIC_DATA = io.Custom(io_type="H3_PROJECT_STATIC_DATA")
 H3_CONTEXT_CONTINUITY_MODES = {"context", "context_drift", "context_swap"}
 H3_CONTEXT_SOURCE_FRAMES = 22
+H3_CONTEXT_GENERATION_FRAMES = 34
 
 
 def _first_input(value: Any, default: Any = None) -> Any:
     if isinstance(value, (list, tuple)):
         return value[0] if value else default
     return value if value is not None else default
+
+
+def _h3_continuity_mode(entry: dict[str, Any]) -> str:
+    task = entry.get("task", {})
+    content = task.get("content", {}) if isinstance(task, dict) else {}
+    mode = str(content.get("continuity_mode", "shot")).lower() if isinstance(content, dict) else "shot"
+    return "context" if mode == "context_test" else mode
 
 
 def _raw_project_input(value: Any) -> Any:
@@ -1219,6 +1228,11 @@ class EasyMultiTrackProject(io.ComfyNode):
         first_pass_height = int(info["height"])
         audio_only = (first_pass_width, first_pass_height) == (32, 32)
         fps = float(info["frame_rate"])
+        supports_masked_hold = (
+            sampling_mode in {"single", "dual"}
+            and not audio_only
+            and math.isclose(fps, H3_NATIVE_FPS)
+        )
         target_width, target_height = h3_second_pass_dimensions(
             first_pass_width,
             first_pass_height,
@@ -1251,20 +1265,18 @@ class EasyMultiTrackProject(io.ComfyNode):
             not h3_task_is_passthrough(entry) for _, entry in selected_entries
         )
 
+        geiru_segments = set()
+        if supports_masked_hold:
+            geiru_segments = {
+                index for index, entry in selected_entries
+                if index > 0
+                and _h3_continuity_mode(entry) == "context"
+                and not h3_task_is_passthrough(entry)
+                and h3_locked_audio_track(entry, info) is None
+                and h3_locked_video_track(entry, info) is None
+            }
         first_selected_index, first_selected_entry = selected_entries[0]
-        first_selected_task = first_selected_entry.get("task", {})
-        first_selected_content = (
-            first_selected_task.get("content", {})
-            if isinstance(first_selected_task, dict)
-            else {}
-        )
-        first_selected_continuity = (
-            str(first_selected_content.get("continuity_mode", "shot")).lower()
-            if isinstance(first_selected_content, dict)
-            else "shot"
-        )
-        if first_selected_continuity == "context_test":
-            first_selected_continuity = "context"
+        first_selected_continuity = _h3_continuity_mode(first_selected_entry)
         if (
             first_selected_index > 0
             and first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES
@@ -1312,6 +1324,14 @@ class EasyMultiTrackProject(io.ComfyNode):
                 safe_project_name,
                 first_selected_index,
                 folder_paths.get_output_directory(),
+                geiru_drop=first_selected_index in geiru_segments,
+                geiru_context_frames=(
+                    H3_CONTEXT_SOURCE_FRAMES if first_selected_index in geiru_segments else 0
+                ),
+                require_full_span=(
+                    first_selected_index > 0
+                    and first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES
+                ),
             ):
                 resume_task_index = first_selected_index
                 log_node_info(
@@ -1614,13 +1634,8 @@ class EasyMultiTrackProject(io.ComfyNode):
                 })
                 report_segment_step(1.0)
                 continue
-            continuity_mode = (
-                str(content.get("continuity_mode", "shot")).lower()
-                if isinstance(content, dict)
-                else "shot"
-            )
-            if continuity_mode == "context_test":
-                continuity_mode = "context"
+            continuity_mode = _h3_continuity_mode(entry)
+            geiru_drop = task_index in geiru_segments
             uses_context = continuity_mode in H3_CONTEXT_CONTINUITY_MODES
             uses_swap = continuity_mode in {"context_drift", "context_swap"}
             aligned_task_length: Any = (
@@ -1634,12 +1649,11 @@ class EasyMultiTrackProject(io.ComfyNode):
                 and (previous_hires_context_latent is not None or task_index > 0)
             )
             context_source_frames = H3_CONTEXT_SOURCE_FRAMES
-            context_generation_frames = 34
             if will_have_context_continuity:
                 task_length = graph.node(
                     "ComfyMathExpression",
                     id=f"context_length_{task_index}",
-                    expression=f"a + {context_generation_frames}",
+                    expression=f"a + {H3_CONTEXT_GENERATION_FRAMES}",
                     **{"values.a": task_length},
                 ).out(1)
             report_segment_step(0.10)
@@ -1678,6 +1692,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 audio_vae=audio_vae,
                 conditioning=encoded_conditioning.out(0),
                 latent=encoded_conditioning.out(1),
+                **({"generation_frames": task_length} if geiru_drop else {}),
             )
             base_positive = second_pass_positive = conditioning.out(0)
             if refmod_names:
@@ -1802,6 +1817,14 @@ class EasyMultiTrackProject(io.ComfyNode):
                         video_transition_steps=4,
                         audio_transition_steps=4,
                         video_anchor_only=not audio_only,
+                        **(
+                            {"masked_hold": True}
+                            if supports_masked_hold
+                            and not preserve_source_timing
+                            and task_index != resume_task_index
+                            else {}
+                        ),
+                        **({"geiru_drop": True} if geiru_drop else {}),
                     )
                     positive = motion_context.out(0)
                     first_pass_context_trim_frames = motion_context.out(1)
@@ -1872,6 +1895,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                         id=f"resume_first_pass_{task_index}",
                         project_name=safe_project_name,
                         segment_index=task_index,
+                        resolution="checkpoint",
                     ).out(0)
                 else:
                     report_segment_step(0.32)
@@ -2005,7 +2029,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                         id=f"hires_continuity_{task_index}",
                         current_hires_latent=upscaled_latent,
                         previous_hires_latent=previous_hires_context_latent,
-                        context_length=str(H3_CONTEXT_SOURCE_FRAMES),
+                        context_length=str(context_source_frames),
                         video_transition_steps=4,
                         video_anchor_only=not audio_only,
                     )
@@ -2272,9 +2296,20 @@ class EasyMultiTrackProject(io.ComfyNode):
 
             saved_hires_context_latent = project_hires_context_latent
             saved_low_context_latent = project_low_context_latent
+            geiru_inputs: dict[str, Any] = {}
+            if geiru_drop and context_trim_frames is not None:
+                join_frame = graph.node(
+                    "ComfyMathExpression",
+                    id=f"geiru_join_frame_{task_index}",
+                    expression="a + b",
+                    **{"values.a": base_task_length, "values.b": context_trim_frames},
+                ).out(1)
+                # Both resolutions inherit the audio that was actually delivered.
+                geiru_inputs = {"geiru_source": final_latent, "geiru_join_frame": join_frame}
             hires_trim_inputs: dict[str, Any] = {
                 "latent": saved_hires_context_latent,
                 "context_length": str(context_source_frames),
+                **geiru_inputs,
             }
             if not audio_only and not hires_context_reencoded:
                 hires_trim_inputs.update({"anchor_images": output_images, "vae": vae})
@@ -2287,6 +2322,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 low_trim_inputs: dict[str, Any] = {
                     "latent": saved_low_context_latent,
                     "context_length": str(context_source_frames),
+                    **geiru_inputs,
                 }
                 if not audio_only and not low_context_reencoded:
                     low_anchor_images = low_delivered_images
@@ -2321,15 +2357,12 @@ class EasyMultiTrackProject(io.ComfyNode):
             )
             # A pass-two resume needs the full sampled span, while continuity
             # uses the re-encoded delivered span (also saved as low context).
-            checkpoint_latent = (
-                first_pass_latent if preserve_source_timing else saved_hires_context_latent
-            )
             artifact_inputs: dict[str, Any] = {
                 "project_name": safe_project_name,
                 "project_save": project_save,
                 "segment_index": task_index,
                 "context_latent": (
-                    checkpoint_latent
+                    first_pass_latent
                     if completed_sampling_pass == "first"
                     else runtime_hires_context_latent
                 ),
@@ -2339,12 +2372,11 @@ class EasyMultiTrackProject(io.ComfyNode):
                 "seed": first_pass_seed,
                 "sampling_pass": completed_sampling_pass,
             }
+            if geiru_drop:
+                artifact_inputs["geiru_drop"] = True
+                artifact_inputs["geiru_context_frames"] = context_source_frames
             if has_second_pass or is_selflift:
-                artifact_inputs["context_latent_low"] = (
-                    saved_low_context_latent
-                    if completed_sampling_pass == "first"
-                    else runtime_low_context_latent
-                )
+                artifact_inputs["context_latent_low"] = runtime_low_context_latent
             if previous_artifact is not None:
                 artifact_inputs["previous"] = previous_artifact
             report_segment_step(0.95)

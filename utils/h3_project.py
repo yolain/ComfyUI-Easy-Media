@@ -137,11 +137,11 @@ def save_h3_latent(latent: dict[str, Any], path: Path) -> None:
         raise TypeError(
             "H3 context latent must contain a tensor or NestedTensor samples value"
         )
-    anchor_samples = latent.get("anchor_samples")
-    if anchor_samples is not None:
-        if not isinstance(anchor_samples, torch.Tensor) or anchor_samples.ndim != 5:
-            raise TypeError("H3 context anchor_samples must be a video latent")
-        tensors["anchor_samples"] = anchor_samples
+    for name, dimensions in (("anchor_samples", 5), ("geiru_audio", 4), ("geiru_audio_tail_steps", 0)):
+        if (tensor := latent.get(name)) is not None:
+            if not isinstance(tensor, torch.Tensor) or tensor.ndim != dimensions:
+                raise TypeError(f"H3 context {name} must be a {dimensions}D tensor")
+            tensors[name] = tensor
     temporary = path.with_name(f".{path.name}.tmp")
     try:
         from comfy.utils import save_torch_file
@@ -177,16 +177,14 @@ def load_h3_latent(path: Path) -> dict[str, torch.Tensor]:
     if not isinstance(latent, dict):
         raise ValueError(f"Invalid H3 context latent: {path}")
     samples = latent.get("samples")
-    anchor_samples = latent.get("anchor_samples")
-    if anchor_samples is not None and (
-        not isinstance(anchor_samples, torch.Tensor) or anchor_samples.ndim != 5
-    ):
-        raise ValueError(f"Invalid H3 context anchor latent: {path}")
+    extras = {}
+    for name, dimensions in (("anchor_samples", 5), ("geiru_audio", 4), ("geiru_audio_tail_steps", 0)):
+        if (tensor := latent.get(name)) is not None:
+            if not isinstance(tensor, torch.Tensor) or tensor.ndim != dimensions:
+                raise ValueError(f"Invalid H3 context {name} latent: {path}")
+            extras[name] = tensor
     if isinstance(samples, torch.Tensor):
-        output = {"samples": samples}
-        if anchor_samples is not None:
-            output["anchor_samples"] = anchor_samples
-        return output
+        return {"samples": samples, **extras}
     stream_keys = sorted(
         (
             key
@@ -206,10 +204,7 @@ def load_h3_latent(path: Path) -> dict[str, torch.Tensor]:
         import comfy.nested_tensor
     except ImportError as error:
         raise RuntimeError("ComfyUI NestedTensor support is unavailable") from error
-    output = {"samples": comfy.nested_tensor.NestedTensor(streams)}
-    if anchor_samples is not None:
-        output["anchor_samples"] = anchor_samples
-    return output
+    return {"samples": comfy.nested_tensor.NestedTensor(streams), **extras}
 
 
 def unwrap_list_value(value: Any, default: Any = None) -> Any:
@@ -703,6 +698,10 @@ def has_h3_first_pass_checkpoint(
     project_name: Any,
     segment_index: int,
     output_directory: str | Path | None = None,
+    *,
+    geiru_drop: bool = False,
+    geiru_context_frames: int = 0,
+    require_full_span: bool = False,
 ) -> bool:
     """Return whether the active segment generation can resume at pass two."""
     safe_name = safe_h3_project_name(project_name)
@@ -726,7 +725,12 @@ def has_h3_first_pass_checkpoint(
         json.JSONDecodeError,
     ):
         return False
-    if checkpoint.get("sampling_pass") != "first":
+    if (
+        checkpoint.get("sampling_pass") != "first"
+        or checkpoint.get("geiru_drop", False) != geiru_drop
+        or checkpoint.get("geiru_context_frames", 0) != geiru_context_frames
+        or (require_full_span and not (checkpoint.get("first_pass_full_span") or geiru_drop))
+    ):
         return False
     checkpoint_path = (project_dir / str(filename)).resolve()
     try:
@@ -734,6 +738,24 @@ def has_h3_first_pass_checkpoint(
     except ValueError:
         return False
     return checkpoint_path.is_file()
+
+
+def h3_context_latent_filename(
+    generation: dict[str, Any], resolution: str, *, allow_low_fallback: bool = True
+) -> str | None:
+    high = generation.get("context_latent")
+    low = generation.get("context_latent_low")
+    first_pass = generation.get("sampling_pass") == "first"
+    if resolution == "checkpoint":
+        return high if first_pass else None
+    if first_pass and generation.get("geiru_drop"):
+        return low
+    if resolution == "low":
+        return low or (high if allow_low_fallback else None)
+    # First-pass runs have a low-resolution delivery context and a full checkpoint.
+    if first_pass and generation.get("first_pass_full_span") and low:
+        return low
+    return high
 
 
 def has_h3_context_latent(
@@ -759,12 +781,9 @@ def has_h3_context_latent(
         segment = manifest["segments"][str(int(segment_index))]
         generation = str(int(segment["active_generation"]))
         generation_data = segment["generations"][generation]
-        if resolution == "low":
-            filename = generation_data.get("context_latent_low")
-            if not filename and allow_low_fallback:
-                filename = generation_data["context_latent"]
-        else:
-            filename = generation_data["context_latent"]
+        filename = h3_context_latent_filename(
+            generation_data, resolution, allow_low_fallback=allow_low_fallback,
+        )
     except (
         KeyError,
         OSError,
