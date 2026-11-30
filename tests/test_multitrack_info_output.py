@@ -302,22 +302,22 @@ def _load_basic_module():
     utils_module.image_tensor_data_uris = lambda values, **kwargs: []
     utils_module.video_data_uris = lambda values: []
     utils_module.video_frame_data_uris = lambda values, **kwargs: []
-    utils_module.LLAMACPP_MODEL = "llama.cpp (本地)"
+    utils_module.LLAMACPP_MODEL = "llama.cpp (local)"
+    utils_module.MINIMAX_MODEL = "h3-context-ir (MiniMax official)"
     utils_module.OPENAI_COMPATIBLE_MODEL = "openai_compatible (local)"
     utils_module.OPENAI_LOCAL_DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
-    utils_module.MINIMAX_MODEL = "h3-context-ir (海螺官方)"
     utils_module.PROMPT_ENHANCER_MODELS = [
         utils_module.MINIMAX_MODEL,
-        "doubao (火山引擎)",
-        "glm (智谱)",
+        "doubao (Volcengine)",
+        "glm (Zhipu)",
         "doubao (RunningHub)",
         "glm (RunningHub)",
         utils_module.LLAMACPP_MODEL,
         utils_module.OPENAI_COMPATIBLE_MODEL,
     ]
     utils_module.PROMPT_ENHANCER_MAX_TOKENS = {
-        "doubao (火山引擎)": (4096, 131072),
-        "glm (智谱)": (65536, 131072),
+        "doubao (Volcengine)": (4096, 131072),
+        "glm (Zhipu)": (65536, 131072),
         "doubao (RunningHub)": (4096, 131072),
         "glm (RunningHub)": (65536, 131072),
         utils_module.LLAMACPP_MODEL: (512, 768),
@@ -879,11 +879,11 @@ def test_multitrack_task_output_uses_separate_mod_limits_for_timeline_segments(m
         ]}],
     }
     task_output = module.MultiTrackTaskOutput
-    assert task_output.execute(info, task_index=0, prompt_format="default").values[9] == [
+    assert task_output.execute(info, task_index=0, prompt_format="default").values[10] == [
         (name, 1.0) for name in names[:8]
     ]
     loads.clear()
-    assert task_output.execute(info, task_index=-1, prompt_format="default").values[9] == [
+    assert task_output.execute(info, task_index=-1, prompt_format="default").values[10] == [
         (name, 1.0) for name in names
     ]
     assert loads == names
@@ -2893,6 +2893,7 @@ def test_multitrack_task_output_schema_and_task_media_selection():
         "SYSTEM_PROMPT", "USER_PROMPT", "TYPE", "LENGTH", "IMAGES", "AUDIO", "VIDEO",
         "IMAGE_INDEXES",
         "LOCKED_AUDIO",
+        "MEDIA_SIGNATURE",
         "mods",
     ]
 
@@ -2940,6 +2941,7 @@ def test_multitrack_task_output_schema_and_task_media_selection():
         selected_video,
         image_indexes,
         locked_audio,
+        media_signature,
         mods,
     ) = result.values
     assert system_prompt == ""
@@ -2947,6 +2949,7 @@ def test_multitrack_task_output_schema_and_task_media_selection():
     assert task_type == "rv2v"
     assert length == 5
     assert locked_audio is None
+    assert media_signature == ""
     assert mods == []
     assert selected_images == [images[1], images[2]]
     assert selected_audio[0]["waveform"].flatten().tolist() == list(range(4, 12))
@@ -3037,7 +3040,7 @@ def test_multitrack_task_output_restores_project_runtime_media_cache():
     )
 
     assert second is first
-    assert tracks_info["_easy_media_cache_status"]["task_output"] == "命中恢复缓存"
+    assert tracks_info["_easy_media_cache_status"]["task_output"] == "restored from cache"
 
 
 def test_multitrack_task_output_restores_media_without_reusing_previous_run_refmods(monkeypatch):
@@ -3068,15 +3071,15 @@ def test_multitrack_task_output_restores_media_without_reusing_previous_run_refm
     second = module.MultiTrackTaskOutput.execute(info, prompt_format="default")
     assert len(loads) == 1
     assert first[1] == second[1] == "<Video 1>"
-    assert first[9] == second[9] == [(loads[0], 1.0)]
-    assert cache_status["task_output"] == "命中恢复缓存"
-    assert next(iter(runtime_cache.values()))[9] == []
+    assert first[10] == second[10] == [(loads[0], 1.0)]
+    assert cache_status["task_output"] == "restored from cache"
+    assert next(iter(runtime_cache.values()))[10] == []
 
     info["_refmod_context"] = {"names": ["subject"], "cache": module.RefModLoadCache()}
     fresh_run = module.MultiTrackTaskOutput.execute(info, prompt_format="default")
     assert len(loads) == 2
-    assert fresh_run[9] == [(loads[1], 1.0)]
-    assert cache_status["task_output"] == "命中恢复缓存"
+    assert fresh_run[10] == [(loads[1], 1.0)]
+    assert cache_status["task_output"] == "restored from cache"
 
 
 def test_multitrack_task_output_uses_selected_user_prompt_variant():
@@ -5018,7 +5021,7 @@ def test_multitrack_task_output_rewrites_refmod_prompt_tags(
 
     assert result.values[1] == expected
     assert task_content["user_prompt_b"] == source
-    assert result.values[9] == ([] if mute_mods else [("a", 1.0), ("b", 1.0)])
+    assert result.values[10] == ([] if mute_mods else [("a", 1.0), ("b", 1.0)])
 
 
 def test_multitrack_task_output_prompt_relay_joins_task_fragments_inside_marker_ranges(monkeypatch):

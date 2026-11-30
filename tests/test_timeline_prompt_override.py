@@ -86,7 +86,7 @@ def _load_basic_module(monkeypatch):
     comfy_api.latest = latest
 
     utils = types.ModuleType("easy_media.utils")
-    utils.__path__ = []
+    utils.__path__ = [str(Path(__file__).resolve().parents[1] / "utils")]
     utils.unload_comfyui_models = lambda: None
     utils.FFMPEG_RESIZE_METHODS = frozenset()
     utils.audio_db_to_gain = lambda value: value
@@ -115,6 +115,7 @@ def _load_basic_module(monkeypatch):
     utils.multitrack_slot_media_types = lambda *args, **kwargs: set()
     utils.multitrack_task_images_with_shared = lambda images, shared: images
     utils.resize_video_with_ffmpeg = lambda *args, **kwargs: None
+    utils.render_single_video_segment_with_ffmpeg = lambda *args, **kwargs: None
     utils.resolve_video_path = lambda *args, **kwargs: None
     utils.silence = lambda *args, **kwargs: None
     utils.split_list_outputs = lambda values, output_count=10: (
@@ -127,10 +128,10 @@ def _load_basic_module(monkeypatch):
     utils.image_tensor_data_uris = lambda values, **kwargs: []
     utils.video_data_uris = lambda values: []
     utils.video_frame_data_uris = lambda values, **kwargs: []
-    utils.LLAMACPP_MODEL = "llama.cpp (本地)"
+    utils.LLAMACPP_MODEL = "llama.cpp (local)"
+    utils.MINIMAX_MODEL = "h3-context-ir (MiniMax official)"
     utils.OPENAI_COMPATIBLE_MODEL = "openai_compatible (local)"
     utils.OPENAI_LOCAL_DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
-    utils.MINIMAX_MODEL = "h3-context-ir (海螺官方)"
     utils.PROMPT_ENHANCER_MODELS = [utils.MINIMAX_MODEL]
     utils.PROMPT_ENHANCER_MAX_TOKENS = {}
     utils.PromptEnhancerApiError = RuntimeError
