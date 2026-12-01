@@ -17,6 +17,7 @@ import { DEFAULT_PROJECT_DATA } from '@/types/project'
 import { suppressCompareVideoDefaultPreview } from '@/lib/compare-video-node'
 import { installWorkflowSubmission } from '@/lib/workflow-submission'
 import { installProjectSamplingPreview } from '@/lib/project-sampling-preview-node'
+import { installPromptEnhancerApiImport, migratePromptEnhancerInputs } from '@/lib/prompt-enhancer-account-node'
 
 declare const __COMFY_EASY_MEDIA_GLOBAL_CSS__: string;
 
@@ -53,6 +54,7 @@ comfyApp.registerExtension({
   async setup() {
     installWidgetTheme()
     installWorkflowSubmission(comfyApp)
+    installPromptEnhancerApiImport(comfyApp)
     addInlineStyles(
       __COMFY_EASY_MEDIA_GLOBAL_CSS__,
       `${import.meta.env.PROJECT_NAME}-globals`,
@@ -68,6 +70,10 @@ comfyApp.registerExtension({
     installEasyMediaSyncPlay(nodeType, nodeData)
     suppressCompareVideoDefaultPreview(nodeType, nodeData)
     installProjectSamplingPreview(nodeType, nodeData, comfyApp)
+  },
+
+  beforeConfigureGraph(graphData) {
+    migratePromptEnhancerInputs(graphData)
   },
 
   getNodeMenuItems(node) {

@@ -810,6 +810,76 @@ def normalize_video_images(
     return cropped.contiguous(), True
 
 
+def _decode_scaled_video_file(video: Any, ffmpeg: str, frame_rate: int, max_size: int) -> torch.Tensor:
+    from comfy_api.latest import InputImpl
+
+    start, duration = video.get_active_trim_window()
+    crop = video.get_active_crop_rect()
+    filters = []
+    if crop:
+        x, y, width, height = crop
+        filters.append(f"crop={width}:{height}:{x}:{y}")
+    filters.extend([
+        f"scale='min(iw,{max_size})':'min(ih,{max_size})':force_original_aspect_ratio=decrease",
+        f"fps=fps={frame_rate}:start_time=0",
+    ])
+    with tempfile.TemporaryDirectory(prefix="easy-media-clip-video-") as directory:
+        source = video.get_stream_source()
+        if isinstance(source, io.BytesIO):
+            input_path = Path(directory) / "source"
+            input_path.write_bytes(source.getbuffer())
+            source = str(input_path)
+        output_path = str(Path(directory) / "frames.nut")
+        result = subprocess.run(
+            [
+                ffmpeg, "-v", "error",
+                *(["-ss", str(start)] if start else []), "-i", source,
+                *(["-t", str(duration)] if duration else []),
+                "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", ",".join(filters),
+                "-pix_fmt", "rgb24", "-c:v", "rawvideo", "-threads", "1", "-f", "nut", output_path,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").strip()
+            raise RuntimeError(f"Unable to decode CLIP video frames: {detail}")
+        return InputImpl.VideoFromFile(output_path).get_components().images
+
+
+def video_frame_batch(video: Any, *, frame_rate: int, max_size: int) -> torch.Tensor:
+    """Return spatially bounded frames at the frame rate expected by the text encoder."""
+    from comfy_api.latest import InputImpl
+
+    if isinstance(video, InputImpl.VideoFromFile):
+        ffmpeg = get_ffmpeg_path()
+        if ffmpeg is not None:
+            return _decode_scaled_video_file(video, ffmpeg, frame_rate, max_size)
+
+    components = video.get_components()
+    frames = components.images
+    source_rate = float(components.frame_rate)
+    if not math.isfinite(source_rate) or source_rate <= 0:
+        raise ValueError("VIDEO frame rate must be positive and finite.")
+    if frames.shape[0] == 0:
+        return frames
+
+    height, width = frames.shape[1:3]
+    if max(height, width) > max_size:
+        from .image import resize_image
+
+        scale = max_size / max(height, width)
+        resized_height, resized_width = max(1, round(height * scale)), max(1, round(width * scale))
+        frames = torch.cat([
+            resize_image(batch, resized_width, resized_height, "stretch") for batch in frames.split(8)
+        ])
+    if source_rate == frame_rate:
+        return frames
+    frame_count = math.ceil(frames.shape[0] * frame_rate / source_rate)
+    indices = torch.arange(frame_count, device=frames.device) * (source_rate / frame_rate)
+    return frames.index_select(0, indices.long().clamp_max(frames.shape[0] - 1))
+
+
 def extract_merge_spec(video: Any) -> MergeSpec:
     """Extract a MergeSpec from a VideoInput object for compatibility checks."""
     components = video.get_components()
