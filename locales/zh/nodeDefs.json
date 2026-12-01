@@ -1281,7 +1281,15 @@
       "context_length": { "name": "视频上下文长度" },
       "video_transition_steps": { "name": "视频过渡步数" },
       "audio_transition_steps": { "name": "音频过渡步数" },
-      "video_anchor_only": { "name": "仅视频锚点" }
+      "video_anchor_only": { "name": "仅视频锚点" },
+      "masked_hold": {
+        "name": "掩码锁定",
+        "tooltip": "实验功能。在采样潜空间中锁定完整的音视频前缀。"
+      },
+      "geiru_drop": {
+        "name": "Geiru 裁尾",
+        "tooltip": "配合掩码锁定使用上一片段保存的 Geiru 音频过渡。"
+      }
     },
     "outputs": {
       "0": { "name": "条件" },

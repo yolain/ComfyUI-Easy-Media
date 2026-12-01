@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import math
+from functools import cache
 from typing import Any
 
 import torch
@@ -16,6 +18,70 @@ CONTEXT_SWAP_NOISE_ALPHA = 0.45
 CONTEXT_SWAP_NOISE_ALPHA_END = 0.10
 CONTEXT_SWAP_NOISE_RAMP_STEPS = 2
 REENCODED_ANCHOR_FRAMES = 5
+GEIRU_AUDIO_RELEASE_STEPS = 12
+GEIRU_AUDIO_TAIL_STEPS = round(12 * FRAME_RESCALE)
+LEGACY_GEIRU_AUDIO_TAIL_STEPS = round(17 * FRAME_RESCALE)
+
+
+def _check_native_layout(packed_layout: Any) -> None:
+    """Verify the video and audio coordinates Motion Context depends on."""
+    video = torch.empty((1, 24, 1, 4, 6), device="cpu")
+    audio_steps = 40
+    audio_end = 8.0
+    audio_start = audio_end - audio_steps
+    audio = torch.empty((1, 32, 2, audio_steps), device="cpu")
+    keyframes = [
+        {"resolved_frame_index": 0, "latent": video},
+        {"resolved_frame_index": 3, "latent": video},
+        {"resolved_frame_index": audio_start / FRAME_RESCALE, "audio_latent": audio},
+    ]
+    for refs in (None, [{"kind": "audio", "ref_audio_t": 8}]):
+        layout = packed_layout(7, 7, 4, 6, 16, keyframes=keyframes, refs=refs)
+        positions = layout.position_ids[:, 0]
+        origin = next(
+            float(positions[start]) for start, _, kind in layout.segments if kind == "video"
+        )
+        video_offsets = [
+            float(positions[start]) - origin
+            for start, _, kind in layout.segments
+            if kind == "cond"
+        ]
+        if len(video_offsets) != 2 or not all(
+            math.isclose(actual, expected, rel_tol=0, abs_tol=1e-8)
+            for actual, expected in zip(video_offsets, (0, 3 * FRAME_RESCALE))
+        ):
+            raise RuntimeError(
+                f"video keyframe offsets are {video_offsets} with refs={bool(refs)}"
+            )
+        audio_spans = [
+            positions[start:end]
+            for start, end, kind in layout.segments
+            if kind == "cond_audio"
+        ]
+        if len(audio_spans) != 1 or audio_spans[0].numel() != 2 * audio_steps:
+            raise RuntimeError("the audio keyframe no longer produces the expected stereo span")
+        audio_offsets = audio_spans[0] - origin
+        if not (
+            math.isclose(float(audio_offsets.min()), audio_start, rel_tol=0, abs_tol=1e-8)
+            and math.isclose(float(audio_offsets.max()) + 1, audio_end, rel_tol=0, abs_tol=1e-8)
+        ):
+            raise RuntimeError(
+                f"fractional negative audio keyframe moved with refs={bool(refs)}"
+            )
+
+
+@cache
+def _ensure_native_layout() -> None:
+    # Import on use so H3 layout support is only required for Motion Context.
+    try:
+        from comfy.ldm.minimax.model import PackedLayout
+
+        _check_native_layout(PackedLayout)
+    except Exception as error:
+        raise RuntimeError(
+            "H3 Motion Context requires compatible native audio/video keyframes "
+            f"(ComfyUI 0.34.0+). Layout check failed: {error}"
+        ) from error
 
 
 def _pixel_frames(latent_steps: int) -> int:
@@ -135,6 +201,16 @@ def _steps_for_frames(frame_count: int) -> int | None:
     return steps if covered == frame_count else None
 
 
+def _snap_context_frames(requested: int, available: int) -> int:
+    frames = min(requested, available)
+    if frames < 1:
+        raise ValueError("easy h3 motion context: no frames are available to hold")
+    snapped = next(grid for grid in VIDEO_RUN_GRID if grid <= frames)
+    if snapped != frames:
+        LOGGER.warning("Context length %d is off the H3 VAE grid; using %d", frames, snapped)
+    return snapped
+
+
 def _video_tail_from_latent(
     latent: dict[str, Any], frame_count: int
 ) -> tuple[list[torch.Tensor], list[int], int]:
@@ -223,7 +299,8 @@ def trim_motion_context_latent(
     context_length: int | str = "22",
 ) -> dict[str, Any]:
     """Copy only the H3 AV tail needed by the next context segment to CPU."""
-    frame_count = int(context_length)
+    available_frames = _pixel_frames(int(_video_from_latent(latent).shape[2]))
+    frame_count = min(int(context_length), available_frames)
     video, start, steps, covered = _video_tail_bounds(latent, frame_count)
     audio, _, _ = _audio_tail_from_latent(latent, covered)
     video = video[:1, :, start : start + steps].detach()
@@ -232,6 +309,12 @@ def trim_motion_context_latent(
         for stream in (video, audio)
     )
     output = {"samples": _official_nested_tensor(streams)}
+    if (geiru_audio := latent.get("geiru_audio")) is not None:
+        if not isinstance(geiru_audio, torch.Tensor) or geiru_audio.ndim != 4:
+            raise ValueError("Geiru drop requires an H3 audio handoff latent")
+        output["geiru_audio"] = geiru_audio.detach().to(device="cpu", copy=True).contiguous()
+        if (tail_steps := latent.get("geiru_audio_tail_steps")) is not None:
+            output["geiru_audio_tail_steps"] = tail_steps.detach().to(device="cpu", copy=True)
     anchor_samples = latent.get("anchor_samples")
     if anchor_samples is not None:
         if not isinstance(anchor_samples, torch.Tensor) or anchor_samples.ndim != 5:
@@ -242,6 +325,27 @@ def trim_motion_context_latent(
             anchor_samples.detach().to(device="cpu", copy=True).contiguous()
         )
     return output
+
+
+def capture_geiru_audio(
+    latent: dict[str, Any], join_frame: int
+) -> dict[str, torch.Tensor]:
+    """Keep the native audio immediately after the delivery cut."""
+    streams = _streams_from_latent(latent)
+    if len(streams) < 2 or streams[1].ndim != 4 or streams[1].shape[2] != 2:
+        raise ValueError("Geiru drop requires an H3 stereo audio latent")
+    audio = streams[1]
+    join = round(int(join_frame) * FRAME_RESCALE)
+    end = min(join + GEIRU_AUDIO_TAIL_STEPS, audio.shape[-1])
+    if join <= 0 or end <= join:
+        raise ValueError(
+            f"Geiru drop needs audio after latent step {join}, "
+            f"but the segment has {audio.shape[-1]} steps"
+        )
+    return {
+        "geiru_audio": audio[:1, ..., join:end].detach().to(device="cpu", copy=True).contiguous(),
+        "geiru_audio_tail_steps": torch.tensor(end - join, dtype=torch.int64, device="cpu"),
+    }
 
 
 def apply_context_swap_noise(
@@ -404,12 +508,30 @@ def _native_keyframe_stats(conditioning: Any) -> tuple[int, int]:
     return max_video, max_audio
 
 
+def _copy_context_prefix(
+    target: torch.Tensor,
+    source: torch.Tensor,
+    time_dim: int,
+    existing_mask: torch.Tensor | None,
+) -> None:
+    step_count = source.shape[time_dim]
+    prefix = target.narrow(time_dim, 0, step_count)
+    source = source.to(device=prefix.device, dtype=prefix.dtype)
+    if existing_mask is not None:
+        mask_prefix = existing_mask.expand_as(target).narrow(time_dim, 0, step_count)
+        source = torch.where(mask_prefix.to(device=prefix.device) == 0, prefix, source)
+    prefix.copy_(source)
+
+
 def _hard_av_latent(
     latent: dict[str, Any],
     context_latent: dict[str, Any],
     video_frames: int,
     video_transition_steps: int,
     audio_transition_steps: int,
+    *,
+    masked_hold: bool = False,
+    geiru_drop: bool = False,
 ) -> dict[str, Any]:
     """Copy previous video/audio tails into the current H3 sampling seed."""
     existing_video_mask, existing_audio_mask = _noise_mask_streams(latent)
@@ -432,12 +554,11 @@ def _hard_av_latent(
             "easy h3 hard context: target video/audio batch sizes differ"
         )
 
-    video_blocks, _, covered = _video_tail_from_latent(
+    previous_video, video_start, video_steps, covered = _video_tail_bounds(
         context_latent,
         int(video_frames),
     )
-    copied_video = torch.cat(video_blocks, dim=2)
-    video_steps = int(copied_video.shape[2])
+    copied_video = previous_video[:1, :, video_start : video_start + video_steps]
     if covered != int(video_frames):
         raise RuntimeError("easy h3 hard context: video context span changed")
     if video_steps < 1 or video_steps >= int(target_video.shape[2]):
@@ -453,10 +574,6 @@ def _hard_av_latent(
             "easy h3 hard context: context and target video latent shapes differ"
         )
     output_video = target_video.clone()
-    output_video[:, :, :video_steps] = copied_video.to(
-        device=output_video.device,
-        dtype=output_video.dtype,
-    )
     video_mask = torch.ones_like(output_video[:, :1], dtype=torch.float32)
     temporal_mask = video_mask.permute(0, 1, 3, 4, 2)
     video_locked, video_ramp = _release_mask_inside_prefix(
@@ -470,6 +587,31 @@ def _hard_av_latent(
         context_latent,
         int(video_frames),
     )
+    if masked_hold and audio_steps != round(covered * FRAME_RESCALE):
+        raise ValueError(
+            "easy h3 masked hold: the previous audio cannot fill the context prefix"
+        )
+    if geiru_drop and (geiru_audio := context_latent.get("geiru_audio")) is not None:
+        if not isinstance(geiru_audio, torch.Tensor) or geiru_audio.ndim != 4:
+            raise ValueError("Geiru drop requires an H3 audio handoff latent")
+        stored_tail_steps = context_latent.get("geiru_audio_tail_steps")
+        tail_steps = (
+            LEGACY_GEIRU_AUDIO_TAIL_STEPS if stored_tail_steps is None
+            else int(stored_tail_steps.item())
+        )
+        if not 0 < tail_steps <= LEGACY_GEIRU_AUDIO_TAIL_STEPS:
+            raise ValueError("Geiru audio tail length is invalid")
+        join = geiru_audio.shape[-1] - tail_steps
+        if join < 0 or geiru_audio.shape[:3] != copied_audio.shape[:3]:
+            raise ValueError("Geiru audio handoff is incompatible with the context audio")
+        extra_steps = max(
+            0, min(tail_steps, GEIRU_AUDIO_TAIL_STEPS, target_audio.shape[-1] - audio_steps - 1)
+        )
+        if extra_steps:
+            handoff = geiru_audio[..., join : join + extra_steps].to(copied_audio)
+            copied_audio = torch.cat((copied_audio, handoff), dim=-1)
+            audio_steps += extra_steps
+            audio_transition_steps = min(GEIRU_AUDIO_RELEASE_STEPS, extra_steps)
     if audio_steps < 1 or audio_steps >= int(target_audio.shape[-1]):
         raise ValueError(
             "easy h3 hard context: copied audio prefix must be shorter than target"
@@ -479,10 +621,6 @@ def _hard_av_latent(
             "easy h3 hard context: context and target audio latent shapes differ"
         )
     output_audio = target_audio.clone()
-    output_audio[..., :audio_steps] = copied_audio.to(
-        device=output_audio.device,
-        dtype=output_audio.dtype,
-    )
     audio_mask = torch.ones_like(output_audio[:, :1], dtype=torch.float32)
     audio_locked, audio_ramp = _release_mask_inside_prefix(
         audio_mask,
@@ -499,12 +637,19 @@ def _hard_av_latent(
         existing_audio_mask,
         "audio",
     )
+    _copy_context_prefix(
+        output_video, copied_video, 2, existing_video_mask if masked_hold else None
+    )
+    _copy_context_prefix(
+        output_audio, copied_audio, -1, existing_audio_mask if masked_hold else None
+    )
     output = latent.copy()
     output["samples"] = _official_nested_tensor((output_video, output_audio))
     output["noise_mask"] = _official_nested_tensor((video_mask, audio_mask))
     LOGGER.info(
-        "Hard AV context: video=%d steps/%d frames (lock=%d ramp=%s), "
+        "%s AV context: video=%d steps/%d frames (lock=%d ramp=%s), "
         "audio=%d steps/%d frames (overhang=%.3f lock=%d ramp=%s)",
+        "Masked hold" if masked_hold else "Hard",
         video_steps,
         covered,
         video_locked,
@@ -675,6 +820,26 @@ def apply_hard_motion_context(
     )
 
 
+def apply_masked_motion_context(
+    conditioning: Any,
+    latent: dict[str, Any],
+    context_latent: dict[str, Any],
+    context_length: int | str = "22",
+    *,
+    geiru_drop: bool = False,
+) -> tuple[Any, int, dict[str, Any]]:
+    """Hold the preceding AV prefix in the target latent and keep later guides."""
+    available_frames = _pixel_frames(int(_video_from_latent(context_latent).shape[2]))
+    frames = _snap_context_frames(int(context_length), available_frames)
+    _ensure_native_layout()
+    output = _hard_av_latent(
+        latent, context_latent, frames, 0, 0, masked_hold=True, geiru_drop=geiru_drop
+    )
+    target_frames = _pixel_frames(int(_video_from_latent(latent).shape[2]))
+    conditioning = _replace_head_keyframes(conditioning, frames, target_frames, [])
+    return conditioning, frames, output
+
+
 def build_hard_motion_context(
     conditioning: Any,
     trim_frames: int,
@@ -784,13 +949,15 @@ def apply_hires_anchor_continuity(
     anchor_length: int | str = str(REENCODED_ANCHOR_FRAMES),
 ) -> tuple[dict[str, Any], int]:
     """Hard-pin a re-encoded boundary anchor during ordinary hi-res refine."""
+    available_frames = _pixel_frames(int(_video_from_latent(previous_hires_latent).shape[2]))
+    context_frames = _snap_context_frames(int(context_length), available_frames)
     output = _reencoded_anchor_av_latent(
         current_hires_latent,
         _video_anchor_from_context_latent(
             previous_hires_latent,
             int(anchor_length),
         ),
-        context_frames=int(context_length),
+        context_frames=context_frames,
         anchor_frames=int(anchor_length),
     )
     masks = _streams_from_latent({"samples": output["noise_mask"]})
@@ -800,7 +967,7 @@ def apply_hires_anchor_continuity(
     masks[1] = torch.zeros_like(samples[1][:, :1], dtype=torch.float32)
     output["noise_mask"] = _official_nested_tensor(tuple(masks))
     LOGGER.info("HiRes anchor continuity: second-pass audio is frozen")
-    return output, int(context_length)
+    return output, context_frames
 
 
 def apply_motion_context(
@@ -845,26 +1012,14 @@ def apply_motion_context(
         available_frames = int(context_frames.shape[0])
         source_kind = "pixels"
 
-    requested_frames = int(context_length)
-    pinned_frames = min(requested_frames, available_frames)
-    if pinned_frames < 1:
-        raise ValueError("easy h3 motion context: no frames are available to pin")
-    snapped_frames = next(
-        grid for grid in VIDEO_RUN_GRID if grid <= pinned_frames
-    )
-    if snapped_frames != pinned_frames:
-        LOGGER.warning(
-            "Context length %d is off the H3 VAE grid; using %d",
-            pinned_frames,
-            snapped_frames,
-        )
-    pinned_frames = snapped_frames
+    pinned_frames = _snap_context_frames(int(context_length), available_frames)
     if pinned_frames >= target_frames:
         raise ValueError(
             "easy h3 motion context: the pinned context must be shorter than "
             "the target clip"
         )
 
+    _ensure_native_layout()
     if source_kind == "latent":
         blocks, offsets, span = _video_tail_from_latent(
             context_latent,
@@ -927,6 +1082,27 @@ def apply_motion_context(
             "audio_latent": audio_latent,
         }
 
+    if audio_keyframe is not None:
+        keyframes.append(audio_keyframe)
+    output = _replace_head_keyframes(conditioning, span, target_frames, keyframes)
+    LOGGER.info(
+        "Pinned %d H3 frames as %d blocks; trim=%d, audio=%d frames/%d steps",
+        pinned_frames,
+        len(blocks),
+        span,
+        audio_frames,
+        audio_steps,
+    )
+    return output, span
+
+
+def _replace_head_keyframes(
+    conditioning: Any,
+    span: int,
+    target_frames: int,
+    keyframes: list[dict[str, Any]],
+) -> Any:
+    """Remove conflicting head anchors while preserving later audio/video guides."""
     output = []
     dropped_positions: list[int | float] = []
     for embedding, metadata in conditioning:
@@ -944,23 +1120,12 @@ def apply_motion_context(
                 dropped_positions.append(position)
                 continue
             kept_keyframes.append(dict(keyframe))
-        native_keyframes = keyframes + (
-            [audio_keyframe] if audio_keyframe is not None else []
-        )
-        values["minimax_keyframes"] = kept_keyframes + native_keyframes
+        values["minimax_keyframes"] = kept_keyframes + keyframes
         output.append([embedding, values])
 
     if dropped_positions:
         LOGGER.warning(
-            "Dropped existing keyframe anchors inside the pinned head: %s",
+            "Dropped existing keyframe anchors inside the context prefix: %s",
             sorted(set(dropped_positions)),
         )
-    LOGGER.info(
-        "Pinned %d H3 frames as %d blocks; trim=%d, audio=%d frames/%d steps",
-        pinned_frames,
-        len(blocks),
-        span,
-        audio_frames,
-        audio_steps,
-    )
-    return output, span
+    return output

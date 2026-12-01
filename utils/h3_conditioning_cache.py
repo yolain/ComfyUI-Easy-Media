@@ -62,10 +62,13 @@ def h3_encoder_signature(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def h3_conditioning_entry_signature(encoder_signature: str, prompt: str) -> str:
-    """Key a segment's conditioning to the exact text sent to the encoder."""
+def h3_conditioning_entry_signature(
+    encoder_signature: str, prompt: str, generation_frames: int | None = None
+) -> str:
+    """Key a segment's conditioning to its prompt and optional generation span."""
     prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-    return f"{encoder_signature}:{prompt_hash}"
+    signature = f"{encoder_signature}:{prompt_hash}"
+    return signature if generation_frames is None else f"{signature}:{int(generation_frames)}"
 
 
 def h3_conditioning_cache_path(cache_dir: Path, segment_index: int) -> Path:
