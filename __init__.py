@@ -7,6 +7,7 @@ from typing_extensions import override
 from comfy_api.latest import ComfyAPI, ComfyExtension, io
 from aiohttp import web
 from .nodes import *
+from .nodes.basic import migrate_multitrack_prompt_enhancer_inputs
 from .routes import *
 from .utils.bernini_s2v_model_patch import apply_bernini_s2v_model_patches
 
@@ -49,6 +50,7 @@ else:
 class EasyMediaExtension(ComfyExtension):
     @override
     async def on_load(self) -> None:
+        server.PromptServer.instance.add_on_prompt_handler(migrate_multitrack_prompt_enhancer_inputs)
         widget_ids = ["project_name", "segment_start_number", "segment_count", "project_save"]
         await ComfyAPI().node_replacement.register(io.NodeReplace(
             new_node_id=EasySaveVideosToProject.define_schema().node_id,
@@ -70,6 +72,7 @@ class EasyMediaExtension(ComfyExtension):
             MultiImagesLoader,
             MultiTrackTaskOutput,
             MultiTrackPromptEnhancer,
+            MultiTrackCustomClipGenerate,
             MultiTrackPromptEnhanceToProject,
             MultiTrackPromptEnhanceToProjectApply,
             MultiTrackPromptEnhancerImageListBridge,
