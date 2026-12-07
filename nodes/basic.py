@@ -98,7 +98,7 @@ from ..utils.multitrack import (
     multitrack_audio_lock_is_effective,
     multitrack_runtime_cache,
 )
-from ..utils.video import extract_video_audio
+from ..utils.video import extract_video_audio, video_frame_batch
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +231,8 @@ CATEGORY_VIDEO = "EasyUse/Video"
 PROMPT_FORMAT_OPTIONS = ["default", "promptRelay"]
 LLAMA_CPP_INSTRUCT_NODE_ID = "llama_cpp_instruct_adv"
 LLAMA_CPP_IMAGE_LIST_BRIDGE_NODE_ID = "easy multiTrackPromptEnhancerImageListBridge"
+MULTITRACK_PROMPT_ENHANCER_NODE_ID = "easy multiTrackPromptEnhancer"
+MULTITRACK_PROMPT_PROJECT_NODE_ID = "easy multitrackPromptEnhanceToProject"
 MULTITRACK_PROMPT_PROJECT_APPLY_NODE_ID = (
     "easy multiTrackPromptEnhanceToProjectApply"
 )
@@ -3527,6 +3529,83 @@ class MultiTrackTaskOutput(io.ComfyNode):
         return output
 
 
+CUSTOM_CLIP_MODEL = "custom_clip (local)"
+TEXT_GENERATE_V2_NODE_ID = "TextGenerateV2"
+MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID = "easy multiTrackCustomClipGenerate"
+CUSTOM_CLIP_MAX_LENGTH = 512
+CUSTOM_CLIP_MAX_LENGTH_LIMIT = 32768
+CUSTOM_CLIP_TEMPERATURE = 0.7
+CUSTOM_CLIP_MEDIA_LIMITS = {"images": 50, "audios": 100, "videos": 100}
+
+
+def _custom_clip_context(task_index: int | None) -> str:
+    return CUSTOM_CLIP_MODEL if task_index is None else f"{CUSTOM_CLIP_MODEL} (task segment {task_index + 1})"
+
+
+def _custom_clip_generation_inputs(model: dict) -> dict[str, object]:
+    clip = _unwrap_singleton_container(model.get("clip"))
+    if clip is None:
+        raise ValueError(f"Connect a CLIP model when {CUSTOM_CLIP_MODEL} is selected.")
+    if TEXT_GENERATE_V2_NODE_ID not in comfy_nodes.NODE_CLASS_MAPPINGS:
+        raise RuntimeError(f"{CUSTOM_CLIP_MODEL} requires a ComfyUI version with TextGenerateV2.")
+    max_length = _unwrap_list_scalar(model.get("max_length"), CUSTOM_CLIP_MAX_LENGTH)
+    if not 1 <= max_length <= CUSTOM_CLIP_MAX_LENGTH_LIMIT:
+        raise ValueError(
+            f"{CUSTOM_CLIP_MODEL} max_length must be between 1 and "
+            f"{CUSTOM_CLIP_MAX_LENGTH_LIMIT}, got {max_length}."
+        )
+    return {
+        "clip": clip,
+        "max_length": max_length,
+        "temperature": _unwrap_list_scalar(model.get("temperature"), CUSTOM_CLIP_TEMPERATURE),
+        "thinking": _unwrap_list_scalar(model.get("thinking"), False),
+    }
+
+
+def _custom_clip_media(
+    images: list | torch.Tensor | None,
+    video: list | object | None,
+    audio: list | dict | None,
+    task_index: int | None = None,
+) -> dict[str, list]:
+    media = {
+        "images": [item for item in _as_list_input(images) if item is not None],
+        "audios": iter_valid_audio_inputs(_as_list_input(audio)),
+        "videos": [item for item in _as_list_input(video) if item is not None],
+    }
+    for media_type, batches in media.items():
+        limit = CUSTOM_CLIP_MEDIA_LIMITS[media_type]
+        if len(batches) > limit:
+            raise ValueError(
+                f"{_custom_clip_context(task_index)} received {len(batches)} {media_type} batches. "
+                f"TextGenerateV2 allows at most {limit}."
+            )
+    return media
+
+
+def migrate_multitrack_prompt_enhancer_inputs(request: dict[str, object]) -> dict[str, object]:
+    """Update legacy model selections and llama.cpp links in submitted API prompts."""
+    prompt = request.get("prompt")
+    if not isinstance(prompt, dict):
+        return request
+    for node in prompt.values():
+        if not isinstance(node, dict) or node.get("class_type") not in (
+            MULTITRACK_PROMPT_ENHANCER_NODE_ID,
+            MULTITRACK_PROMPT_PROJECT_NODE_ID,
+        ):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        if inputs.get("model") == "Custom CLIP (自定义)":
+            inputs["model"] = CUSTOM_CLIP_MODEL
+        if "llama_model" in inputs:
+            legacy_model = inputs.pop("llama_model")
+            if inputs.get("model") == LLAMACPP_MODEL:
+                inputs.setdefault("model.llama_model", legacy_model)
+    return request
+
+
 class MultiTrackPromptEnhancer(io.ComfyNode):
     @staticmethod
     def _api_key_input() -> object:
@@ -3577,6 +3656,16 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                 if model_name == LLAMACPP_MODEL:
                     inputs.extend(
                         [
+                            TYPE_LLAMACPP_MODEL.Input(
+                                "llama_model",
+                                optional=True,
+                                lazy=True,
+                                raw_link=True,
+                                tooltip=(
+                                    "Local llama.cpp model. Requires llama_cpp_instruct_adv "
+                                    f"from {LLAMA_CPP_INSTALL_URL}."
+                                ),
+                            ),
                             io.Combo.Input(
                                 "inference_mode",
                                 options=["one by one", "images", "video"],
@@ -3613,7 +3702,48 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     )
                 )
             options.append(io.DynamicCombo.Option(model_name, inputs))
+        options.append(io.DynamicCombo.Option(CUSTOM_CLIP_MODEL, [
+            io.Clip.Input(
+                "clip",
+                optional=True,
+                lazy=True,
+                raw_link=True,
+                tooltip="CLIP model that supports text generation with Generate Text.",
+            ),
+            io.Int.Input(
+                "max_length", default=CUSTOM_CLIP_MAX_LENGTH, min=1, max=CUSTOM_CLIP_MAX_LENGTH_LIMIT,
+                tooltip="Maximum number of tokens to generate.",
+            ),
+            io.Float.Input(
+                "temperature", default=CUSTOM_CLIP_TEMPERATURE, min=0.01, max=2.0, step=0.000001,
+                tooltip="Sampling temperature.",
+            ),
+            io.Boolean.Input(
+                "thinking", default=False,
+                tooltip="Enable thinking mode if the CLIP model supports it.",
+            ),
+        ]))
         return options
+
+    @staticmethod
+    def _expand_custom_clip(
+        model: dict,
+        system_prompt: str,
+        user_prompt: str,
+        images: list | torch.Tensor | None,
+        video: list | object | None,
+        audio: list | dict | None,
+    ) -> io.NodeOutput:
+        graph = GraphBuilder()
+        generator = graph.node(
+            MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID,
+            id="custom_clip_text_generate",
+            prompt=user_prompt,
+            system_prompt=system_prompt,
+            media=_custom_clip_media(images, video, audio),
+            **_custom_clip_generation_inputs(model),
+        )
+        return io.NodeOutput(generator.out(0), "", "", expand=graph.finalize())
 
     @staticmethod
     def _local_openai_inputs() -> list:
@@ -3667,12 +3797,13 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
-            node_id="easy multiTrackPromptEnhancer",
+            node_id=MULTITRACK_PROMPT_ENHANCER_NODE_ID,
             display_name="MultiTrack Prompt Enhancer",
             category=CATEGORY_MULTITRACK,
             description=(
                 "Use MiniMax H3-Context-IR, a configured third-party multimodal LLM, "
-                "or a local llama.cpp / OpenAI-compatible model (including Strata) to enhance a multitrack video prompt."
+                "a local llama.cpp / OpenAI-compatible model (including Strata), or a custom "
+                "CLIP model to enhance a multitrack video prompt."
             ),
             is_input_list=True,
             not_idempotent=True,
@@ -3721,8 +3852,7 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     "audio",
                     optional=True,
                     tooltip=(
-                        "Optional H3 r2va audio input or list. Audio is uploaded to "
-                        "MiniMax and omitted for third-party models."
+                        "Optional audio input or list used by H3 r2va and local CLIP models."
                     ),
                 ),
                 io.Video.Input(
@@ -3741,21 +3871,10 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     optional=True,
                     tooltip="Reserved file input for a future provider implementation.",
                 ),
-                TYPE_LLAMACPP_MODEL.Input(
-                    "llama_model",
-                    optional=True,
-                    lazy=True,
-                    raw_link=True,
-                    tooltip=(
-                        "Local llama.cpp model input; evaluated only when the local "
-                        "provider is selected. Requires llama_cpp_instruct_adv from "
-                        f"{LLAMA_CPP_INSTALL_URL}."
-                    ),
-                ),
                 io.DynamicCombo.Input(
                     "model",
                     options=cls._model_options(),
-                    tooltip="Provider and model used to enhance the prompt.",
+                    tooltip="Model used to enhance the prompt.",
                 ),
                 io.Int.Input(
                     "seed",
@@ -3808,7 +3927,6 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
         video: list | object | None = None,
         audio: list | dict | None = None,
         files: list | object | None = None,
-        llama_model: list | object | None = None,
         model: list[dict] | dict | None = None,
         seed: list[int] | int | None = None,
         enabled: list[bool] | bool | None = None,
@@ -3825,6 +3943,8 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
         selected_model = str(
             _unwrap_list_scalar(model_config.get("model"), MINIMAX_MODEL)
         )
+        if selected_model == CUSTOM_CLIP_MODEL:
+            return cls._expand_custom_clip(model_config, system_text, user_text, images, video, audio)
         if selected_model == "strata (local)":
             selected_model = OPENAI_COMPATIBLE_MODEL
         selected_api_key = str(
@@ -3853,7 +3973,7 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     f"{LLAMA_CPP_INSTALL_URL} 下载并安装 ComfyUI-llama-cpp_vlm，"
                     "然后重启 ComfyUI。"
                 )
-            selected_llama_model = _unwrap_singleton_container(llama_model, None)
+            selected_llama_model = _unwrap_singleton_container(model_config.get("llama_model"))
             if selected_llama_model is None:
                 raise RuntimeError(
                     "llama_model must be connected when model is llama.cpp (本地)."
@@ -4076,7 +4196,7 @@ def _multitrack_prompt_value(content: dict, *, use_source: bool = False) -> str:
     if str(content.get("user_prompt_variant", "a")).lower() == "b":
         field = "user_prompt_b"
     else:
-        field = "user_prompt" if content.get("user_prompt") else "text"
+        field = "user_prompt" if content.get("user_prompt") is not None else "text"
     return refmod_prompt_source(content, field) if use_source else str(content.get(field) or "")
 
 
@@ -4113,7 +4233,7 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
-            node_id="easy multitrackPromptEnhanceToProject",
+            node_id=MULTITRACK_PROMPT_PROJECT_NODE_ID,
             display_name="MultiTrack Prompt Enhance To Project",
             category=CATEGORY_MULTITRACK,
             description=(
@@ -4129,23 +4249,12 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
                     "tracks_info",
                     tooltip="Multitrack project data whose task prompts will be enhanced.",
                 ),
-                TYPE_LLAMACPP_MODEL.Input(
-                    "llama_model",
-                    optional=True,
-                    lazy=True,
-                    raw_link=True,
-                    tooltip=(
-                        "Local llama.cpp model input; evaluated only when the local "
-                        "provider is selected. Requires llama_cpp_instruct_adv from "
-                        f"{LLAMA_CPP_INSTALL_URL}."
-                    ),
-                ),
                 io.DynamicCombo.Input(
                     "model",
                     options=MultiTrackPromptEnhancer._model_options(
                         force_synchronous=True,
                     ),
-                    tooltip="Provider and model used to enhance every task prompt.",
+                    tooltip="Model used to enhance every task prompt.",
                 ),
                 io.Int.Input(
                     "seed",
@@ -4190,7 +4299,6 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
     def execute(
         cls,
         tracks_info: list | dict | str,
-        llama_model: list | object | None = None,
         model: list[dict] | dict | None = None,
         seed: list[int] | int | None = None,
         enabled: list[bool] | bool | None = None,
@@ -4234,12 +4342,27 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
 
         enhanced_prompts: list[object] = []
         expanded_graph: dict[str, dict] = {}
-        segment_progress = ProgressBar(len(tasks)) if len(tasks) > 1 else None
+        clip_graph = GraphBuilder() if selected_model == CUSTOM_CLIP_MODEL else None
+        clip_inputs = _custom_clip_generation_inputs(synchronous_model_config) if clip_graph is not None else {}
+        segment_progress = ProgressBar(len(tasks)) if clip_graph is None and len(tasks) > 1 else None
         if segment_progress is not None:
             segment_progress.update_absolute(0, len(tasks))
         # The enhancer writes prompts back to the timeline in editor numbering.
         task_media_info = {**info, "task_markers": [], "_refmod_context": {"names": []}}
+        if clip_graph is not None:
+            task_media_info.pop(MULTITRACK_RUNTIME_CACHE_KEY, None)
         for task_index in range(len(tasks)):
+            if clip_graph is not None:
+                generator = clip_graph.node(
+                    MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID,
+                    id=f"custom_clip_text_generate_{task_index}",
+                    tracks_info=task_media_info,
+                    task_index=task_index,
+                    **clip_inputs,
+                )
+                enhanced_prompts.append(generator.out(0))
+                continue
+
             task_output = MultiTrackTaskOutput.execute(
                 tracks_info=task_media_info,
                 task_index=task_index,
@@ -4265,7 +4388,6 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
                 images=selected_images,
                 audio=selected_audio,
                 video=selected_video,
-                llama_model=llama_model,
                 model=[segment_model_config],
                 seed=[selected_seed],
                 enabled=[True],
@@ -4276,6 +4398,9 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
                 expanded_graph.update(result.expand)
             if segment_progress is not None:
                 segment_progress.update_absolute(task_index + 1, len(tasks))
+
+        if clip_graph is not None:
+            expanded_graph = clip_graph.finalize()
 
         if expanded_graph:
             graph = GraphBuilder()
@@ -4308,8 +4433,93 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
         )
 
 
+class MultiTrackCustomClipGenerate(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id=MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID,
+            display_name="MultiTrack Custom CLIP Generate",
+            category=CATEGORY_MULTITRACK + "/internal",
+            is_dev_only=True,
+            inputs=[
+                io.Clip.Input("clip"),
+                io.Int.Input("max_length", min=1, max=CUSTOM_CLIP_MAX_LENGTH_LIMIT),
+                io.Float.Input("temperature"),
+                io.Boolean.Input("thinking"),
+                io.String.Input("prompt", optional=True),
+                io.String.Input("system_prompt", optional=True),
+                io.AnyType.Input("media", optional=True),
+                TYPE_TRACKS_INFO.Input("tracks_info", optional=True),
+                io.Int.Input("task_index", min=0, optional=True),
+            ],
+            outputs=[io.String.Output("PROMPT")],
+            hidden=[io.Hidden.unique_id],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        clip: "io.Clip.Type",
+        max_length: int,
+        temperature: float,
+        thinking: bool,
+        prompt: str = "",
+        system_prompt: str = "",
+        media: dict[str, list] | None = None,
+        tracks_info: dict | None = None,
+        task_index: int | None = None,
+    ) -> io.NodeOutput:
+        # Materialize references inside inference so decoded frames are never graph cache outputs.
+        if tracks_info is not None:
+            task = MultiTrackTaskOutput.execute(tracks_info, task_index=task_index, prompt_format="api")
+            system_prompt, prompt = task[0], task[1]
+            media = _custom_clip_media(task[4], task[6], task[5], task_index)
+        if media is None:
+            raise ValueError("CLIP prompt generation requires media inputs or project track information.")
+
+        videos = {}
+        for index, video in enumerate(media["videos"], 1):
+            frames = video_frame_batch(video, frame_rate=24, max_size=512)
+            if frames.shape[0] == 0:
+                raise ValueError(f"{_custom_clip_context(task_index)} video {index} contains no frames.")
+            videos[f"video{index}"] = frames
+
+        generator = comfy_nodes.NODE_CLASS_MAPPINGS[TEXT_GENERATE_V2_NODE_ID]
+        if cls.hidden:
+            generator = generator.PREPARE_CLASS_CLONE({
+                "hidden_inputs": {io.Hidden.unique_id: cls.hidden.unique_id},
+            })
+        result = generator.execute(
+            clip=clip,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            max_length=max_length,
+            thinking=thinking,
+            sampling_mode={
+                "sampling_mode": "on",
+                "temperature": temperature,
+                "top_k": 64,
+                "top_p": 0.95,
+                "min_p": 0.05,
+                "repetition_penalty": 1.05,
+                "presence_penalty": 0.0,
+                "seed": 0,
+            },
+            images={f"image{index}": item for index, item in enumerate(media["images"], 1)},
+            audios={f"audio{index}": item for index, item in enumerate(media["audios"], 1)},
+            videos=videos,
+        )
+        text = result[0]
+        if not text.strip():
+            raise ValueError(
+                f"{_custom_clip_context(task_index)} did not produce a final prompt "
+                f"within max_length={max_length} tokens."
+            )
+        return io.NodeOutput(text)
+
+
 class MultiTrackPromptEnhanceToProjectApply(io.ComfyNode):
-    """Apply dynamically expanded local llama.cpp results to project task prompts."""
+    """Apply results from expanded text generation to project task prompts."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:

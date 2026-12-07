@@ -7,6 +7,7 @@ export const PROMPT_ENHANCER_MODELS = {
   local: 'llama.cpp (本地)',
   strata: 'strata (local)',
   compatibleLocal: 'openai_compatible (local)',
+  customClip: 'custom_clip (local)',
 } as const
 
 export interface PromptEnhancerBalanceRequest {
@@ -98,7 +99,12 @@ export const PROMPT_ENHANCER_ACCOUNT_PROVIDERS: readonly PromptEnhancerAccountPr
   },
   {
     id: 'local',
-    modelNames: [PROMPT_ENHANCER_MODELS.local, PROMPT_ENHANCER_MODELS.compatibleLocal, PROMPT_ENHANCER_MODELS.strata],
+    modelNames: [
+      PROMPT_ENHANCER_MODELS.local,
+      PROMPT_ENHANCER_MODELS.compatibleLocal,
+      PROMPT_ENHANCER_MODELS.strata,
+      PROMPT_ENHANCER_MODELS.customClip,
+    ],
   },
 ]
 
