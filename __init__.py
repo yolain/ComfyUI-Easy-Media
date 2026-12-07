@@ -130,6 +130,8 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3LockedAudioSelect,
             EasyH3ProjectArtifact,
             EasyH3ProjectStaticPrepare,
+            EasyH3ProjectContextWindows,
+            EasyH3WindowConditioning,
             EasyMultiTrackProject,
             EasyMultiTrackProjectVideoCombine,
             EasyGetVideosFromProject,

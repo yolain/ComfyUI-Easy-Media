@@ -16,6 +16,7 @@ import {
   formatMultiTrackTime,
   getActivePreviewVideoSegment,
   getActivePreviewAudioSources,
+  getContextWindowTasks,
   getMultiTrackTaskModeLabel,
   getSelectedMultiTrackSegment,
   frameToSeconds,
@@ -42,6 +43,25 @@ import {
 } from '@/lib/multitrack-utils'
 
 describe('multitrack utilities', () => {
+  it('numbers context window children under the same project segment', () => {
+    const data = createDefaultTrackData()
+    const taskTrack = data.tracks[0]
+    taskTrack.segments = (['shot', 'context_window', 'context_window', 'shot'] as const).map((mode, index) => ({
+      id: `task-${index}`,
+      start_frame: index * 124,
+      end_frame: (index + 1) * 124,
+      color: taskTrack.color,
+      content: { media_type: 'none', continuity_mode: mode },
+    }))
+    expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '1-2', '1-3', '2'])
+    expect(getContextWindowTasks(data)[2].canJoin).toBe(true)
+
+    taskTrack.segments[1].end_frame = 230
+    expect(getContextWindowTasks(data)[2].canJoin).toBe(false)
+    taskTrack.segments[1].content.continuity_mode = 'shot'
+    expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '2', '2-2', '3'])
+  })
+
   it('merges consecutive selected task segments using the first segment with prompt or active images', () => {
     const data = createDefaultTrackData()
     const taskTrack = data.tracks[0]

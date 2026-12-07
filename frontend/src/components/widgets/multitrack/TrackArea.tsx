@@ -27,6 +27,7 @@ import { getTrackSegmentGaps, TrackGapAddButton } from './TrackGapAddButton'
 
 interface TrackAreaProps {
   data: TrackData
+  taskLabels?: ReadonlyMap<string, string>
   node: unknown
   app: unknown
   width: number
@@ -175,6 +176,7 @@ interface ExternalUpload extends ExternalDropSlot {
 
 export function TrackArea({
   data,
+  taskLabels,
   node,
   app,
   width,
@@ -695,6 +697,7 @@ export function TrackArea({
                   key={segment.id}
                   trackType={track.type}
                   segmentIndex={index}
+                  taskLabel={track.type === 'task' ? taskLabels?.get(segment.id) : undefined}
                   segment={previewSegment(segment)}
                   totalLength={data.total_length}
                   frameRate={data.frame_rate}

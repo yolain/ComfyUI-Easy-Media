@@ -2978,6 +2978,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
             selected_prompt_format,
             tuple(refmod_names),
             refmod_uses_track_video,
+            info.get("_h3_window_member") is True,
         )
         can_restore_runtime = (
             isinstance(runtime_cache, dict)
@@ -3039,7 +3040,8 @@ class MultiTrackTaskOutput(io.ComfyNode):
                 _multitrack_frame_value(task_entries[task_entry_index + 1].get("start_frame")),
             )
         media_duration_frames = (
-            next_task_start - start_frame if next_task_start is not None else None
+            duration_frames if info.get("_h3_window_member") is True
+            else next_task_start - start_frame if next_task_start is not None else None
         )
         if output_full_timeline:
             length = (
@@ -4734,6 +4736,7 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
         selected_latent = latent
         if audio is None:
             return io.NodeOutput(selected_latent)
+        frame_ranges = audio.get("_h3_lock_ranges")
         selected_audio_vae = audio_vae
         selected_strength = float(remix_strength)
         selected_short_audio_mode = str(short_audio_mode)
@@ -4770,6 +4773,14 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
                 waveform, sample_rate, vae_sample_rate
             )
 
+        if frame_ranges is not None:
+            from ..modules.motion_context.core import FPS as H3_NATIVE_FPS
+
+            if selected_frame_rate != H3_NATIVE_FPS:
+                native_samples = max(1, round(waveform.shape[-1] * selected_frame_rate / H3_NATIVE_FPS))
+                waveform = F.interpolate(waveform, size=native_samples, mode="linear", align_corners=False)
+                selected_frame_rate = H3_NATIVE_FPS
+
         prepend_samples = max(
             0,
             round(int(prepend_frames) / selected_frame_rate * vae_sample_rate),
@@ -4802,7 +4813,7 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
 
         strength = max(0.0, min(1.0, selected_strength))
         clean_audio = base_audio_latent if strength == 0.0 else encoded
-        old_video_mask, _ = _split_h3_noise_mask(selected_latent)
+        old_video_mask, old_audio_mask = _split_h3_noise_mask(selected_latent)
         video_mask = (
             torch.ones_like(video_latent, dtype=torch.float32)
             if old_video_mask is None
@@ -4815,6 +4826,18 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
             fill_value=1.0 - strength,
             dtype=torch.float32,
         )
+        if frame_ranges is not None:
+            clean_audio = base_audio_latent.clone()
+            audio_mask = (
+                torch.ones_like(clean_audio, dtype=torch.float32)
+                if old_audio_mask is None else old_audio_mask.to(clean_audio).float().clone()
+            )
+            for start, end in frame_ranges:
+                first = round((start + prepend_frames) * H3_AUDIO_LATENT_FPS / selected_frame_rate)
+                last = round((end + prepend_frames) * H3_AUDIO_LATENT_FPS / selected_frame_rate)
+                if strength > 0:
+                    clean_audio[..., first:last] = encoded[..., first:last]
+                audio_mask[..., first:last] = 1.0 - strength
 
         try:
             import comfy.nested_tensor

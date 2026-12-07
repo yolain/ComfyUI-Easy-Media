@@ -15,6 +15,7 @@ from typing import Any
 
 import folder_paths
 import torch
+import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 from .audio_gain import (
@@ -45,6 +46,7 @@ from .video import extract_video_audio
 
 H3_FRAME_STEP = 17
 H3_FRAME_REMAINDER = 5
+H3_CONTEXT_WINDOW_MODE = "context_window"
 H3_PROJECT_VERSION_LIMIT = 10
 _PROJECT_NAME_PATTERN = re.compile(r"[^\w\-. ()\u3400-\u9fff]+", re.UNICODE)
 _WINDOWS_RESERVED_PROJECT_NAMES = {
@@ -259,7 +261,7 @@ def _h3_continuity_mode(value: Any) -> str:
         return "context"
     if normalized == "context_swap":
         return "context_drift"
-    return normalized if normalized in {"context", "context_drift"} else "shot"
+    return normalized if normalized in {"context", "context_drift", H3_CONTEXT_WINDOW_MODE} else "shot"
 
 
 def h3_task_segments(info: dict[str, Any]) -> list[dict[str, Any]]:
@@ -374,6 +376,40 @@ def select_h3_task_entries(
         return []
     safe_end = len(entries) if count < 0 else min(len(entries), safe_start + count)
     return list(enumerate(entries[safe_start:safe_end], start=safe_start))
+
+
+def h3_context_window_groups(info: dict[str, Any]) -> list[list[tuple[int, dict[str, Any]]]]:
+    """Map zero-based project segments to their ordered Task Output indices."""
+    groups: list[list[tuple[int, dict[str, Any]]]] = []
+    entries = h3_task_entries(info)
+    for index, entry in enumerate(entries):
+        content = entry.get("task", {}).get("content", {})
+        mode = content.get("continuity_mode") if isinstance(content, dict) else None
+        if not groups or str(mode).lower() != H3_CONTEXT_WINDOW_MODE or info.get("_h3_ignore_context_windows"):
+            groups.append([(index, entry)])
+        else:
+            groups[-1].append((index, entry))
+    return groups
+
+
+def h3_context_window_length(group: list[tuple[int, dict[str, Any]]], index: int) -> int:
+    """Validate matching predecessor lengths and return the H3 window size."""
+    _, root = group[0]
+    content = root.get("task", {}).get("content", {})
+    mode = _h3_continuity_mode(content.get("continuity_mode")) if isinstance(content, dict) else "shot"
+    if mode == H3_CONTEXT_WINDOW_MODE or any(h3_task_is_passthrough(member) for _, member in group):
+        raise ValueError(f"Context Window in segment {index + 1} requires a previous generated task segment.")
+    durations = [member["end_frame"] - member["start_frame"] for _, member in group]
+    if any(left != right for left, right in zip(durations[:-2], durations[1:-1])):
+        raise ValueError(
+            f"Cannot add a Context Window to segment {index + 1}: the two preceding tasks "
+            "must have the same duration and frame count."
+        )
+    length = minimax_frame_count(durations[0])
+    group_frames = minimax_frame_count(group[-1][1]["end_frame"] - root["start_frame"], round_up=True)
+    if length < 22 or group_frames <= length:
+        raise ValueError(f"Context Window segment {index + 1} needs a window of at least 22 frames and a longer total span.")
+    return length
 
 
 def minimax_frame_count(
@@ -517,20 +553,67 @@ def h3_generation_mode(task_type: str) -> str:
 def compact_h3_task_segments(info: dict[str, Any]) -> list[dict[str, Any]]:
     """Return only task modes required to describe an H3 project."""
     compact: list[dict[str, Any]] = []
-    for index, entry in enumerate(h3_task_entries(info)):
+    for index, group in enumerate(h3_context_window_groups(info)):
+        source_index, entry = group[0]
         task = entry.get("task", {})
         content = task.get("content", {}) if isinstance(task, dict) else {}
         if not isinstance(content, dict):
             content = {}
         compact.append({
             "index": index,
-            "continuity_mode": _h3_continuity_mode(
+            "continuity_mode": H3_CONTEXT_WINDOW_MODE if len(group) > 1 else _h3_continuity_mode(
                 content.get("continuity_mode", "shot")
             ),
             "task_mode": str(content.get("task_mode", "default")),
-            "audio_locked": h3_locked_audio_track(entry, info) is not None,
+            "audio_locked": any(h3_locked_audio_track(member, info) is not None for _, member in group),
         })
+        if source_index != index:
+            compact[-1]["source_task_index"] = source_index
+        if len(group) > 1:
+            compact[-1]["window_members"] = [
+                [member["task"].get("id"), member["start_frame"], member["end_frame"]]
+                for _, member in group
+            ]
     return compact
+
+
+def h3_window_layout_matches(task: dict[str, Any], generation: dict[str, Any], index: int) -> bool:
+    return (
+        task.get("window_members") == generation.get("window_members")
+        and task.get("source_task_index", index) == generation.get("source_task_index", index)
+    )
+
+
+def h3_project_task_layout(manifest: dict[str, Any]) -> tuple[dict[int, dict[str, Any]], bool]:
+    tasks = manifest.get("task_segments", [])
+    by_index = {
+        _frame_value(task.get("index"), position): task
+        for position, task in enumerate(tasks if isinstance(tasks, list) else [])
+        if isinstance(task, dict)
+    }
+    return by_index, any("window_members" in task for task in by_index.values())
+
+
+def validate_h3_window_restart(
+    project_name: str, task_segments: list[dict[str, Any]], start_index: int,
+    output_directory: str | Path,
+) -> bool:
+    """Require regenerating a changed earlier window and validate checkpoint layout."""
+    project_dir = Path(output_directory) / "easy_media" / "projects" / project_name
+    try:
+        manifest = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return True
+    saved_segments = manifest.get("segments", {})
+    for index, task in enumerate(task_segments[:start_index + 1]):
+        saved = saved_segments.get(str(index), {})
+        generation = saved.get("generations", {}).get(str(saved.get("active_generation")))
+        if not isinstance(generation, dict) or h3_window_layout_matches(task, generation, index):
+            continue
+        if index == start_index:
+            return False
+        raise ValueError(f"The Context Window layout changed. Generate from segment {index + 1} again.")
+    return True
 
 
 def safe_h3_project_name(value: Any) -> str:
@@ -1017,11 +1100,16 @@ def delete_h3_project_video(project_name: str, segment_index: int, file_path: st
     if not generations:
         del segments[str(segment_index)]
     elif str(segment.get("active_generation")) in generation_keys:
+        task_layout, _ = h3_project_task_layout(manifest)
+        task = task_layout.get(segment_index, {})
         available = [
             key for key, generation in generations.items()
             if generation.get("video") and (project_dir / generation["video"]).is_file()
         ]
-        candidates = available or list(generations)
+        compatible = [
+            key for key in available if h3_window_layout_matches(task, generations[key], segment_index)
+        ]
+        candidates = compatible or available or list(generations)
         segment["active_generation"] = int(max(
             candidates,
             key=lambda key: float(generations[key].get("updated_at", 0)),
@@ -1074,8 +1162,13 @@ def select_h3_project_video(
         raise ValueError("Project segment was not found")
 
     selected_generation: str | None = None
+    task_layout, has_windows = h3_project_task_layout(manifest)
     for key, generation in segment["generations"].items():
         if not isinstance(generation, dict) or not generation.get("video"):
+            continue
+        if (has_windows and segment_index not in task_layout) or not h3_window_layout_matches(
+            task_layout.get(segment_index, {}), generation, segment_index,
+        ):
             continue
         try:
             candidate = _project_child_path(project_dir, generation["video"])
@@ -1125,13 +1218,7 @@ def _h3_project_data(
     raw_segments = manifest.get("segments", {})
     if not isinstance(raw_segments, dict):
         raise ValueError("H3 project manifest segments must be an object")
-    raw_task_segments = manifest.get("task_segments", [])
-    task_segments = raw_task_segments if isinstance(raw_task_segments, list) else []
-    task_segments_by_index = {
-        _frame_value(task_segment.get("index"), position): task_segment
-        for position, task_segment in enumerate(task_segments)
-        if isinstance(task_segment, dict)
-    }
+    task_segments_by_index, has_windows = h3_project_task_layout(manifest)
 
     clips: list[dict[str, Any]] = []
     for raw_index, segment in sorted(
@@ -1145,6 +1232,12 @@ def _h3_project_data(
         generation = generations.get(active_generation) if isinstance(generations, dict) else None
         if not isinstance(generation, dict) or not generation.get("video"):
             continue
+        index = _frame_value(raw_index, -1)
+        if has_windows and index not in task_segments_by_index:
+            continue
+        task_segment = task_segments_by_index.get(index, {})
+        if index < 0 or not h3_window_layout_matches(task_segment, generation, index):
+            continue
         active_source = _project_child_path(project_dir, generation["video"])
         active_file_path = active_source.relative_to(output_dir).as_posix()
         fps = float(manifest.get("fps", 24) or 24)
@@ -1155,6 +1248,8 @@ def _h3_project_data(
             key=lambda item: int(item[0]) if str(item[0]).isdigit() else 0x7FFFFFFF,
         ):
             if not isinstance(candidate, dict) or not candidate.get("video"):
+                continue
+            if not h3_window_layout_matches(task_segment, candidate, index):
                 continue
             try:
                 candidate_source = _project_child_path(project_dir, candidate["video"])
@@ -1196,11 +1291,6 @@ def _h3_project_data(
         )
         if active_file is None:
             continue
-        try:
-            index = int(raw_index)
-        except (TypeError, ValueError):
-            continue
-        task_segment = task_segments_by_index.get(index, {})
         clips.append({
             "id": f"segment-{index}",
             "index": index,
@@ -1475,6 +1565,8 @@ def prepare_multitrack_project_media(
     shared_video: list[object] = []
     locked_audio: dict | None = None
     locked_audio_priority = 0
+    keep_window_audio_sources = any(len(group) > 1 for group in h3_context_window_groups(info))
+    locked_audio_sources: dict[str, dict] = {}
     shared_image_identities: set[tuple[str, str]] = set()
     shared_image_sources: list[tuple[str, str] | None] = []
     shared_audio_identities: set[tuple[str, str]] = set()
@@ -1556,15 +1648,18 @@ def prepare_multitrack_project_media(
                     if source_audio is not None:
                         resolved_segments.append((local_segment, source_audio))
             lock_priority = 2 if track_type == "audio" else 1
-            if resolved_segments and lock_priority > locked_audio_priority:
-                locked_audio = _merge_audio_track(
+            if resolved_segments and (keep_window_audio_sources or lock_priority > locked_audio_priority):
+                merged_lock_audio = _merge_audio_track(
                     resolved_segments,
                     timeline_end,
                     frame_rate,
                     track_volume_db,
                     not audible,
                 )
-                locked_audio_priority = lock_priority
+                locked_audio_sources.setdefault(track_type, merged_lock_audio)
+                if lock_priority > locked_audio_priority:
+                    locked_audio = merged_lock_audio
+                    locked_audio_priority = lock_priority
             if track_type == "audio":
                 # The project-level locked audio replaces this track for every
                 # task, so retaining it would add the same audio a second time.
@@ -1645,6 +1740,8 @@ def prepare_multitrack_project_media(
     task_info["_project_shared_image_sources"] = (
         shared_image_sources[:MAX_MULTITRACK_PROJECT_IMAGES]
     )
+    if keep_window_audio_sources:
+        task_info["_h3_window_audio_sources"] = locked_audio_sources
 
     return (
         task_info,
@@ -1653,6 +1750,35 @@ def prepare_multitrack_project_media(
         shared_video,
         locked_audio,
     )
+
+
+def crop_h3_window_locked_audio(
+    task_info: dict[str, Any], start_frame: int, duration_frames: int, fps: float,
+    ranges: list[tuple[int, int, str]],
+) -> dict[str, Any] | None:
+    sources = task_info.get("_h3_window_audio_sources", {})
+    segments = []
+    active_ranges = []
+    for start, end, track_type in ranges:
+        audio = sources.get(track_type) or sources.get("video")
+        if audio is not None:
+            clip = _trim_track_audio(audio, start_frame + start, end - start, fps)
+            segments.append(({"start_frame": start, "end_frame": end}, clip))
+            active_ranges.append((start, end))
+    if not segments:
+        return None
+    channels = max(audio["waveform"].shape[1] for _, audio in segments)
+    for _, audio in segments:
+        waveform = audio["waveform"]
+        if 1 < waveform.shape[1] < channels:
+            audio["waveform"] = F.pad(waveform, (0, 0, 0, channels - waveform.shape[1]))
+    # The mixer uses the first source to determine its output channels.
+    segments.sort(key=lambda item: item[1]["waveform"].shape[1], reverse=True)
+    return {
+        **_merge_audio_track(segments, duration_frames, fps),
+        "_h3_lock_ranges": active_ranges,
+        "_h3_lock_fps": fps,
+    }
 
 
 def crop_multitrack_project_media(

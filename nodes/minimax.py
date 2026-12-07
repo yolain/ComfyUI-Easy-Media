@@ -2339,6 +2339,7 @@ class EasyH3ContextMediaTrim(io.ComfyNode):
                 io.Boolean.Input("pad_audio", default=True),
                 io.Boolean.Input("phase_align_video_encode", default=False),
                 io.Boolean.Input("fit_video_duration", default=False),
+                io.Boolean.Input("native_audio_timing", default=False, optional=True),
                 io.Float.Input(
                     "fps",
                     default=24.0,
@@ -2365,6 +2366,7 @@ class EasyH3ContextMediaTrim(io.ComfyNode):
         phase_align_video_encode: bool = False,
         fit_video_duration: bool = False,
         fps: float = 24.0,
+        native_audio_timing: bool = False,
     ) -> io.NodeOutput:
         prefix = max(0, int(trim_frames))
         wanted_frames = max(1, int(output_frames))
@@ -2393,8 +2395,9 @@ class EasyH3ContextMediaTrim(io.ComfyNode):
             raise ValueError(
                 "audio must contain a tensor waveform and integer sample_rate"
             )
-        start_sample = max(0, round(prefix / frame_rate * sample_rate))
-        wanted_samples = max(1, round(wanted_frames / frame_rate * sample_rate))
+        audio_fps = FPS if native_audio_timing else frame_rate
+        start_sample = max(0, round(prefix / audio_fps * sample_rate))
+        wanted_samples = max(1, round(wanted_frames / audio_fps * sample_rate))
         end_sample = min(int(waveform.shape[-1]), start_sample + wanted_samples)
         if start_sample >= int(waveform.shape[-1]):
             raise ValueError("H3 context trim would remove all decoded audio")
@@ -2404,6 +2407,9 @@ class EasyH3ContextMediaTrim(io.ComfyNode):
                 output_waveform,
                 (0, wanted_samples - int(output_waveform.shape[-1])),
             )
+        if audio_fps != frame_rate:
+            timeline_samples = max(1, round(wanted_frames / frame_rate * sample_rate))
+            output_waveform = F.interpolate(output_waveform, size=timeline_samples, mode="linear", align_corners=False)
 
         output_images = None
         if images is not None:
@@ -2568,6 +2574,31 @@ class EasyH3LockedAudioSelect(io.ComfyNode):
             and sample_rate > 0
             else generated_audio
         )
+        if selected is locked_audio and locked_audio is not None and "_h3_lock_ranges" in locked_audio:
+            assert isinstance(waveform, torch.Tensor) and isinstance(sample_rate, int)
+            fps = locked_audio["_h3_lock_fps"]
+            generated = generated_audio["waveform"].to(waveform)
+            generated_rate = generated_audio["sample_rate"]
+            if generated_rate != sample_rate:
+                import torchaudio
+
+                generated = torchaudio.functional.resample(generated, generated_rate, sample_rate)
+            channels = max(generated.shape[1], waveform.shape[1])
+            output = waveform.new_zeros((generated.shape[0], channels, waveform.shape[-1]))
+            samples = min(generated.shape[-1], output.shape[-1])
+            if generated.shape[1] == 1:
+                output[..., :samples] = generated[..., :samples]
+            else:
+                output[:, :generated.shape[1], :samples] = generated[..., :samples]
+            for start, end in locked_audio["_h3_lock_ranges"]:
+                first = round(start * sample_rate / fps)
+                last = round(end * sample_rate / fps)
+                locked = waveform[..., first:last]
+                output[..., first:last] = (
+                    locked if waveform.shape[1] == 1
+                    else F.pad(locked, (0, 0, 0, channels - waveform.shape[1]))
+                )
+            selected = {**locked_audio, "waveform": output}
         return io.NodeOutput(selected)
 
 
@@ -2650,9 +2681,9 @@ class EasyH3ProjectArtifact(io.ComfyNode):
         if sampling_pass not in {"single", "first", "second"}:
             raise ValueError("sampling_pass must be 'single', 'first', or 'second'")
         continuity_mode = str(continuity_mode).lower()
-        if continuity_mode not in {"shot", "context", "context_drift", "context_swap"}:
+        if continuity_mode not in {"shot", "context", "context_drift", "context_swap", "context_window"}:
             raise ValueError(
-                "continuity_mode must be 'shot', 'context', 'context_drift', or 'context_swap'"
+                f"Unsupported project continuity mode: {continuity_mode}"
             )
         if continuity_mode == "context_swap":
             continuity_mode = "context_drift"
@@ -2797,6 +2828,9 @@ class EasyH3ProjectArtifact(io.ComfyNode):
             if isinstance(task_segment, dict):
                 task_mode = str(task_segment.get("task_mode", "default"))
                 generation_manifest["task_mode"] = task_mode
+                for field in ("source_task_index", "window_members"):
+                    if field in task_segment:
+                        generation_manifest[field] = task_segment[field]
         if target_context_latent_low is not None:
             generation_manifest["context_latent_low"] = (
                 target_context_latent_low.name

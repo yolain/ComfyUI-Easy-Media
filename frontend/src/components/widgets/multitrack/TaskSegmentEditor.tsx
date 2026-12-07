@@ -33,6 +33,7 @@ import {
   getSelectedTaskUserPromptPatch,
   getMultiTrackTaskType,
   MULTITRACK_CONTINUITY_MODES,
+  type getContextWindowTasks,
   MULTITRACK_DEFAULT_CONTINUITY_MODE,
   MULTITRACK_DEFAULT_FRAME_RATE,
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
@@ -107,6 +108,7 @@ interface TrackSegmentContentUpdate {
 
 interface TaskSegmentEditorProps {
   segment: MultiTrackSegment
+  windowTasks?: ReturnType<typeof getContextWindowTasks>
   node?: unknown
   app?: unknown
   trackSegments?: MultiTrackSegment[]
@@ -210,6 +212,7 @@ async function loadSystemPromptOptions(): Promise<SystemPromptOption[]> {
 
 export function TaskSegmentEditor({
   segment,
+  windowTasks = [],
   node,
   app,
   trackSegments,
@@ -264,6 +267,14 @@ export function TaskSegmentEditor({
     item.start_frame < first.start_frame ? item : first
   )).id
   const hasSelectedContinuityTargets = selectedSegments?.some((item) => item.id !== firstTaskSegmentId) === true
+  const windowTargets = (selectedSegments && selectedSegments.length > 1 ? selectedSegments : [segment])
+    .filter((item) => item.id !== firstTaskSegmentId)
+  const canJoinWindow = windowTargets.length > 0 && windowTargets.every((item) => {
+    const entries = windowTasks.filter((task) => task.id === item.id)
+    return entries.length > 0 && entries.every((task) => task.canJoin)
+  })
+  const windowLabel = windowTasks.some((task) => task.isChild)
+    ? windowTasks.find((task) => task.id === segment.id)?.label : undefined
   const promptVariant: MultiTrackUserPromptVariant = segment.content.user_prompt_variant === 'b' ? 'b' : 'a'
   const promptValue = editMode === 'combined'
     ? combinedPromptInput
@@ -1183,7 +1194,7 @@ export function TaskSegmentEditor({
           ) : (
             <div className="flex items-center gap-1 text-muted-foreground">
               <div className="flex flex-col items-center">
-                <span className="text-[10px] text-primary">{t('multitrack.taskNumber', { n: taskIndex + 1 })}</span>
+                <span className="text-[10px] text-primary">{t('multitrack.taskNumber', { n: windowLabel ?? taskIndex + 1 })}</span>
                 <span className="text-[10px] mt-0.5 tabular-nums">{formattedDuration}</span>
               </div>
               {onDurationChange && (
@@ -1224,7 +1235,8 @@ export function TaskSegmentEditor({
               </TooltipProvider>
               <SelectContent>
                 {MULTITRACK_CONTINUITY_MODES.map((continuityOption) => (
-                  <SelectItem key={continuityOption} value={continuityOption}>
+                  <SelectItem key={continuityOption} value={continuityOption}
+                    disabled={continuityOption === 'context_window' && !canJoinWindow}>
                     <span className="text-[10px]">{t(`multitrackContinuityModes.${continuityOption}`)}</span>
                   </SelectItem>
                 ))}
