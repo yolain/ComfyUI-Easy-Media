@@ -1173,16 +1173,6 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
         return
       }
     }
-    const changedChild = windowTasks.find((task) => {
-      const mode = updateMap.get(task.id)?.continuity_mode
-      return task.isChild && mode !== undefined && mode !== 'context_window'
-    })
-    if (changedChild) {
-      app.extensionManager?.toast?.add({
-        severity: 'warn',
-        summary: t('multitrack.contextWindowRestart', { n: changedChild.segmentNumber }),
-      })
-    }
     commitNormalizedTrackChange(nextData)
   }
 

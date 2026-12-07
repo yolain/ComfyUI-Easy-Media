@@ -872,7 +872,11 @@ def test_h3_project_context_window_rejects_mismatched_predecessor_lengths(monkey
 
 def test_h3_project_context_window_split_requires_restarting_the_saved_root(monkeypatch, tmp_path):
     module = _load_minimax_node(monkeypatch)
-    info = _with_context_windows(_h3_project_inputs(), [124, 124, 124], ["shot", "context_window", "shot"])["tracks_info"][0]
+    inputs = _with_context_windows(
+        _h3_project_inputs(project_name=["windows"], segment_start_number=[2], segment_count=[1]),
+        [124, 124, 124], ["shot", "context_window", "shot"],
+    )
+    info = inputs["tracks_info"][0]
     project = module._project_module
     saved_layout = project.compact_h3_task_segments(info)
     path = project.initialize_h3_project("windows", info, tmp_path) / "project.json"
@@ -880,10 +884,13 @@ def test_h3_project_context_window_split_requires_restarting_the_saved_root(monk
     manifest["segments"]["0"] = {"active_generation": 0, "generations": {"0": saved_layout[0]}}
     path.write_text(json.dumps(manifest))
     info["tracks"][0]["segments"][1]["content"]["continuity_mode"] = "shot"
-    new_layout = project.compact_h3_task_segments(info)
     with pytest.raises(ValueError, match="Generate from segment 1 again"):
-        project.validate_h3_window_restart("windows", new_layout, 1, tmp_path)
-    assert project.validate_h3_window_restart("windows", new_layout, 0, tmp_path) is False
+        module.EasyMultiTrackProject.execute(**inputs)
+    assert json.loads(path.read_text()) == manifest
+
+    inputs["segment_start_number"] = [1]
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    assert _graph_node(result, "easy h3ProjectArtifact")["inputs"]["segment_index"] == 0
 
 
 @pytest.mark.parametrize(("generated_channels", "locked_channels"), [(1, 2), (2, 6), (6, 2)])

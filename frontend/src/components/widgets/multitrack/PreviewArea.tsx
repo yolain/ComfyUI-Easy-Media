@@ -13,6 +13,7 @@ import {
   frameToSeconds,
   getActivePreviewAudioSources,
   getActivePreviewVideoSegment,
+  getContextWindowSelectionUpdates,
   type getContextWindowTasks,
   getMultiTrackPreviewFrame,
   getMultiTrackTaskModeLabel,
@@ -1175,7 +1176,9 @@ export function PreviewArea({
                       <SelectValue />
                     </SelectTrigger>
                   </TooltipTrigger>
-                  <TooltipContent side="top">{t('multitrack.continuityModeTooltip')}</TooltipContent>
+                  <TooltipContent side="top" className="max-w-80 whitespace-pre-line">
+                    {t('multitrack.continuityModeTooltip')}
+                  </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
               <SelectContent>
@@ -1382,6 +1385,7 @@ export function PreviewArea({
             app={app}
             trackSegments={taskSegments}
             selectedSegments={selectedTaskSegments}
+            windowSelectionUpdates={selectedTaskSegments && getContextWindowSelectionUpdates(data, selectedTaskSegments)}
             videoSegments={videoSegments}
             mediaTracks={data.tracks.filter((track) => track.type === 'audio' || track.type === 'video')}
             frameRate={data.frame_rate}

@@ -1368,6 +1368,10 @@ class EasyMultiTrackProject(io.ComfyNode):
             raise ValueError(
                 "No H3 task segments are available from segment_start_number."
             )
+        output_directory = folder_paths.get_output_directory()
+        checkpoint_layout_matches = validate_h3_window_restart(
+            safe_project_name, compact_h3_task_segments(output_info), segment_start_index, output_directory,
+        )
         if first_pass_only and has_second_pass:
             selected_entries = selected_entries[:1]
         window_lengths = {
@@ -1383,10 +1387,6 @@ class EasyMultiTrackProject(io.ComfyNode):
             for index in window_lengths:
                 if index > 0 and _h3_continuity_mode(all_entries[index]) in {"context_drift", "context_swap"}:
                     raise ValueError(f"Set the start of Context Window segment {index + 1} to Shot or Context. Drift Control requires a single latent span.")
-        output_directory = folder_paths.get_output_directory()
-        checkpoint_layout_matches = validate_h3_window_restart(
-            safe_project_name, compact_h3_task_segments(output_info), segment_start_index, output_directory,
-        )
         has_sampling_tasks = not is_passthrough and any(
             not h3_task_is_passthrough(entry) for _, entry in selected_entries
         )

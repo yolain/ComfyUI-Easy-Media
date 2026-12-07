@@ -406,7 +406,10 @@ function normalizeContinuityMode(value: unknown): MultiTrackContinuityMode {
     : MULTITRACK_DEFAULT_CONTINUITY_MODE
 }
 
-export function getContextWindowTasks(data: TrackData) {
+export function getContextWindowTasks(
+  data: TrackData,
+  continuityModes?: ReadonlyMap<string, MultiTrackContinuityMode>,
+) {
   const tasks = data.tracks.filter((track) => track.type === 'task').flatMap((track) => track.segments)
     .sort((a, b) => a.start_frame - b.start_frame)
   const timelineEnd = data.tracks.reduce((end, track) => (
@@ -425,6 +428,9 @@ export function getContextWindowTasks(data: TrackData) {
         return { task, start, end }
       })
     : tasks.map((task) => ({ task, start: task.start_frame, end: task.end_frame }))
+  const continuityMode = ({ task }: typeof entries[number]) => (
+    continuityModes?.get(task.id) ?? task.content.continuity_mode
+  )
 
   let segmentNumber = 0
   let childNumber = 1
@@ -432,17 +438,17 @@ export function getContextWindowTasks(data: TrackData) {
   return entries.map((entry, index) => {
     const previous = entries[index - 1]
     const earlier = entries[index - 2]
-    const previousChild = earlier != null && previous.task.content.continuity_mode === 'context_window'
+    const previousChild = earlier != null && continuityMode(previous) === 'context_window'
     const duration = (item: typeof entry) => item.end - item.start
     const root = previousChild ? windowStart : previous
     const windowLength = root ? 5 + Math.max(0, Math.round((duration(root) - 5) / 17)) * 17 : 0
-    const rootMode = root?.task.content.continuity_mode
+    const rootMode = root && continuityMode(root)
     const canJoin = root != null && previous != null && windowLength >= 22
       && entry.end - root.start > windowLength
       && entry.task.content.task_mode !== 'passthrough' && previous.task.content.task_mode !== 'passthrough'
       && (root === entries[0] || (rootMode !== 'context_drift' && rootMode !== 'context_swap'))
       && (!previousChild || duration(previous) === duration(earlier))
-    const isChild = index > 0 && entry.task.content.continuity_mode === 'context_window'
+    const isChild = index > 0 && continuityMode(entry) === 'context_window'
     if (isChild) childNumber += 1
     else {
       segmentNumber += 1
@@ -454,6 +460,35 @@ export function getContextWindowTasks(data: TrackData) {
       label: isChild ? `${segmentNumber}-${childNumber}` : String(segmentNumber),
     }
   })
+}
+
+export function getContextWindowSelectionUpdates(data: TrackData, selected: MultiTrackSegment[]) {
+  if (selected.length < 2) return undefined
+
+  const selectedById = new Map(selected.map((task) => [task.id, task]))
+  const tasks = getContextWindowTasks(data)
+  const start = tasks.findIndex((task) => selectedById.has(task.id))
+  if (start < 0) return undefined
+  const selectedTasks = tasks.filter((task) => selectedById.has(task.id))
+  if (new Set(selectedTasks.map((task) => task.id)).size !== selected.length
+    || !selectedTasks.every((task, index) => task === tasks[start + index])) return undefined
+
+  const rootId = tasks[start].id
+  const rootMode = selectedById.get(rootId)?.content.continuity_mode
+  const modes = new Map<string, MultiTrackContinuityMode>()
+  if (rootMode === 'context_window' || (start > 0 && (rootMode === 'context_drift' || rootMode === 'context_swap'))) {
+    modes.set(rootId, MULTITRACK_DEFAULT_CONTINUITY_MODE)
+  }
+  for (const task of selectedTasks) {
+    if (task.id !== rootId) modes.set(task.id, 'context_window')
+  }
+
+  const planned = getContextWindowTasks(data, modes)
+  const group = planned[start].segmentNumber
+  if (selectedTasks.some((_, index) => planned[start + index].segmentNumber !== group)
+    || planned.some((task) => task.segmentNumber === group && task.isChild && !task.canJoin)) return undefined
+
+  return Array.from(modes, ([segmentId, continuity_mode]) => ({ segmentId, patch: { continuity_mode } }))
 }
 
 function normalizeRefImageSize(value: unknown): MultiTrackRefImageSize {

@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { LocaleContext } from '@/lib/i18n'
+import { createDefaultTrackData, getContextWindowSelectionUpdates, getContextWindowTasks } from '@/lib/multitrack-utils'
 import { TaskSegmentEditor } from '@/components/widgets/multitrack/TaskSegmentEditor'
 import { getMediaListStoreRevision } from '@/stores/media-list-store'
 import type { MultiTrack, MultiTrackSegment } from '@/types/multitrack'
@@ -239,6 +240,44 @@ describe('TaskSegmentEditor', () => {
       { segmentId: second.id, patch: { task_mode: 'edit' } },
     ])
     expect(onContentChange).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { secondEnd: 372, enabled: true },
+    { secondEnd: 389, enabled: false },
+  ])('validates the resulting window when editing a selection (enabled=$enabled)', ({ secondEnd, enabled }) => {
+    const data = createDefaultTrackData()
+    const segments: MultiTrackSegment[] = [
+      { ...taskSegment(), id: 'unselected', start_frame: 0, end_frame: 124 },
+      { ...taskSegment(), id: 'root', start_frame: 124, end_frame: 248 },
+      { ...secondTaskSegment(), id: 'child', start_frame: 248, end_frame: secondEnd },
+      { ...secondTaskSegment(), id: 'tail', start_frame: secondEnd, end_frame: secondEnd + 85 },
+    ]
+    segments[1].content.continuity_mode = 'context'
+    data.tracks[0].segments = segments
+    const selected = segments.slice(1)
+    const onTrackSegmentsContentChange = vi.fn()
+    render(<TaskSegmentEditor
+      format="MiniMax"
+      segment={selected[2]}
+      trackSegments={segments}
+      selectedSegments={selected}
+      windowTasks={getContextWindowTasks(data)}
+      windowSelectionUpdates={getContextWindowSelectionUpdates(data, selected)}
+      onTrackSegmentsContentChange={onTrackSegmentsContentChange}
+      onContentChange={vi.fn()}
+    />)
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Continuity mode' }))
+    const option = screen.getByRole('option', { name: 'Context Window' })
+    expect(option.hasAttribute('data-disabled')).toBe(!enabled)
+    if (enabled) {
+      fireEvent.click(option)
+      expect(onTrackSegmentsContentChange).toHaveBeenCalledWith([
+        { segmentId: 'child', patch: { continuity_mode: 'context_window' } },
+        { segmentId: 'tail', patch: { continuity_mode: 'context_window' } },
+      ])
+    }
   })
 
   it('stores the A/B prompt selection, edits B independently, and shows its tooltip on hover', async () => {
