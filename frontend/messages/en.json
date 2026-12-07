@@ -188,10 +188,11 @@
     "applyPromptToAllDescription": "The non-empty user prompts from this segment will replace the matching prompts in every task segment. Prompt A replaces A and prompt B replaces B; empty prompts leave existing content unchanged.",
     "applyPromptToAllConfirm": "Replace all",
     "taskNumber": "Segment {n}",
+    "contextWindowUnavailable": "Context Window needs a preceding generated task and a long enough span. The two preceding tasks in an existing window group must have the same duration.",
     "taskMode": "Task mode",
     "taskModeTooltip": "Choose how this segment produces video. Passthrough skips sampling, uses the source video when available, and otherwise outputs black video.",
     "continuityMode": "Continuity mode",
-    "continuityModeTooltip": "Start a new shot, continue with a five-frame video anchor, or preserve motion while replacing the character appearance.",
+    "continuityModeTooltip": "Shot: generates the current segment independently.\nContext: uses the previous segment’s final frames to continue the shot.\nDrift Control Context: carries over motion while gradually changing the character’s appearance.\nContext Window: adds this segment to the previous segment’s generation batch.",
     "refImageSize": "Reference image size",
     "refImageSizeTooltip": "Match scales reference images to the generation area; Max keeps a larger reference for stronger identity fidelity but can be much slower.",
     "lockAudio": "Lock audio",
@@ -322,7 +323,8 @@
   "multitrackContinuityModes": {
     "shot": "Shot",
     "context": "Context",
-    "context_drift": "Drift Control Context"
+    "context_drift": "Drift Control Context",
+    "context_window": "Context Window"
   },
   "multitrackRefImageSizes": {
     "match": "Match",

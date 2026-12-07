@@ -33,6 +33,7 @@ type SegmentBlockStyle = CSSProperties & {
 interface MultiTrackSegmentBlockProps {
   trackType: MultiTrackType
   segmentIndex: number
+  taskLabel?: string
   segment: MultiTrackSegment
   totalLength: number
   frameRate: number
@@ -77,6 +78,7 @@ function segmentRect(segment: MultiTrackSegment, totalLength: number, areaWidth:
 export function MultiTrackSegmentBlock({
   trackType,
   segmentIndex,
+  taskLabel,
   segment,
   totalLength,
   frameRate,
@@ -160,7 +162,7 @@ export function MultiTrackSegmentBlock({
   const label = trackType === 'task'
     ? showTaskIndex
       ? t('multitrackSegment.taskLabel', {
-          n: segmentIndex + 1,
+          n: taskLabel ?? segmentIndex + 1,
           mode: taskModeLabel,
         })
       : taskModeLabel

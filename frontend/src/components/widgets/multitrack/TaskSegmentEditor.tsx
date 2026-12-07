@@ -33,6 +33,7 @@ import {
   getSelectedTaskUserPromptPatch,
   getMultiTrackTaskType,
   MULTITRACK_CONTINUITY_MODES,
+  type getContextWindowTasks,
   MULTITRACK_DEFAULT_CONTINUITY_MODE,
   MULTITRACK_DEFAULT_FRAME_RATE,
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
@@ -107,6 +108,8 @@ interface TrackSegmentContentUpdate {
 
 interface TaskSegmentEditorProps {
   segment: MultiTrackSegment
+  windowTasks?: ReturnType<typeof getContextWindowTasks>
+  windowSelectionUpdates?: TrackSegmentContentUpdate[]
   node?: unknown
   app?: unknown
   trackSegments?: MultiTrackSegment[]
@@ -210,6 +213,8 @@ async function loadSystemPromptOptions(): Promise<SystemPromptOption[]> {
 
 export function TaskSegmentEditor({
   segment,
+  windowTasks = [],
+  windowSelectionUpdates,
   node,
   app,
   trackSegments,
@@ -264,6 +269,16 @@ export function TaskSegmentEditor({
     item.start_frame < first.start_frame ? item : first
   )).id
   const hasSelectedContinuityTargets = selectedSegments?.some((item) => item.id !== firstTaskSegmentId) === true
+  const isBulkEdit = selectedSegments != null && selectedSegments.length > 1 && onTrackSegmentsContentChange != null
+  const singleWindowEntries = windowTasks.filter((task) => task.id === segment.id)
+  const canJoinWindow = isBulkEdit
+    ? windowSelectionUpdates != null
+    : singleWindowEntries.length > 0 && singleWindowEntries.every((task) => task.canJoin)
+  const hasMixedContinuity = isBulkEdit && selectedSegments.some((item) => (
+    (item.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE) !== continuityMode
+  ))
+  const windowLabel = windowTasks.some((task) => task.isChild)
+    ? windowTasks.find((task) => task.id === segment.id)?.label : undefined
   const promptVariant: MultiTrackUserPromptVariant = segment.content.user_prompt_variant === 'b' ? 'b' : 'a'
   const promptValue = editMode === 'combined'
     ? combinedPromptInput
@@ -555,6 +570,11 @@ export function TaskSegmentEditor({
   function handleDropdownContentChange(patch: Partial<MultiTrackSegmentContent>) {
     if (!selectedSegments || selectedSegments.length <= 1 || !onTrackSegmentsContentChange) {
       onContentChange(patch)
+      return
+    }
+
+    if (patch.continuity_mode === 'context_window') {
+      if (windowSelectionUpdates) onTrackSegmentsContentChange(windowSelectionUpdates)
       return
     }
 
@@ -1183,7 +1203,7 @@ export function TaskSegmentEditor({
           ) : (
             <div className="flex items-center gap-1 text-muted-foreground">
               <div className="flex flex-col items-center">
-                <span className="text-[10px] text-primary">{t('multitrack.taskNumber', { n: taskIndex + 1 })}</span>
+                <span className="text-[10px] text-primary">{t('multitrack.taskNumber', { n: windowLabel ?? taskIndex + 1 })}</span>
                 <span className="text-[10px] mt-0.5 tabular-nums">{formattedDuration}</span>
               </div>
               {onDurationChange && (
@@ -1205,7 +1225,7 @@ export function TaskSegmentEditor({
         <div className="flex items-center gap-2">
           {format === 'MiniMax' && mode !== 'passthrough' && (taskIndex > 0 || hasSelectedContinuityTargets) && (
             <Select
-              value={continuityMode}
+              value={hasMixedContinuity || (isBulkEdit && continuityMode === 'context_window') ? '' : continuityMode}
               onValueChange={(value) => handleDropdownContentChange({
                 continuity_mode: value as MultiTrackContinuityMode,
               })}
@@ -1214,17 +1234,18 @@ export function TaskSegmentEditor({
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <SelectTrigger aria-label={t('multitrack.continuityMode')} className="h-8 w-28 bg-card text-[10px]">
-                      <SelectValue />
+                      <SelectValue placeholder={t('multitrack.continuityMode')} />
                     </SelectTrigger>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom" className="max-w-72">
+                  <TooltipContent side="bottom" className="max-w-80 whitespace-pre-line">
                     {t('multitrack.continuityModeTooltip')}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
               <SelectContent>
                 {MULTITRACK_CONTINUITY_MODES.map((continuityOption) => (
-                  <SelectItem key={continuityOption} value={continuityOption}>
+                  <SelectItem key={continuityOption} value={continuityOption}
+                    disabled={continuityOption === 'context_window' && !canJoinWindow}>
                     <span className="text-[10px]">{t(`multitrackContinuityModes.${continuityOption}`)}</span>
                   </SelectItem>
                 ))}

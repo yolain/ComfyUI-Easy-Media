@@ -19,7 +19,7 @@ export const MULTITRACK_DEFAULT_TOTAL_LENGTH = 120
 export const MULTITRACK_MIN_DURATION_SECONDS = 5
 export const MULTITRACK_TASK_MODES = ['default', 'ref', 'edit', 'l2v', 'passthrough'] as const
 export const MULTITRACK_DEFAULT_TASK_MODE: MultiTrackTaskMode = 'default'
-export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift'] as const
+export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift', 'context_window'] as const
 export const MULTITRACK_DEFAULT_CONTINUITY_MODE: MultiTrackContinuityMode = 'shot'
 export const MULTITRACK_REF_IMAGE_SIZES = ['match', 'max'] as const
 export const MULTITRACK_DEFAULT_REF_IMAGE_SIZE: MultiTrackRefImageSize = 'match'
@@ -406,6 +406,91 @@ function normalizeContinuityMode(value: unknown): MultiTrackContinuityMode {
     : MULTITRACK_DEFAULT_CONTINUITY_MODE
 }
 
+export function getContextWindowTasks(
+  data: TrackData,
+  continuityModes?: ReadonlyMap<string, MultiTrackContinuityMode>,
+) {
+  const tasks = data.tracks.filter((track) => track.type === 'task').flatMap((track) => track.segments)
+    .sort((a, b) => a.start_frame - b.start_frame)
+  const timelineEnd = data.tracks.reduce((end, track) => (
+    track.segments.reduce((trackEnd, segment) => Math.max(trackEnd, segment.end_frame), end)
+  ), 0) || data.total_length
+  const markerFrames = [...new Set((data.task_markers ?? []).map((marker) => marker.frame))]
+    .filter((frame) => frame > 0 && frame <= timelineEnd).sort((a, b) => a - b)
+  const boundaries = [0, ...markerFrames]
+  if ((boundaries.at(-1) ?? 0) < timelineEnd) boundaries.push(timelineEnd)
+  const entries = markerFrames.length > 0 && tasks.length > 0
+    ? boundaries.slice(1).map((end, index) => {
+        const start = boundaries[index]
+        const overlap = (task: MultiTrackSegment) => Math.max(0,
+          Math.min(end, task.end_frame) - Math.max(start, task.start_frame))
+        const task = tasks.reduce((best, candidate) => overlap(candidate) > overlap(best) ? candidate : best)
+        return { task, start, end }
+      })
+    : tasks.map((task) => ({ task, start: task.start_frame, end: task.end_frame }))
+  const continuityMode = ({ task }: typeof entries[number]) => (
+    continuityModes?.get(task.id) ?? task.content.continuity_mode
+  )
+
+  let segmentNumber = 0
+  let childNumber = 1
+  let windowStart = entries[0]
+  return entries.map((entry, index) => {
+    const previous = entries[index - 1]
+    const earlier = entries[index - 2]
+    const previousChild = earlier != null && continuityMode(previous) === 'context_window'
+    const duration = (item: typeof entry) => item.end - item.start
+    const root = previousChild ? windowStart : previous
+    const windowLength = root ? 5 + Math.max(0, Math.round((duration(root) - 5) / 17)) * 17 : 0
+    const rootMode = root && continuityMode(root)
+    const canJoin = root != null && previous != null && windowLength >= 22
+      && entry.end - root.start > windowLength
+      && entry.task.content.task_mode !== 'passthrough' && previous.task.content.task_mode !== 'passthrough'
+      && (root === entries[0] || (rootMode !== 'context_drift' && rootMode !== 'context_swap'))
+      && (!previousChild || duration(previous) === duration(earlier))
+    const isChild = index > 0 && continuityMode(entry) === 'context_window'
+    if (isChild) childNumber += 1
+    else {
+      segmentNumber += 1
+      childNumber = 1
+      windowStart = entry
+    }
+    return {
+      id: entry.task.id, end: entry.end, segmentNumber, isChild, canJoin,
+      label: isChild ? `${segmentNumber}-${childNumber}` : String(segmentNumber),
+    }
+  })
+}
+
+export function getContextWindowSelectionUpdates(data: TrackData, selected: MultiTrackSegment[]) {
+  if (selected.length < 2) return undefined
+
+  const selectedById = new Map(selected.map((task) => [task.id, task]))
+  const tasks = getContextWindowTasks(data)
+  const start = tasks.findIndex((task) => selectedById.has(task.id))
+  if (start < 0) return undefined
+  const selectedTasks = tasks.filter((task) => selectedById.has(task.id))
+  if (new Set(selectedTasks.map((task) => task.id)).size !== selected.length
+    || !selectedTasks.every((task, index) => task === tasks[start + index])) return undefined
+
+  const rootId = tasks[start].id
+  const rootMode = selectedById.get(rootId)?.content.continuity_mode
+  const modes = new Map<string, MultiTrackContinuityMode>()
+  if (rootMode === 'context_window' || (start > 0 && (rootMode === 'context_drift' || rootMode === 'context_swap'))) {
+    modes.set(rootId, MULTITRACK_DEFAULT_CONTINUITY_MODE)
+  }
+  for (const task of selectedTasks) {
+    if (task.id !== rootId) modes.set(task.id, 'context_window')
+  }
+
+  const planned = getContextWindowTasks(data, modes)
+  const group = planned[start].segmentNumber
+  if (selectedTasks.some((_, index) => planned[start + index].segmentNumber !== group)
+    || planned.some((task) => task.segmentNumber === group && task.isChild && !task.canJoin)) return undefined
+
+  return Array.from(modes, ([segmentId, continuity_mode]) => ({ segmentId, patch: { continuity_mode } }))
+}
+
 function normalizeRefImageSize(value: unknown): MultiTrackRefImageSize {
   return typeof value === 'string' && (MULTITRACK_REF_IMAGE_SIZES as readonly string[]).includes(value)
     ? value as MultiTrackRefImageSize
@@ -421,10 +506,13 @@ export function getInheritedTaskSegmentContent(
     .filter((segment) => segment.start_frame < startFrame)
     .sort((left, right) => right.start_frame - left.start_frame)[0]
   const systemPrompt = previousSegment?.content.system_prompt
+  const previousContinuity = previousSegment?.content.continuity_mode
 
   return {
     task_mode: previousSegment?.content.task_mode ?? fallbackTaskMode,
-    continuity_mode: previousSegment?.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE,
+    continuity_mode: previousContinuity === 'context_window'
+      ? MULTITRACK_DEFAULT_CONTINUITY_MODE
+      : previousContinuity ?? MULTITRACK_DEFAULT_CONTINUITY_MODE,
     ref_image_size: previousSegment?.content.ref_image_size ?? MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
   }

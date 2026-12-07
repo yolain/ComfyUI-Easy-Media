@@ -14,7 +14,7 @@ import type { MultiTrackTaskMarker as TaskMarker } from '@/types/multitrack'
 
 interface MultiTrackTaskMarkerProps {
   marker: TaskMarker
-  markerNumber: number
+  markerNumber: number | string
   frameRate: number
   left: number
   selected: boolean
@@ -37,7 +37,7 @@ export function MultiTrackTaskMarker({
 }: Readonly<MultiTrackTaskMarkerProps>) {
   const t = useT()
   const markerLabel = t('multitrack.taskMarkerLabel', {
-    n: markerNumber.toString().padStart(2, '0'),
+    n: typeof markerNumber === 'number' ? String(markerNumber).padStart(2, '0') : markerNumber,
   })
   const timecode = formatMultiTrackTime(marker.frame, { frameRate, showFrames: true, showHours: false })
 

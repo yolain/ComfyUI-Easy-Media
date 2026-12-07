@@ -930,7 +930,9 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                                 ? 'projectVideoCombine.continuityShot'
                                 : clip.continuity_mode === 'context_drift' || clip.continuity_mode === 'context_swap'
                                   ? 'projectVideoCombine.continuityContextDrift'
-                                  : 'projectVideoCombine.continuityContext'),
+                                  : clip.continuity_mode === 'context_window'
+                                    ? 'multitrackContinuityModes.context_window'
+                                    : 'projectVideoCombine.continuityContext'),
                             })}
                           </span>
                         </div>

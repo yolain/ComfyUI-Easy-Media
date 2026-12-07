@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Download, ExternalLink, Loader2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -19,6 +19,7 @@ import {
   deleteSegmentsWithLinkedTasks,
   deleteSegmentWithLinkedTasks,
   distributeMultiTrackSegmentsEvenly,
+  getContextWindowTasks,
   getMultiTrackTrackHeight,
   getInheritedTaskSegmentContent,
   getSelectedMultiTrackSegment,
@@ -133,7 +134,7 @@ function getTrackLayoutHeight(data: TrackData): number {
 }
 
 export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactWidgetProps<TrackData>>) {
-  const committedData = ensureTrackData(value)
+  const committedData = useMemo(() => ensureTrackData(value), [value])
   const committedDataKey = JSON.stringify(committedData)
   const [resizePreviewData, setResizePreviewData] = useState<TrackData | null>(null)
   const data = resizePreviewData ?? committedData
@@ -167,6 +168,13 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const scaledTimelineWidth = timelineWidth * zoom
   const canvasScale = useCanvasScale(app)
   const resolutionInput = useMultiTrackResolutionInput(node)
+  const windowTasks = useMemo(
+    () => resolutionInput.format === 'MiniMax' ? getContextWindowTasks(data) : [],
+    [data, resolutionInput.format],
+  )
+  const hasWindowTasks = windowTasks.some((task) => task.isChild)
+  const windowTaskLabels = hasWindowTasks ? new Map([...windowTasks].reverse().map((task) => [task.id, task.label])) : undefined
+  const windowMarkerLabels = hasWindowTasks ? new Map(windowTasks.map((task) => [task.end, task.label])) : undefined
   // React's wheel listener can be passive; cancel native scrolling before moving the timeline.
   // useLayoutEffect attaches the non-passive listener before paint so the very first wheel
   // gesture on the timeline is intercepted rather than falling through to native scroll.
@@ -1109,6 +1117,10 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
 
   function handleSelectedSegmentContentChange(patch: Partial<MultiTrackSegmentContent>) {
     if (!selectedSegmentId) return
+    if (patch.continuity_mode !== undefined) {
+      handleTrackSegmentsContentChange([{ segmentId: selectedSegmentId, patch }])
+      return
+    }
     if (selectedSegment?.trackType === 'subtitle' && patch.subtitle_style) {
       const { subtitle_style: subtitleStyle, ...selectedSegmentPatch } = patch
       const hasSelectedSegmentPatch = Object.keys(selectedSegmentPatch).length > 0
@@ -1151,10 +1163,17 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
         }
       }),
     }))
-    commitNormalizedTrackChange({
-      ...data,
-      tracks: updatedTracks,
-    })
+    const nextData = { ...data, tracks: updatedTracks }
+    if (updates.some(({ patch }) => patch.continuity_mode === 'context_window')) {
+      const invalid = getContextWindowTasks(nextData).some((task) => (
+        updateMap.get(task.id)?.continuity_mode === 'context_window' && !task.canJoin
+      ))
+      if (invalid) {
+        app.extensionManager?.toast?.add({ severity: 'warn', summary: t('multitrack.contextWindowUnavailable') })
+        return
+      }
+    }
+    commitNormalizedTrackChange(nextData)
   }
 
   function handleTaskTrackSegmentsChange(segments: MultiTrackSegment[]) {
@@ -1440,6 +1459,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
         >
           <PreviewArea
             data={data}
+            windowTasks={windowTasks}
             currentTime={currentTime}
             selectedSegment={previewSelectedSegment}
             isPlaying={isPlaying}
@@ -1505,6 +1525,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
                     canvasScale={canvasScale}
                     currentTime={currentTime}
                     taskMarkers={data.task_markers ?? []}
+                    taskMarkerLabels={windowMarkerLabels}
                     selectedTaskMarkerId={selectedTaskMarkerId}
                     onSeek={setPlayheadTime}
                     onScrubStart={() => setIsScrubbing(true)}
@@ -1518,6 +1539,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
                   />
                   <TrackArea
                     data={data}
+                    taskLabels={windowTaskLabels}
                     node={node}
                     app={app}
                     width={scaledTimelineWidth}

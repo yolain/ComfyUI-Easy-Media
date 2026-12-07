@@ -809,6 +809,129 @@ def _graph_node(output, class_type):
     )
 
 
+@pytest.mark.parametrize(("length", "steps", "overlap", "sequential"), [(124, 6, 22, 4), (141, 10, 39, 7)])
+def test_h3_project_context_windows_use_the_effective_sigma_schedule(monkeypatch, length, steps, overlap, sequential):
+    module = _load_minimax_node(monkeypatch)
+    model = _MiniMaxH3Model()
+    result = module._project_module.EasyH3ProjectContextWindows.execute(
+        model, torch.linspace(1, 0, steps + 1), length,
+    )
+    assert _graph_node(result, "MiniMaxH3ContextWindows")["inputs"] == {
+        "model": model, "context_length": length, "context_overlap": overlap,
+        "fuse_method": "pyramid", "freenoise": False, "split_conds_to_windows": True,
+        "sequential_steps": sequential, "carry_frames": 5,
+    }
+
+
+def _with_context_windows(inputs, durations, modes):
+    segments = inputs["tracks_info"][0]["tracks"][0]["segments"]
+    root = segments[0]
+    start = 0
+    updated = []
+    for index, (duration, mode) in enumerate(zip(durations, modes)):
+        updated.append({
+            **root, "id": f"task-{index}", "start_frame": start, "end_frame": start + duration,
+            "content": {**root["content"], "continuity_mode": mode, "user_prompt": f"Prompt {index + 1}"},
+        })
+        start += duration
+    segments[:] = updated
+    return inputs
+
+
+def test_h3_project_context_window_groups_use_one_batch_and_both_passes(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules["nodes"].NODE_CLASS_MAPPINGS, "MiniMaxH3ContextWindows", object())
+    inputs = _with_context_windows(
+        _h3_project_inputs(
+            model_loader=[["loader", 0]], sampling_mode=_h3_sampling_mode("dual"), segment_count=[1], upscale_by=[1.0],
+        ),
+        [124, 124, 124, 124], ["shot", "context_window", "context_window", "shot"],
+    )
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    nodes = list(result.expand.values())
+    patches = [node["inputs"] for node in nodes if node["class_type"] == "easy h3ProjectContextWindows"]
+    assert len(patches) == 2
+    assert {patch["context_length"] for patch in patches} == {124}
+    assert {patch["sigmas"][1] for patch in patches} == {10, 12}
+    assert [node["inputs"]["task_index"] for node in nodes if node["class_type"] == "easy multiTrackTaskOutput"] == [0, 1, 2]
+    assert len([node for node in nodes if node["class_type"] == "ConditioningCombine"]) == 4
+    assert len([node for node in nodes if node["class_type"] in {"SamplerCustomAdvanced", "easy h3SamplingPreviewSampler"}]) == 2
+    assert _graph_node(result, "EmptyMiniMaxH3LatentAV")["inputs"]["length"] >= 372
+    artifact = _graph_node(result, "easy h3ProjectArtifact")["inputs"]
+    assert artifact["segment_index"] == 0
+    assert artifact["continuity_mode"] == "context_window"
+    assert len([node for node in nodes if node["class_type"] == "easy h3ProjectArtifact"]) == 1
+
+
+def test_h3_project_context_window_rejects_mismatched_predecessor_lengths(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _with_context_windows(_h3_project_inputs(), [124, 141, 124], ["shot", "context_window", "context_window"])
+    with pytest.raises(ValueError, match="segment 1.*same duration and frame count"):
+        module.EasyMultiTrackProject.execute(**inputs)
+
+
+def test_h3_project_context_window_split_requires_restarting_the_saved_root(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _with_context_windows(
+        _h3_project_inputs(project_name=["windows"], segment_start_number=[2], segment_count=[1]),
+        [124, 124, 124], ["shot", "context_window", "shot"],
+    )
+    info = inputs["tracks_info"][0]
+    project = module._project_module
+    saved_layout = project.compact_h3_task_segments(info)
+    path = project.initialize_h3_project("windows", info, tmp_path) / "project.json"
+    manifest = json.loads(path.read_text())
+    manifest["segments"]["0"] = {"active_generation": 0, "generations": {"0": saved_layout[0]}}
+    path.write_text(json.dumps(manifest))
+    info["tracks"][0]["segments"][1]["content"]["continuity_mode"] = "shot"
+    with pytest.raises(ValueError, match="Generate from segment 1 again"):
+        module.EasyMultiTrackProject.execute(**inputs)
+    assert json.loads(path.read_text()) == manifest
+
+    inputs["segment_start_number"] = [1]
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    assert _graph_node(result, "easy h3ProjectArtifact")["inputs"]["segment_index"] == 0
+
+
+@pytest.mark.parametrize(("generated_channels", "locked_channels"), [(1, 2), (2, 6), (6, 2)])
+def test_h3_window_audio_lock_overlays_only_the_locked_members(monkeypatch, generated_channels, locked_channels):
+    module = _load_minimax_node(monkeypatch)
+    generated = {"waveform": torch.full((1, generated_channels, 48), 0.5), "sample_rate": 24}
+    locked = {
+        "waveform": torch.ones(1, locked_channels, 48), "sample_rate": 24,
+        "_h3_lock_ranges": [(24, 48)], "_h3_lock_fps": 24,
+    }
+    output = module.EasyH3LockedAudioSelect.execute(generated, locked).values[0]["waveform"]
+    channels = max(generated_channels, locked_channels)
+    assert output.shape == (1, channels, 48)
+    left_channels = channels if generated_channels == 1 else generated_channels
+    torch.testing.assert_close(output[:, :left_channels, :24], torch.full((1, left_channels, 24), 0.5))
+    torch.testing.assert_close(output[:, left_channels:, :24], torch.zeros(1, channels - left_channels, 24))
+    torch.testing.assert_close(output[:, :locked_channels, 24:], torch.ones(1, locked_channels, 24))
+    torch.testing.assert_close(output[:, locked_channels:, 24:], torch.zeros(1, channels - locked_channels, 24))
+
+
+def test_h3_window_audio_uses_the_selected_lock_source_at_each_timeline_offset(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    multitrack = sys.modules["easy_media.utils.multitrack"]
+    monkeypatch.setattr(multitrack, "audio_volume_db", lambda _: 0.0)
+    monkeypatch.setattr(multitrack, "audio_db_to_gain", lambda _: 1.0)
+    waveform = torch.arange(120, dtype=torch.float32).reshape(1, 1, -1)
+    task_info = {"_h3_window_audio_sources": {
+        "audio": {"waveform": waveform.expand(-1, 2, -1), "sample_rate": 24},
+        "video": {"waveform": -waveform.expand(-1, 6, -1), "sample_rate": 24},
+    }}
+    locked = module._project_module.crop_h3_window_locked_audio(
+        task_info, 24, 72, 24, [(0, 24, "audio"), (48, 72, "video")],
+    )
+    assert locked["_h3_lock_ranges"] == [(0, 24), (48, 72)]
+    samples = locked["waveform"]
+    torch.testing.assert_close(samples[:, :2, :24], waveform[..., 24:48].expand(-1, 2, -1))
+    torch.testing.assert_close(samples[:, 2:, :24], torch.zeros(1, 4, 24))
+    torch.testing.assert_close(samples[..., 24:48], torch.zeros(1, 6, 24))
+    torch.testing.assert_close(samples[..., 48:], -waveform[..., 72:96].expand(-1, 6, -1))
+
+
 def test_module_loads_without_native_minimax_nodes(monkeypatch):
     module = _load_minimax_node(monkeypatch)
 

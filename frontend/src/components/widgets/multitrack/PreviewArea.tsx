@@ -13,6 +13,8 @@ import {
   frameToSeconds,
   getActivePreviewAudioSources,
   getActivePreviewVideoSegment,
+  getContextWindowSelectionUpdates,
+  type getContextWindowTasks,
   getMultiTrackPreviewFrame,
   getMultiTrackTaskModeLabel,
   getSelectedTaskUserPrompt,
@@ -73,6 +75,7 @@ const SUBTITLE_SETTINGS_PANEL_TOOLBAR_INSET = 'calc(max(35%, 18rem) + 12px)'
 
 interface PreviewAreaProps {
   data: TrackData
+  windowTasks?: ReturnType<typeof getContextWindowTasks>
   currentTime: number
   selectedSegment: SelectedMultiTrackSegment | null
   isPlaying: boolean
@@ -247,6 +250,7 @@ function subtitleTextShadow(outlineColor: string): string {
 
 export function PreviewArea({
   data,
+  windowTasks = [],
   currentTime,
   selectedSegment,
   isPlaying,
@@ -1172,12 +1176,16 @@ export function PreviewArea({
                       <SelectValue />
                     </SelectTrigger>
                   </TooltipTrigger>
-                  <TooltipContent side="top">{t('multitrack.continuityModeTooltip')}</TooltipContent>
+                  <TooltipContent side="top" className="max-w-80 whitespace-pre-line">
+                    {t('multitrack.continuityModeTooltip')}
+                  </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
               <SelectContent>
                 {MULTITRACK_CONTINUITY_MODES.map((continuityMode) => (
-                  <SelectItem key={continuityMode} value={continuityMode}>
+                  <SelectItem key={continuityMode} value={continuityMode} disabled={continuityMode === 'context_window'
+                    && (!windowTasks.some((task) => task.id === activeTaskPrompt.segmentId)
+                      || windowTasks.some((task) => task.id === activeTaskPrompt.segmentId && !task.canJoin))}>
                     <span className="text-[10px]">{t(`multitrackContinuityModes.${continuityMode}`)}</span>
                   </SelectItem>
                 ))}
@@ -1372,10 +1380,12 @@ export function PreviewArea({
         ) : (
           <TaskSegmentEditor
             segment={selectedSegment.segment}
+            windowTasks={windowTasks}
             node={node}
             app={app}
             trackSegments={taskSegments}
             selectedSegments={selectedTaskSegments}
+            windowSelectionUpdates={selectedTaskSegments && getContextWindowSelectionUpdates(data, selectedTaskSegments)}
             videoSegments={videoSegments}
             mediaTracks={data.tracks.filter((track) => track.type === 'audio' || track.type === 'video')}
             frameRate={data.frame_rate}

@@ -583,6 +583,28 @@ def test_delete_video_saves_remaining_generation_and_preserves_other_segments(mo
     assert result == load_h3_project_data("demo")
 
 
+def test_delete_window_video_prefers_a_generation_with_the_current_layout(monkeypatch, tmp_path):
+    project_dir = _write_render_project(tmp_path)
+    monkeypatch.setattr("utils.h3_project.folder_paths.get_output_directory", lambda: str(tmp_path))
+    monkeypatch.setattr("utils.video.ffprobe_info", lambda _path: {"frame_count": 240})
+    manifest_path = project_dir / "project.json"
+    manifest = json.loads(manifest_path.read_text())
+    window_members = [["first", 0, 120], ["second", 120, 240]]
+    manifest["task_segments"][0]["window_members"] = window_members
+    versions = manifest["segments"]["0"]["generations"]
+    versions["1"]["window_members"] = window_members
+    versions["2"] = {"video": "video_0_2.mp4", "updated_at": 2}
+    versions["3"] = {"video": "video_0_3.mp4", "updated_at": 1, "window_members": window_members}
+    for version in (2, 3):
+        (project_dir / f"video_0_{version}.mp4").write_bytes(b"older generation")
+    manifest_path.write_text(json.dumps(manifest))
+
+    result = delete_h3_project_video("demo", 0, "easy_media/projects/demo/video_0_1.mp4")
+
+    assert json.loads(manifest_path.read_text())["segments"]["0"]["active_generation"] == 3
+    assert result["clips"][0]["file_name"] == "video_0_3.mp4"
+
+
 def test_select_video_makes_its_generation_supply_the_context_latent(
     monkeypatch, tmp_path
 ):
