@@ -192,7 +192,7 @@
     "taskMode": "Task mode",
     "taskModeTooltip": "Choose how this segment produces video. Passthrough skips sampling, uses the source video when available, and otherwise outputs black video.",
     "continuityMode": "Continuity mode",
-    "continuityModeTooltip": "Shot generates the current segment independently.\nContext uses the previous segment’s final frames to continue the shot.\nDrift Control Context carries over motion while gradually changing the character’s appearance.\nContext Window adds this segment to the previous segment’s generation batch (MultiTrack Project only).",
+    "continuityModeTooltip": "Shot: generates the current segment independently.\nContext: uses the previous segment’s final frames to continue the shot.\nDrift Control Context: carries over motion while gradually changing the character’s appearance.\nContext Window: adds this segment to the previous segment’s generation batch.",
     "refImageSize": "Reference image size",
     "refImageSizeTooltip": "Match scales reference images to the generation area; Max keeps a larger reference for stronger identity fidelity but can be much slower.",
     "lockAudio": "Lock audio",
