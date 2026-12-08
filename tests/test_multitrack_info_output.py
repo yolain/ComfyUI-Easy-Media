@@ -2318,6 +2318,54 @@ def test_reference_sampling_shortens_a_five_second_clip_for_each_stride():
         assert getattr(references[0], "easy_media_reference_fps", None) == 4.0
 
 
+def test_reference_file_decode_seeks_and_preserves_source_frame_ordinals(tmp_path):
+    pytest.importorskip("av")
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is unavailable")
+
+    # Keep the real ComfyUI decoder isolated from this suite's module stubs.
+    subprocess.run([
+        sys.executable, "-c",
+        "import json, runpy, sys; from pathlib import Path; "
+        "sys.path.append(sys.argv[4]); import pytest; "
+        "sys.path[:] = json.loads(sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['_check_reference_file_decode'](Path(sys.argv[3]))",
+        json.dumps(sys.path), __file__, str(tmp_path), str(Path(pytest.__file__).parents[1]),
+    ], check=True)
+
+
+def _check_reference_file_decode(tmp_path):
+    from comfy_api.latest import InputImpl
+
+    source = tmp_path / "reference.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "nullsrc=s=64x64:r=24:d=8,geq=lum=32+N:cb=128:cr=128",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+        "-c:v", "libx264", "-crf", "0", "-c:a", "aac", str(source),
+    ], check=True)
+    video = _load_video_utils_module(tmp_path)
+    candidate = InputImpl.VideoFromFile(str(source))
+    full = candidate.get_components()
+    base = range(36, 52, 3)
+    fps = Fraction(8)
+
+    window = video.decode_reference_video_window(
+        candidate, str(source), base, fps, Fraction(11, 2),
+    )
+    assert window is not None
+    components, indices = window
+    assert len(components.images) < len(full.images) // 2
+    expected = list(video.vhs_reference_source_indices(base, fps, full.frame_rate, len(full.images)))
+    torch.testing.assert_close(components.images[indices], full.images[expected], rtol=0, atol=0)
+    rate = full.audio["sample_rate"]
+    torch.testing.assert_close(
+        components.audio["waveform"][..., 5 * rate:5 * rate + 256],
+        full.audio["waveform"][..., 5 * rate:5 * rate + 256],
+        rtol=0, atol=0,
+    )
+
+
 def test_reference_preview_selects_the_base_frame_after_skip_and_stride(tmp_path):
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:

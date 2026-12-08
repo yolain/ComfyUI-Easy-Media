@@ -422,13 +422,7 @@ def sample_multitrack_reference_video(
     timeline_video: bool = False,
 ) -> object | None:
     """Sample source frames on the VHS grid and select them on the playback clock."""
-    from .video import vhs_reference_source_indices
-
-    components = video.get_components()
-    frames = components.images
-    source_fps = Fraction(str(components.frame_rate))
-    if not frames.shape[0] or source_fps <= 0:
-        return None
+    from .video import decode_reference_video_window, vhs_reference_source_indices
 
     base_fps, stride = sampling
     timeline_rate = Fraction(str(timeline_fps))
@@ -437,7 +431,6 @@ def sample_multitrack_reference_video(
     clip_start = int(segment.get("reference_start_frame", start))
     clip_end = int(segment.get("reference_end_frame", end))
     source_range = _reference_source_range(segment, timeline_rate)
-    source_range = (source_range[0], min(source_range[1], frames.shape[0] / source_fps))
     base_indices = _reference_base_range(source_range, base_fps, stride)
     first = max(0, math.ceil((start - clip_start) * base_fps / timeline_rate))
     stop = len(base_indices) if end >= clip_end else math.ceil((end - clip_start) * base_fps / timeline_rate)
@@ -446,7 +439,28 @@ def sample_multitrack_reference_video(
     if timeline_video and playback_frames:
         first = math.floor(playback_frames[0] * rate)
         stop = math.floor(playback_frames[-1] * rate) + 1
-    indices = list(vhs_reference_source_indices(base_indices[first:stop], base_fps, source_fps, frames.shape[0]))
+
+    selected_base_indices = base_indices[first:stop]
+    if not selected_base_indices:
+        return None
+    source_start = max(0, start - int(segment.get("origin_start_frame", start)))
+    path = _video_stream_source(video)
+    window = decode_reference_video_window(
+        video, path, selected_base_indices, base_fps,
+        (source_start + max(0, end - start)) / timeline_rate,
+    ) if path is not None else None
+    if window is None:
+        components = video.get_components()
+        frames = components.images
+        source_fps = Fraction(str(components.frame_rate))
+        if not frames.shape[0] or source_fps <= 0:
+            return None
+        source_range = (source_range[0], min(source_range[1], frames.shape[0] / source_fps))
+        base_indices = _reference_base_range(source_range, base_fps, stride)
+        indices = list(vhs_reference_source_indices(base_indices[first:stop], base_fps, source_fps, frames.shape[0]))
+    else:
+        components, indices = window
+        frames = components.images
     if not indices:
         return None
 
@@ -458,8 +472,7 @@ def sample_multitrack_reference_video(
         images = images.index_select(0, torch.tensor(playback_indices, device=images.device))
         audio = components.audio
         if isinstance(audio, dict):
-            source_start = start - int(segment.get("origin_start_frame", start))
-            audio = _trim_track_audio(audio, max(0, source_start), end - start, timeline_fps)
+            audio = _trim_track_audio(audio, source_start, end - start, timeline_fps)
         return _sampled_reference_video(images, audio, timeline_rate, sampled=False)
 
     audio = (

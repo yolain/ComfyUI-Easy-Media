@@ -31,7 +31,11 @@ from the segment timeline range and source origin. Other formats and clips
 without overrides use the ordinary timing path.
 
 A task window with one sampled source clip exports the retained frames at the
-reference FPS. A window with multiple clips on the same track uses the existing
+reference FPS. For supported file-backed sources, the decoder seeks to and
+decodes the video window needed for the retained frames. The audio stream
+is read from its original time origin when a seek is needed.
+Sources with irregular timestamps use the full decode path to preserve frame
+selection. A window with multiple clips on the same track uses the existing
 per-track composite VIDEO and prompt binding. Timeline VIDEO places the sampled
 frames on the project clock for the shortened clip duration.
 

@@ -682,6 +682,113 @@ def vhs_reference_source_indices(
             next_index = next(indices, -1)
 
 
+def _decode_reference_audio(path: str, end_seconds: Fraction) -> dict | None:
+    """Read just audio from its original time origin, including codec priming."""
+    import av
+    import numpy as np
+
+    with av.open(path) as container:
+        stream = next((s for s in reversed(container.streams.audio) if s.codec_context is not None), None)
+        if stream is None:
+            return None
+        sample_rate = stream.sample_rate
+        samples_left = math.ceil(end_seconds * sample_rate)
+        resampler = av.audio.resampler.AudioResampler(format="fltp")
+        blocks = []
+        at_start = True
+        for frame in container.decode(stream):
+            for block in resampler.resample(frame):
+                start = max(0, int(-block.pts * stream.time_base * sample_rate)) if at_start else 0
+                if start >= block.samples:
+                    continue
+                at_start = False
+                data = block.to_ndarray()[..., start:start + samples_left]
+                blocks.append(data)
+                samples_left -= data.shape[-1]
+            if samples_left <= 0:
+                break
+        if not blocks:
+            return None
+        return {"waveform": torch.from_numpy(np.concatenate(blocks, axis=1)).unsqueeze(0),
+                "sample_rate": sample_rate}
+
+
+def decode_reference_video_window(
+    video: Any, path: str, base_indices: range, base_fps: Fraction,
+    audio_end: Fraction,
+) -> tuple[Any, list[int]] | None:
+    """Seek in fixed-rate file video while preserving the full decode's frame ordinals."""
+    if not base_indices or not os.path.isfile(path):
+        return None
+
+    import av
+    from comfy_api.latest import InputImpl
+
+    if not isinstance(video, InputImpl.VideoFromFile):
+        return None
+
+    try:
+        with av.open(path) as container:
+            if not container.streams.video:
+                return None
+            stream = container.streams.video[0]
+            fps, time_base = stream.average_rate, stream.time_base
+            if not fps or not time_base or stream.start_time != 0 or not stream.frames:
+                return None
+            frame_ticks = 1 / (fps * time_base)
+            if frame_ticks.denominator != 1 or stream.duration != stream.frames * frame_ticks:
+                return None
+
+            base_stop = math.ceil(stream.frames * base_fps / fps)
+            count = max(0, math.ceil(Fraction(base_stop - base_indices.start, base_indices.step)))
+            indices = list(vhs_reference_source_indices(base_indices[:count], base_fps, fps, stream.frames))
+            if not indices:
+                return None
+
+            has_audio = bool(container.streams.audio)
+            seek_seconds = math.floor(Fraction(indices[0], fps))
+            end_seconds = Fraction(indices[-1] + 1, fps)
+            if has_audio and not seek_seconds:
+                end_seconds = max(end_seconds, audio_end)
+            end_seconds += Fraction(1, fps)
+            end_frame = min(stream.frames, math.ceil(end_seconds * fps))
+            first_frame = math.ceil(seek_seconds * fps)
+            end_pts = end_frame * frame_ticks
+
+            # Compression can reorder packets. Verify that the timestamp grid up
+            # to the decode boundary represents consecutive presentation frames.
+            seen = set()
+            for packet in container.demux(stream):
+                if not packet.size:
+                    continue
+                pts, dts = packet.pts, packet.dts
+                if pts is None or dts is None or pts < dts:
+                    return None
+                if dts >= end_pts:
+                    break
+                if pts < end_pts:
+                    if pts < 0 or pts % frame_ticks or pts in seen or packet.duration != frame_ticks:
+                        return None
+                    seen.add(pts)
+            if len(seen) != end_frame:
+                return None
+
+        # End between frame timestamps, independent of float rounding at a boundary.
+        duration = float(Fraction(2 * end_frame - 1, 2 * fps) - seek_seconds)
+        trimmed = video.as_trimmed(start_time=seek_seconds, duration=duration, strict_duration=False)
+        if trimmed is None:
+            return None
+        components = trimmed.get_components()
+        if components.frame_rate != fps or components.images.shape[0] != end_frame - first_frame:
+            return None
+        if has_audio and (seek_seconds or audio_end > duration):
+            components.audio = _decode_reference_audio(path, audio_end)
+    except (av.error.FFmpegError, OSError, ValueError) as error:
+        logging.getLogger(__name__).debug("Bounded reference decode fell back: %s", error)
+        return None
+    return components, [index - first_frame for index in indices]
+
+
 def decode_multitrack_preview_frame(
     video_path: str | Path,
     frame: int,
