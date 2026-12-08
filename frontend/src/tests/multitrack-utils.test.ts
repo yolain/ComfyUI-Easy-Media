@@ -767,7 +767,7 @@ describe('multitrack utilities', () => {
     })
   })
 
-  it('retains the reference grid across trims, serialization, output FPS changes and lock toggles', () => {
+  it('starts the reference stride after the clip trim and retains it across output FPS changes', () => {
     const data = createDefaultTrackData()
     const videoTrack = data.tracks[1]
     videoTrack.segments = [{
@@ -781,17 +781,19 @@ describe('multitrack utilities', () => {
     const restored = normalizeTrackData(JSON.parse(JSON.stringify(data)))
     const track = restored.tracks[1]
     expect(track.segments[0].end_frame).toBe(144)
-    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(0)
-    expect(getActivePreviewVideoSegment(restored, 18, null, 'MiniMax')?.localTime).toBe(0.75)
-    expect(getActivePreviewVideoSegment(restored, 144, null, 'MiniMax')?.localTime).toBe(5.25)
+    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(0.5)
+    expect(getActivePreviewVideoSegment(restored, 30, null, 'MiniMax')?.referenceSample).toMatchObject({
+      baseFps: 4, baseFrame: 5, fps: 4 / 3, frame: 1,
+    })
+    expect(getActivePreviewVideoSegment(restored, 144, null, 'MiniMax')?.localTime).toBe(5.75)
     expect(getActivePreviewVideoSegment(restored, 17, null, 'Wan')?.localTime).toBe(17 / 24)
     const remapped = remapTrackDataFrameRate(restored, 60)
     expect(remapped.tracks[1].segments[0].end_frame).toBe(360)
-    expect(getActivePreviewVideoSegment(remapped, 45, null, 'MiniMax')?.localTime).toBe(0.75)
+    expect(getActivePreviewVideoSegment(remapped, 75, null, 'MiniMax')?.localTime).toBe(1.25)
     track.audio_locked = true
     expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(17 / 24)
     track.audio_locked = false
-    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(0)
+    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(0.5)
     delete track.segments[0].content.reference_fps
     const following = remapTrackDataFrameRate(restored, 60)
     expect(getActivePreviewVideoSegment(following, 47, null, 'MiniMax')?.localTime).toBe(0.75)

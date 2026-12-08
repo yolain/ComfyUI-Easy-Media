@@ -5,25 +5,38 @@ continues to control the project output FPS and the timeline's frame units.
 `start_frame`, `end_frame` (exclusive), and `origin_start_frame` are
 expressed in these timeline frames.
 
-In a MiniMax project, a video segment on an unlocked video track may specify
-`content.reference_fps`. This is a finite number of source samples per
-second, with a minimum value of 1. Omit the property to follow the current
-output FPS. `content.reference_interval` is a positive integer stride
-in reference frames and defaults to 1. For example, 4 reference FPS with
-an interval of 3 samples at source times 0, 0.75, 1.5 seconds, and so on.
-A sample uses the source frame at or immediately before its time, and
-holds until the next sample. The sample grid starts at source time zero
-and retains its phase through trims, splits, and task windows.
+An unlocked video segment in a MiniMax project can set `content.reference_fps`
+to a finite base rate of at least 1, equivalent to VHS `force_rate`. It follows
+the output FPS when omitted. `content.reference_interval` is the integer stride
+N (VHS `select_every_nth`) and defaults to 1. The base sequence is created
+from source time zero. Frames before the trimmed clip start are skipped, then
+indices 0, N, 2N, and so on are kept relative to the first base frame after
+that skip. A task window selects the retained frames within its half-open range.
+Successive task windows share the clip's sampling phase.
+The base-frame mapping follows the VHS OpenCV loader's floating-point frame
+clock. At a nominal sample time, its decoded frame can be one native frame
+later than a rational time-to-index calculation would select.
 
-The settings preserve the clip's output-frame boundaries and audio timing.
-Both settings are ignored in other formats and on video tracks whose
-`audio_locked` property is `true`. A clip without overrides keeps its
-existing sampling behavior.
+The reference VIDEO carries the retained frames once at `reference_fps / N`.
+For a six-second clip with output at 24 FPS, base reference FPS of 4 and N of 3
+send eight frames spaced 0.75 seconds apart at an effective reference FPS
+of 4/3. Clip duration, generation interval, output FPS, and audio placement
+continue to follow the timeline. The H3 conditioning implementation uses the
+reference clock for tokenizer timestamps and aligns the VAE input internally
+to the model's `17k + 5` frame grid. The H3 DiT's video latent grid remains fixed.
 
-The node input and output names are unchanged. The existing
-`POST /easy-media/video/preview-frame` route accepts an optional
-`reference_sampling: true` to preview a frame on the reference sampling
-grid. In that case, `fps` is the effective sample rate
-(`reference_fps / reference_interval`) and `frame` is the zero-based
-sample index. Omitting `reference_sampling` retains timeline sampling.
-No environment variables are required.
+The sparse path applies to shared video references and task video tracks with
+one source clip in the task window. When a task window contains multiple clips
+on the same track, the existing per-track VIDEO and prompt binding use the
+timeline frame rate. A single constant-rate VIDEO cannot express arbitrary
+per-clip sampling phases, gaps and rates together. Editor timeline VIDEO,
+full-timeline and passthrough outputs, other formats, tracks with
+`audio_locked: true`, and clips without overrides use normal timeline video.
+
+`POST /easy-media/video/preview-frame` accepts `reference_base_fps` and the
+absolute, zero-based `reference_base_frame` to decode a selected source frame.
+The preview still sends `fps` and `frame` for the effective rate and the
+post-stride sample index. Legacy requests with `reference_sampling: true`
+and no base sequence fields retain the earlier preview grid. While playing,
+the preview follows the timeline clock and displays selected local-file
+frames as they arrive.

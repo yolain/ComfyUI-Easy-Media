@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from fractions import Fraction
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +23,7 @@ from . import (
 
 SLOT_REFERENCE_PREFIX = "__slot__:"
 MAX_MULTITRACK_TASK_IMAGES = 9
+MAX_MULTITRACK_SHARED_VIDEO_SECONDS = 15
 _SLOT_ONE_BASED_INDEX_RE = re.compile(
     r"(?:image|audio|video)(\d+)$",
     re.IGNORECASE,
@@ -230,6 +232,7 @@ def multitrack_segments_in_window(
         local_segment["start_frame"] = overlap_start - start_frame
         local_segment["end_frame"] = overlap_end - start_frame
         local_segment["origin_start_frame"] = origin_start - start_frame
+        local_segment["reference_start_frame"] = segment_start - start_frame
         local_segment["content"] = dict(content)
         clipped.append(local_segment)
     return clipped
@@ -283,8 +286,8 @@ def multitrack_audio_lock_is_effective(
     )
 
 
-def multitrack_reference_sample_rate(content: dict, output_fps: float) -> float | None:
-    """Return the explicit sampling cadence, or None for the legacy path."""
+def multitrack_reference_sampling(content: dict, output_fps: float) -> tuple[Fraction, int] | None:
+    """Return the VHS-style force rate and stride for an explicit override."""
     if not isinstance(content, dict) or content.get("media_type") != "video":
         return None
     fps = content.get("reference_fps")
@@ -295,46 +298,89 @@ def multitrack_reference_sample_rate(content: dict, output_fps: float) -> float 
         interval = None
     if fps is None and interval is None:
         return None
-    return (fps if fps is not None else output_fps) / (interval or 1)
+    return Fraction(str(fps if fps is not None else output_fps)), int(interval or 1)
 
 
-def multitrack_reference_frame_indices(
-    start: int, count: int, output_fps: float, sample_rate: float,
-    source_fps: float, frames: torch.Tensor,
-) -> torch.Tensor:
-    """Map output frames through the source-relative sample-and-hold grid."""
-    times = torch.arange(start, start + count, device="cpu", dtype=torch.float64) / output_fps
-    if sample_rate < 1e9:
-        last_sample = max(0, math.ceil(frames.shape[0] / source_fps * sample_rate - 1e-9) - 1)
-        times = torch.floor(times * sample_rate + 1e-9).clamp(max=last_sample) / sample_rate
-    return torch.floor(times * source_fps + 1e-9).clamp(0, frames.shape[0] - 1).long().to(frames.device)
-
-
-def resample_multitrack_shared_video(video: object, output_fps: float, sample_rate: float) -> object:
-    """Apply the sample grid to a standalone shared reference from source time zero."""
-    from comfy_api.latest import InputImpl, Types
-    from .video import ffmpeg_supports_reference_sample_rate
-
-    source = _video_stream_source(video)
-    if source is not None and ffmpeg_supports_reference_sample_rate(sample_rate):
-        width, height = video.get_dimensions()
-        sampled_path = resize_video_with_ffmpeg(
-            source, width, height, "stretch",
-            reference_sampling=(sample_rate, output_fps),
-        )
-        if sampled_path is not None:
-            return InputImpl.VideoFromFile(sampled_path)
+def sample_multitrack_reference_video(
+    video: object,
+    segment: dict,
+    total_length: int,
+    timeline_fps: float,
+    sampling: tuple[Fraction, int],
+    width: int,
+    height: int,
+    resize_method: str,
+    volume_db: float = 0.0,
+    muted: bool = False,
+) -> object | None:
+    """Keep VHS sample indices in a task window and place audio on the original timeline."""
+    from .video import vhs_reference_source_indices
 
     components = video.get_components()
     frames = components.images
-    source_fps = float(components.frame_rate)
+    source_fps = Fraction(str(components.frame_rate))
     if not frames.shape[0] or source_fps <= 0:
-        return video
-    count = max(1, math.ceil(frames.shape[0] * output_fps / source_fps))
-    indices = multitrack_reference_frame_indices(0, count, output_fps, sample_rate, source_fps, frames)
-    return InputImpl.VideoFromComponents(Types.VideoComponents(
-        images=frames[indices], audio=components.audio, frame_rate=output_fps,
+        return None
+
+    base_fps, stride = sampling
+    base_per_timeline_frame = base_fps / Fraction(str(timeline_fps))
+    start = int(segment.get("start_frame", 0))
+    end = min(total_length, int(segment.get("end_frame", total_length)))
+    origin = int(segment.get("origin_start_frame", start))
+    clip_start = int(segment.get("reference_start_frame", start))
+    skip = math.ceil(max(0, clip_start - origin) * base_per_timeline_frame)
+    first = math.ceil(max(0, start - origin) * base_per_timeline_frame)
+    first += (skip - first) % stride
+    stop = min(
+        math.ceil(max(0, end - origin) * base_per_timeline_frame),
+        math.ceil(frames.shape[0] * base_fps / source_fps),
+    )
+    indices = list(vhs_reference_source_indices(range(first, stop, stride), base_fps, source_fps, frames.shape[0]))
+    if not indices:
+        return None
+
+    images = frames.index_select(0, torch.tensor(indices, device=frames.device))
+    if tuple(images.shape[1:3]) != (height, width):
+        images = resize_image(images, width, height, resize_method)
+    audio = (
+        _merge_audio_track([(segment, components.audio)], total_length, timeline_fps, volume_db, muted)
+        if isinstance(components.audio, dict) else None
+    )
+    return _sampled_reference_video(images, audio, base_fps / stride)
+
+
+def _sampled_reference_video(frames: torch.Tensor, audio: dict | None, frame_rate: Fraction) -> object:
+    from comfy_api.latest import InputImpl, Types
+
+    result = InputImpl.VideoFromComponents(Types.VideoComponents(
+        images=frames, audio=audio, frame_rate=frame_rate,
     ))
+    result.easy_media_reference_fps = float(frame_rate)
+    return result
+
+
+def sample_multitrack_shared_reference(
+    video: object, segment: dict, timeline_fps: float,
+    sampling: tuple[Fraction, int], width: int, height: int, resize_method: str,
+) -> object | None:
+    start = int(segment.get("start_frame", 0))
+    source_offset = start - int(segment.get("origin_start_frame", start))
+    length = min(int(segment.get("end_frame", start)) - start, round(MAX_MULTITRACK_SHARED_VIDEO_SECONDS * timeline_fps))
+    local_segment = {**segment, "start_frame": 0, "end_frame": length, "origin_start_frame": -source_offset}
+    return sample_multitrack_reference_video(
+        video, local_segment, length, timeline_fps, sampling, width, height, resize_method,
+    )
+
+
+def trim_sampled_multitrack_reference(video: object, duration_frames: int, timeline_fps: float) -> object:
+    """Crop shared media without re-encoding the selected images or shifting audio."""
+    components = video.get_components()
+    frame_rate = Fraction(str(components.frame_rate))
+    count = math.ceil(duration_frames * frame_rate / Fraction(str(timeline_fps)))
+    audio = components.audio
+    if audio is not None:
+        audio = _trim_track_audio(audio, 0, duration_frames, timeline_fps)
+    return _sampled_reference_video(components.images[:count], audio, frame_rate)
 
 
 def _slot_index(slot_name: str | None) -> int:

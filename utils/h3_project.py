@@ -39,9 +39,10 @@ from .multitrack import (
     multitrack_is_shared_reference,
     multitrack_is_muted_image,
     multitrack_media_identity,
-    multitrack_reference_sample_rate,
+    multitrack_reference_sampling,
     multitrack_segments_in_window,
-    resample_multitrack_shared_video,
+    sample_multitrack_shared_reference,
+    trim_sampled_multitrack_reference,
 )
 from .video import extract_video_audio
 
@@ -1712,10 +1713,17 @@ def prepare_multitrack_project_media(
                         resize_cache,
                         lambda _ratio: None,
                     )
-                    if info.get("format") == "MiniMax" and not eager:
-                        sample_rate = multitrack_reference_sample_rate(content, frame_rate)
-                        if sample_rate is not None:
-                            resized_video = resample_multitrack_shared_video(resized_video, frame_rate, sample_rate)
+                    if info.get("format") == "MiniMax":
+                        sampling = multitrack_reference_sampling(content, frame_rate)
+                        if sampling is not None:
+                            original = _resolve_multitrack_video(content, info.get("_reference_video_slots")) if eager else source_video
+                            if original is not None:
+                                sampled_video = sample_multitrack_shared_reference(
+                                    original, segment, frame_rate, sampling, width, height, resize_method,
+                                )
+                                if sampled_video is not None:
+                                    sampled_video.easy_media_timeline_video = resized_video
+                                    resized_video = sampled_video
                     shared_video.append(resized_video)
                     if identity is not None:
                         shared_video_identities.add(identity)
@@ -1795,6 +1803,8 @@ def crop_multitrack_project_media(
     start_frame: int,
     duration_frames: int,
     frame_rate: float,
+    *,
+    timeline_video: bool = False,
 ) -> tuple[list[dict], list[object], dict | None]:
     """Create task-length views of media already loaded for the project."""
     duration_frames = max(1, duration_frames)
@@ -1805,6 +1815,11 @@ def crop_multitrack_project_media(
     ]
     cropped_video: list[object] = []
     for video in shared_video:
+        if getattr(video, "easy_media_reference_fps", None) is not None:
+            if not timeline_video:
+                cropped_video.append(trim_sampled_multitrack_reference(video, duration_frames, frame_rate))
+                continue
+            video = video.easy_media_timeline_video
         trimmed = video.as_trimmed(
             start_time=0.0,
             duration=duration_frames / frame_rate,

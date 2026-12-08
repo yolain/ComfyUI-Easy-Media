@@ -127,9 +127,9 @@ describe('PreviewArea', () => {
     const { rerender } = render(<PreviewArea {...props} data={data} />)
     fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
     expect(screen.getByRole('slider', { name: 'Output FPS' })).toBeTruthy()
-    const reference = screen.getByRole('spinbutton', { name: 'Reference FPS' }) as HTMLInputElement
+    const reference = screen.getByRole('spinbutton', { name: 'Base reference FPS' }) as HTMLInputElement
     expect(reference.value).toBe('24')
-    const interval = screen.getByRole('spinbutton', { name: 'Sample interval' }) as HTMLInputElement
+    const interval = screen.getByRole('spinbutton', { name: 'Select every Nth frame' }) as HTMLInputElement
     expect(interval.value).toBe('1')
     fireEvent.blur(reference)
     expect(onSelectedSegmentContentChange).not.toHaveBeenCalled()
@@ -149,8 +149,8 @@ describe('PreviewArea', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Follow output FPS' }))
     expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: undefined })
     rerender(<PreviewArea {...overrideProps} data={{ ...data, tracks: [{ ...track, audio_locked: true }] }} />)
-    expect(screen.queryByRole('spinbutton', { name: 'Reference FPS' })).toBeNull()
-    expect(screen.queryByRole('spinbutton', { name: 'Sample interval' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: 'Base reference FPS' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: 'Select every Nth frame' })).toBeNull()
   })
 
   it('routes floating audio lock changes to the selected track', () => {

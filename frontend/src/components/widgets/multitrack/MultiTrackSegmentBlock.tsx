@@ -161,9 +161,10 @@ export function MultiTrackSegmentBlock({
   const referenceSampleRate = trackType === 'video' && audioLockEnabled && !audioLocked
     ? getReferenceSampleRate(segment.content, frameRate)
     : undefined
-  const sourceStartTime = referenceSampleRate === undefined
-    ? sourceStart
-    : getReferenceVideoSample(sourceStart, referenceSampleRate, segment.content.duration).frame / referenceSampleRate
+  const referenceStart = referenceSampleRate === undefined
+    ? undefined
+    : getReferenceVideoSample(segment, segment.start_frame, frameRate)
+  const sourceStartTime = referenceStart ? referenceStart.baseFrame / referenceStart.baseFps : sourceStart
   const taskModeLabel = getMultiTrackTaskModeLabel(segment.content.task_mode ?? 'default', t)
   const label = trackType === 'task'
     ? showTaskIndex

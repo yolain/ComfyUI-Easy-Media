@@ -9,14 +9,16 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
-from .media import AUDIO_EXTENSIONS
-from pathlib import Path
+from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Callable
 
 import folder_paths
 import torch
+
+from .media import AUDIO_EXTENSIONS
 
 
 def stage_passthrough_video_media(
@@ -233,27 +235,12 @@ def _ffmpeg_resize_filter(width: int, height: int, method: str) -> str | None:
     return None
 
 
-def ffmpeg_supports_reference_sample_rate(sample_rate: float) -> bool:
-    """Keep extreme rates out of FFmpeg's bounded timestamp rational."""
-    return 1e-4 <= sample_rate <= 1e4
-
-
-def _reference_sampling_filters(sample_rate: float, output_fps: float) -> list[str]:
-    # Round timestamps up so each grid point sees the frame at or before it.
-    return [
-        f"fps=fps={sample_rate}:start_time=0:round=up",
-        f"fps=fps={output_fps}:start_time=0:round=up",
-    ]
-
-
 def resize_video_with_ffmpeg(
     source: str,
     width: int,
     height: int,
     method: str,
     progress_callback: Callable[[float], None] | None = None,
-    *,
-    reference_sampling: tuple[float, float] | None = None,
 ) -> str | None:
     """Resize a file-backed video with FFmpeg, returning a temp output path."""
     ffmpeg = get_ffmpeg_path("ffmpeg")
@@ -264,14 +251,6 @@ def resize_video_with_ffmpeg(
         return None
 
     duration = ffprobe_info(source).get("duration")
-    if reference_sampling is not None:
-        if not duration:
-            return None
-        video_filter = ",".join([
-            "setpts=PTS-STARTPTS",
-            *_reference_sampling_filters(*reference_sampling),
-            video_filter,
-        ])
     output_fd, output_path = tempfile.mkstemp(
         suffix=".mp4",
         dir=folder_paths.get_temp_directory(),
@@ -308,8 +287,6 @@ def resize_video_with_ffmpeg(
         "pipe:1",
         "-nostats",
     ]
-    if reference_sampling is not None:
-        command.extend(["-t", str(duration)])
     command.append(output_path)
 
     if progress_callback is not None:
@@ -527,25 +504,17 @@ def merge_video_track_with_ffmpeg(
         # freeze the last frame for the missing second.
         video_filters = [
             "setpts=PTS-STARTPTS",
-        ]
-        sample_rate = segment.get("reference_sample_rate")
-        if sample_rate is not None:
-            video_filters.extend(_reference_sampling_filters(sample_rate, frame_rate))
-            video_filters.append(f"tpad=stop_mode=clone:stop_duration={source_end_frame / frame_rate}")
-        else:
-            video_filters.append(f"fps=fps={frame_rate}:start_time=0")
-        video_filters.extend([
+            f"fps=fps={frame_rate}:start_time=0",
             f"trim=start_frame={source_start_frame}:end_frame={source_end_frame}",
             "setpts=PTS-STARTPTS",
-        ])
+        ]
         if resize_filter is not None:
             video_filters.append(resize_filter)
         # Some containers report a duration-derived frame count that is one or
         # two frames longer than the frames FFmpeg can actually decode. Pad with
         # the final decoded frame before enforcing the exact timeline length so
         # the black base cannot leak through at a segment boundary.
-        if sample_rate is None:
-            video_filters.append(f"tpad=stop_mode=clone:stop_duration={duration}")
+        video_filters.append(f"tpad=stop_mode=clone:stop_duration={duration}")
         video_filters.append(f"trim=end_frame={frame_count}")
         # fps sets the time base to one frame, so use an integer offset to
         # avoid rounding a fractional-second start down to the previous frame.
@@ -680,12 +649,46 @@ def get_ffmpeg_path(name: str = "ffmpeg") -> str | None:
     return None
 
 
+def vhs_reference_source_indices(
+    base_indices: range, base_fps: Fraction, source_fps: Fraction, source_count: int,
+) -> Iterator[int]:
+    """Map force-rate indices through VHS_LoadVideo's OpenCV frame clock."""
+    if not base_indices or source_count <= 0:
+        return
+    if base_fps > 60:
+        # Saved Easy Media workflows can use rates above the VHS widget's range.
+        ratio = source_fps / base_fps
+        for index in base_indices:
+            source_index = int(index * ratio)
+            if source_index >= source_count:
+                return
+            yield source_index
+        return
+    indices = iter(base_indices)
+    next_index = next(indices)
+    source_period = 1 / float(source_fps)
+    base_period = 1 / float(base_fps)
+    offset = base_period
+    source_index = 0
+    for base_index in range(base_indices[-1] + 1):
+        while offset < base_period:
+            source_index += 1
+            if source_index >= source_count:
+                return
+            offset += source_period
+        offset -= base_period
+        if base_index == next_index:
+            yield source_index
+            next_index = next(indices, -1)
+
+
 def decode_multitrack_preview_frame(
     video_path: str | Path,
     frame: int,
     frame_rate: float,
     *,
     reference_sampling: bool = False,
+    reference_base: tuple[float, int] | None = None,
 ) -> bytes:
     """Return the exact frame selected by the video-track FFmpeg fps filter."""
     if frame < 0 or not math.isfinite(frame_rate) or frame_rate <= 0:
@@ -704,10 +707,24 @@ def decode_multitrack_preview_frame(
         sampling_filter = "null"
     elif reference_sampling:
         sampling_filter += ":round=up"
+    selection = f"{timestamp_filter}{sampling_filter},select=eq(n\\,{frame})"
+    if reference_base is not None:
+        base_fps, base_frame = reference_base
+        source = ffprobe_info(str(video_path))
+        source_fps = source.get("fps_fraction")
+        if source_fps is None:
+            raise ValueError("Unable to determine source FPS for reference sampling")
+        count = source.get("frame_count") or math.ceil((base_frame + 1) * source_fps / base_fps) + 1
+        source_frame = next(vhs_reference_source_indices(
+            range(base_frame, base_frame + 1), Fraction(str(base_fps)), source_fps, count,
+        ), None)
+        if source_frame is None:
+            raise ValueError("Requested reference frame is beyond the source video")
+        selection = f"select=eq(n\\,{source_frame})"
+        seek_args = []
     result = subprocess.run(
         [ffmpeg, "-v", "error", *seek_args, "-i", str(video_path),
-         "-vf", f"{timestamp_filter}{sampling_filter},"
-                f"select=eq(n\\,{frame}),scale=w='min(960,iw)':h=-2",
+         "-vf", f"{selection},scale=w='min(960,iw)':h=-2",
          "-frames:v", "1", "-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
         capture_output=True, check=False, timeout=60,
     )

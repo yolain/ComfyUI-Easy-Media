@@ -480,6 +480,8 @@ def _fit_reference_video_frames(
 def _prepare_reference_video_frames(
     frames: torch.Tensor,
     frame_count: int,
+    *,
+    sampled: bool = False,
 ) -> torch.Tensor:
     """Resize once, then preserve the clip tail while aligning to H3's grid."""
     video_height, video_width = frames.shape[1], frames.shape[2]
@@ -493,9 +495,12 @@ def _prepare_reference_video_frames(
             CANVAS_MULTIPLE,
             round(video_height / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
         )
-    resized = _resize(
-        frames[:frame_count], canvas_width, canvas_height, "disabled"
-    )
+    resized = _resize(frames if sampled else frames[:frame_count], canvas_width, canvas_height, "disabled")
+    if sampled:
+        # This padding belongs to the H3 VAE grid. The input and tokenizer use
+        # the original sample count and reference clock.
+        padding = _align_frame_count(max(5, resized.shape[0])) - resized.shape[0]
+        return torch.cat((resized, resized[-1:].expand(padding, *resized.shape[1:])), dim=0)
     return _align_reference_video_frames(resized, frame_count)
 
 
@@ -735,6 +740,7 @@ class MiniMaxH3ReferenceToVideoFallback(io.ComfyNode):
         ref_videos: dict[str, torch.Tensor] | None = None,
         ref_video_audios: dict[str, dict[str, Any] | None] | None = None,
         ref_audios: dict[str, dict[str, Any]] | None = None,
+        reference_fps: dict[str, float] | None = None,
     ) -> io.NodeOutput:
         latent, frame_count = _empty_av_latent(width, height, length)
         reference_items: list[dict[str, Any]] = []
@@ -780,7 +786,9 @@ class MiniMaxH3ReferenceToVideoFallback(io.ComfyNode):
             if frames is None:
                 continue
             soundtrack = video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
-            frames = _prepare_reference_video_frames(frames, frame_count)
+            cadence = (reference_fps or {}).get(name)
+            sample_count = frames.shape[0]
+            frames = _prepare_reference_video_frames(frames, frame_count, sampled=cadence is not None)
             aligned_count = frames.shape[0]
             canvas_height, canvas_width = frames.shape[1], frames.shape[2]
             if aligned_count < 5:
@@ -791,21 +799,28 @@ class MiniMaxH3ReferenceToVideoFallback(io.ComfyNode):
             audio_latent = None
             reference_audio_length = 0
             if soundtrack is not None:
-                if audio_vae is None:
+                if audio_vae is None and not reference_fps:
                     raise ValueError(
                         "audio_vae is required when reference audio is provided"
                     )
-                audio_latent, reference_audio_length = _encode_ref_audio(
-                    audio_vae, soundtrack
-                )
+                if audio_vae is not None:
+                    audio_latent, reference_audio_length = _encode_ref_audio(audio_vae, soundtrack)
                 reference_items.append({"type": "audio"})
 
-            sample_indexes = list(range(0, frames.shape[0], FPS // 2))
+            if cadence is None:
+                sample_indexes = list(range(0, frames.shape[0], FPS // 2))
+                timestamps = [index / 2.0 for index in range(len(sample_indexes))]
+            else:
+                sample_indexes = (
+                    list(range(sample_count)) if cadence <= 2 else
+                    [int(index * cadence / 2) for index in range(math.ceil(sample_count * 2 / cadence))]
+                )
+                timestamps = [index / cadence for index in sample_indexes]
             reference_items.append(
                 {
                     "type": "video",
                     "data": frames[sample_indexes],
-                    "timestamps": [index / 2.0 for index in range(len(sample_indexes))],
+                    "timestamps": timestamps,
                 }
             )
             reference_blocks.append(
@@ -898,6 +913,10 @@ class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
                     for index in range(MAX_REF_VIDEOS)
                 ],
                 *[
+                    io.Float.Input(f"ref_video_fps_{index}", optional=True, default=0.0, min=0.0)
+                    for index in range(MAX_REF_VIDEOS)
+                ],
+                *[
                     io.Audio.Input(f"ref_video_audio_{index}", optional=True)
                     for index in range(MAX_REF_VIDEOS)
                 ],
@@ -938,8 +957,13 @@ class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
             ("ref_video_", "ref_videos"),
             ("ref_audio_", "ref_audios"),
         )
+        reference_fps: dict[str, float] = {}
         for name, value in reference_inputs.items():
             if value is None:
+                continue
+            if name.startswith("ref_video_fps_"):
+                if value > 0:
+                    reference_fps[name.replace("ref_video_fps_", "ref_video_", 1)] = float(value)
                 continue
             destination = next(
                 (group for prefix, group in prefixes if name.startswith(prefix)),
@@ -953,7 +977,8 @@ class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
         locked_timing_frames = int(locked_video_timing_frames)
         grouped_inputs["ref_videos"] = {
             name: (
-                _fit_reference_video_frames(frames, locked_timing_frames)
+                frames if name in reference_fps
+                else _fit_reference_video_frames(frames, locked_timing_frames)
                 if locked_timing_frames > 0
                 else _align_reference_video_frames(frames, target_frame_count)
             )
@@ -964,6 +989,10 @@ class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
             "MiniMaxH3ReferenceToVideo",
             MiniMaxH3ReferenceToVideoFallback,
         )
+        if reference_fps:
+            # The native IMAGE-only node interprets all references at 24 FPS.
+            target = MiniMaxH3ReferenceToVideoFallback
+            grouped_inputs["reference_fps"] = reference_fps
         return target.execute(
             clip=clip,
             vae=vae,
@@ -3055,6 +3084,8 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                     video=video,
                 )
                 node_inputs[f"ref_video_{index}"] = components.out(0)
+                if getattr(video, "easy_media_reference_fps", None) is not None:
+                    node_inputs[f"ref_video_fps_{index}"] = components.out(2)
                 if components.out(1) is not None:
                     node_inputs[f"ref_video_audio_{index}"] = components.out(1)
                 advance_progress()

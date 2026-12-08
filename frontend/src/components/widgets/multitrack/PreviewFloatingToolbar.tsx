@@ -221,7 +221,7 @@ export function PreviewFloatingToolbar({
               </div>
             </SettingsRow>
             {referenceVideo && (
-              <SettingsRow label={t('multitrack.referenceFps')}>
+              <SettingsRow label={t('multitrack.referenceFps')} title={t('multitrack.referenceFpsTooltip')}>
                 <div className="flex items-center gap-2">
                   {referenceVideo.content.reference_fps !== undefined && (
                     <Button

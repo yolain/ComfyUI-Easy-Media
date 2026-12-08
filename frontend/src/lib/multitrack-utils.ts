@@ -1142,7 +1142,7 @@ export interface ActivePreviewVideoSegment {
   trackId: string
   segment: MultiTrackSegment
   localTime: number
-  referenceSample?: { fps: number; frame: number }
+  referenceSample?: { fps: number; frame: number; baseFps: number; baseFrame: number; sourceTime: number }
 }
 
 function segmentContainsTime(segment: MultiTrackSegment, time: number): boolean {
@@ -1165,10 +1165,22 @@ export function getReferenceSampleRate(content: MultiTrackSegmentContent, output
   return (content.reference_fps ?? outputFps) / (content.reference_interval ?? 1)
 }
 
-export function getReferenceVideoSample(sourceTime: number, fps: number, duration?: number): { fps: number; frame: number } {
-  const frame = Math.floor(sourceTime * fps + 1e-9)
-  const lastFrame = duration && duration > 0 ? Math.max(0, Math.ceil(duration * fps - 1e-9) - 1) : frame
-  return { fps, frame: Math.min(frame, lastFrame) }
+export function getReferenceVideoSample(segment: MultiTrackSegment, currentFrame: number, outputFps: number) {
+  const { content } = segment
+  const fps = getReferenceSampleRate(content, outputFps)
+  if (fps === undefined) return
+  const baseFps = content.reference_fps ?? outputFps
+  const stride = content.reference_interval ?? 1
+  const sourceTime = segmentSourceFrame(segment, currentFrame) / outputFps
+  const clipStart = segmentSourceFrame(segment, segment.start_frame) / outputFps
+  const skip = Math.ceil(clipStart * baseFps - 1e-9)
+  const frame = Math.max(0, Math.floor((sourceTime * baseFps - skip + 1e-9) / stride))
+  const duration = content.duration
+  const lastFrame = duration && duration > 0
+    ? Math.max(0, Math.floor((Math.ceil(duration * baseFps - 1e-9) - 1 - skip) / stride))
+    : frame
+  const sample = Math.min(frame, lastFrame)
+  return { fps, frame: sample, baseFps, baseFrame: skip + sample * stride, sourceTime }
 }
 
 export function getActivePreviewVideoSegment(
@@ -1186,12 +1198,11 @@ export function getActivePreviewVideoSegment(
     ))
     if (!segment) continue
     const sourceFrame = segmentSourceFrame(segment, currentFrame)
-    const sampleRate = format === 'MiniMax' && track.audio_locked !== true
-      ? getReferenceSampleRate(segment.content, data.frame_rate)
+    const referenceSample = format === 'MiniMax' && track.audio_locked !== true
+      ? getReferenceVideoSample(segment, currentFrame, data.frame_rate)
       : undefined
-    if (sampleRate !== undefined) {
-      const referenceSample = getReferenceVideoSample(sourceFrame / data.frame_rate, sampleRate, segment.content.duration)
-      return { trackId: track.id, segment, localTime: referenceSample.frame / sampleRate, referenceSample }
+    if (referenceSample) {
+      return { trackId: track.id, segment, localTime: referenceSample.baseFrame / referenceSample.baseFps, referenceSample }
     }
     return {
       trackId: track.id,
