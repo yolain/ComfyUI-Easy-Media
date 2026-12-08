@@ -111,19 +111,20 @@ describe('VideoPreview', () => {
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:reference') })
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
 
-    render(
+    const preview = (frame: number, baseFrame: number) => (
       <VideoPreview
         frameRate={24}
         activeVideo={{
-          ...activeVideo(1.25),
-          referenceSample: { fps: 4, frame: 1, baseFps: 4, baseFrame: 5, sourceTime: 1.25 },
+          ...activeVideo(baseFrame / 4),
+          referenceSample: { fps: 4, frame, baseFps: 4, baseFrame, sourceTime: baseFrame / 4 },
         }}
         resolution={resolution}
         isPlaying
         muted
         volume={1}
-      />,
+      />
     )
+    const { rerender } = render(preview(1, 5))
 
     expect((screen.getByTestId('multitrack-video-preview') as HTMLVideoElement).currentTime).toBe(1.25)
     expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled()
@@ -131,6 +132,10 @@ describe('VideoPreview', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
       fps: 4, frame: 1, reference_base_fps: 4, reference_base_frame: 5,
     })
+
+    rerender(preview(2, 7))
+    expect(screen.queryByTestId('multitrack-timeline-frame')).toBeNull()
+    expect((screen.getByTestId('multitrack-video-preview') as HTMLVideoElement).currentTime).toBe(1.75)
   })
 
   it('uses the native video for URL sources without probing or requesting a frame', () => {

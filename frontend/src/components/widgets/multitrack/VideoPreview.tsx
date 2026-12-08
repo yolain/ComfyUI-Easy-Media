@@ -44,7 +44,7 @@ export function VideoPreview({
 }: Readonly<VideoPreviewProps>) {
   const t = useT()
   const videoRef = useRef<HTMLVideoElement>(null)
-  const [still, setStill] = useState<{ segmentId: string | null; key: string; url: string } | null>(null)
+  const [still, setStill] = useState<{ key: string; url: string } | null>(null)
   const [failedStillKey, setFailedStillKey] = useState<string | null>(null)
   const [sourceRate, setSourceRate] = useState<{ url: string; fps: number | null } | null>(null)
   const [nativeReadyKey, setNativeReadyKey] = useState<string | null>(null)
@@ -145,7 +145,7 @@ export function VideoPreview({
         const blob = await response.blob()
         if (!controller.signal.aborted) {
           setFailedStillKey(null)
-          setStill({ segmentId: activeSegmentId, key: requestedKey, url: URL.createObjectURL(blob) })
+          setStill({ key: requestedKey, url: URL.createObjectURL(blob) })
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -255,9 +255,7 @@ export function VideoPreview({
       ) : (
         <div data-testid="multitrack-black-frame" className="h-full w-full bg-black" />
       )}
-      {still && (isPlaying
-        ? usesReferenceSampling && still.segmentId === activeSegmentId
-        : still.key === stillKey) && (
+      {still && still.key === stillKey && (!isPlaying || usesReferenceSampling) && (
         <img
           src={still.url}
           alt=""
