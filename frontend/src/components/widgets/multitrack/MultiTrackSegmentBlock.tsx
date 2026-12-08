@@ -15,7 +15,7 @@ import { AudioWaveform } from '@/components/widgets/timeline/AudioWaveform'
 import { mediaContentToViewUrl } from '@/lib/media-url'
 import { activeTaskImages } from '@/lib/task-image-utils'
 import { useT } from '@/lib/i18n'
-import { formatMultiTrackTime, getMultiTrackTaskModeLabel } from '@/lib/multitrack-utils'
+import { formatMultiTrackTime, getMultiTrackTaskModeLabel, getReferenceSampleRate, getReferenceVideoSample } from '@/lib/multitrack-utils'
 import { getSegmentTrackPresentation } from '@/lib/multitrack-segment-style'
 import { captureVideoPosterFrame } from '@/lib/video-utils'
 import type { SubtitleRecognitionMethod } from '@/lib/subtitle-recognition'
@@ -154,10 +154,16 @@ export function MultiTrackSegmentBlock({
   const waveformEndRatio = sourceDurationFrames
     ? Math.max(waveformStartRatio, Math.min(1, (segment.end_frame - sourceOriginFrame) / sourceDurationFrames))
     : 1
-  const sourceStartTime = Math.max(
+  const sourceStart = Math.max(
     0,
     (segment.start_frame - sourceOriginFrame) / Math.max(frameRate, 1),
   )
+  const referenceSampleRate = trackType === 'video' && audioLockEnabled && !audioLocked
+    ? getReferenceSampleRate(segment.content, frameRate)
+    : undefined
+  const sourceStartTime = referenceSampleRate === undefined
+    ? sourceStart
+    : getReferenceVideoSample(sourceStart, referenceSampleRate, segment.content.duration).frame / referenceSampleRate
   const taskModeLabel = getMultiTrackTaskModeLabel(segment.content.task_mode ?? 'default', t)
   const label = trackType === 'task'
     ? showTaskIndex
@@ -476,6 +482,11 @@ export function MultiTrackSegmentBlock({
                   <span className="shrink-0 rounded-sm px-1 tabular-nums">
                     {durationLabel}
                   </span>
+                  {referenceSampleRate !== undefined && (
+                    <span className="truncate px-1 tabular-nums">
+                      {t('multitrack.referenceSampleRate', { fps: Number(referenceSampleRate.toPrecision(4)) })}
+                    </span>
+                  )}
                 </div>
                 {presentation.showThumbnail ? (
                   <div

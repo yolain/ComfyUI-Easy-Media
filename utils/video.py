@@ -233,12 +233,27 @@ def _ffmpeg_resize_filter(width: int, height: int, method: str) -> str | None:
     return None
 
 
+def ffmpeg_supports_reference_sample_rate(sample_rate: float) -> bool:
+    """Keep extreme rates out of FFmpeg's bounded timestamp rational."""
+    return 1e-4 <= sample_rate <= 1e4
+
+
+def _reference_sampling_filters(sample_rate: float, output_fps: float) -> list[str]:
+    # Round timestamps up so each grid point sees the frame at or before it.
+    return [
+        f"fps=fps={sample_rate}:start_time=0:round=up",
+        f"fps=fps={output_fps}:start_time=0:round=up",
+    ]
+
+
 def resize_video_with_ffmpeg(
     source: str,
     width: int,
     height: int,
     method: str,
     progress_callback: Callable[[float], None] | None = None,
+    *,
+    reference_sampling: tuple[float, float] | None = None,
 ) -> str | None:
     """Resize a file-backed video with FFmpeg, returning a temp output path."""
     ffmpeg = get_ffmpeg_path("ffmpeg")
@@ -249,6 +264,14 @@ def resize_video_with_ffmpeg(
         return None
 
     duration = ffprobe_info(source).get("duration")
+    if reference_sampling is not None:
+        if not duration:
+            return None
+        video_filter = ",".join([
+            "setpts=PTS-STARTPTS",
+            *_reference_sampling_filters(*reference_sampling),
+            video_filter,
+        ])
     output_fd, output_path = tempfile.mkstemp(
         suffix=".mp4",
         dir=folder_paths.get_temp_directory(),
@@ -284,8 +307,10 @@ def resize_video_with_ffmpeg(
         "-progress",
         "pipe:1",
         "-nostats",
-        output_path,
     ]
+    if reference_sampling is not None:
+        command.extend(["-t", str(duration)])
+    command.append(output_path)
 
     if progress_callback is not None:
         progress_callback(0.0)
@@ -502,20 +527,26 @@ def merge_video_track_with_ffmpeg(
         # freeze the last frame for the missing second.
         video_filters = [
             "setpts=PTS-STARTPTS",
-            f"fps=fps={frame_rate}:start_time=0",
+        ]
+        sample_rate = segment.get("reference_sample_rate")
+        if sample_rate is not None:
+            video_filters.extend(_reference_sampling_filters(sample_rate, frame_rate))
+            video_filters.append(f"tpad=stop_mode=clone:stop_duration={source_end_frame / frame_rate}")
+        else:
+            video_filters.append(f"fps=fps={frame_rate}:start_time=0")
+        video_filters.extend([
             f"trim=start_frame={source_start_frame}:end_frame={source_end_frame}",
             "setpts=PTS-STARTPTS",
-        ]
+        ])
         if resize_filter is not None:
             video_filters.append(resize_filter)
         # Some containers report a duration-derived frame count that is one or
         # two frames longer than the frames FFmpeg can actually decode. Pad with
         # the final decoded frame before enforcing the exact timeline length so
         # the black base cannot leak through at a segment boundary.
-        video_filters.extend([
-            f"tpad=stop_mode=clone:stop_duration={duration}",
-            f"trim=end_frame={frame_count}",
-        ])
+        if sample_rate is None:
+            video_filters.append(f"tpad=stop_mode=clone:stop_duration={duration}")
+        video_filters.append(f"trim=end_frame={frame_count}")
         # fps sets the time base to one frame, so use an integer offset to
         # avoid rounding a fractional-second start down to the previous frame.
         video_filters.append(f"setpts=PTS-STARTPTS+{start_frame}")
@@ -653,6 +684,8 @@ def decode_multitrack_preview_frame(
     video_path: str | Path,
     frame: int,
     frame_rate: float,
+    *,
+    reference_sampling: bool = False,
 ) -> bytes:
     """Return the exact frame selected by the video-track FFmpeg fps filter."""
     if frame < 0 or not math.isfinite(frame_rate) or frame_rate <= 0:
@@ -666,9 +699,14 @@ def decode_multitrack_preview_frame(
     seek_time = max(0, math.floor(frame / frame_rate) - 1)
     seek_args = ["-ss", str(seek_time), "-copyts", "-start_at_zero"] if seek_time else []
     timestamp_filter = "" if seek_time else "setpts=PTS-STARTPTS,"
+    sampling_filter = f"fps=fps={frame_rate}:start_time=0"
+    if reference_sampling and frame == 0:
+        sampling_filter = "null"
+    elif reference_sampling:
+        sampling_filter += ":round=up"
     result = subprocess.run(
         [ffmpeg, "-v", "error", *seek_args, "-i", str(video_path),
-         "-vf", f"{timestamp_filter}fps=fps={frame_rate}:start_time=0,"
+         "-vf", f"{timestamp_filter}{sampling_filter},"
                 f"select=eq(n\\,{frame}),scale=w='min(960,iw)':h=-2",
          "-frames:v", "1", "-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
         capture_output=True, check=False, timeout=60,

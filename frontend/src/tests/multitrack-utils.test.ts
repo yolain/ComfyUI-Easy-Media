@@ -767,6 +767,36 @@ describe('multitrack utilities', () => {
     })
   })
 
+  it('retains the reference grid across trims, serialization, output FPS changes and lock toggles', () => {
+    const data = createDefaultTrackData()
+    const videoTrack = data.tracks[1]
+    videoTrack.segments = [{
+      id: 'reference',
+      start_frame: 12,
+      end_frame: 144,
+      origin_start_frame: 0,
+      color: videoTrack.color,
+      content: { media_type: 'video', duration: 6, reference_fps: 4, reference_interval: 3 },
+    }]
+    const restored = normalizeTrackData(JSON.parse(JSON.stringify(data)))
+    const track = restored.tracks[1]
+    expect(track.segments[0].end_frame).toBe(144)
+    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(0)
+    expect(getActivePreviewVideoSegment(restored, 18, null, 'MiniMax')?.localTime).toBe(0.75)
+    expect(getActivePreviewVideoSegment(restored, 144, null, 'MiniMax')?.localTime).toBe(5.25)
+    expect(getActivePreviewVideoSegment(restored, 17, null, 'Wan')?.localTime).toBe(17 / 24)
+    const remapped = remapTrackDataFrameRate(restored, 60)
+    expect(remapped.tracks[1].segments[0].end_frame).toBe(360)
+    expect(getActivePreviewVideoSegment(remapped, 45, null, 'MiniMax')?.localTime).toBe(0.75)
+    track.audio_locked = true
+    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(17 / 24)
+    track.audio_locked = false
+    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(0)
+    delete track.segments[0].content.reference_fps
+    const following = remapTrackDataFrameRate(restored, 60)
+    expect(getActivePreviewVideoSegment(following, 47, null, 'MiniMax')?.localTime).toBe(0.75)
+  })
+
   it('collects all active audio sources and applies track solo, mute, and dB settings', () => {
     const data = createDefaultTrackData()
     data.volume_db = 1

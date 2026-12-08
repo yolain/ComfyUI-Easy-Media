@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
 import torch
@@ -280,6 +281,60 @@ def multitrack_audio_lock_is_effective(
         ) > start_frame
         for segment in track.get("segments", [])
     )
+
+
+def multitrack_reference_sample_rate(content: dict, output_fps: float) -> float | None:
+    """Return the explicit sampling cadence, or None for the legacy path."""
+    if not isinstance(content, dict) or content.get("media_type") != "video":
+        return None
+    fps = content.get("reference_fps")
+    interval = content.get("reference_interval")
+    if type(fps) not in (int, float) or not 1 <= fps < math.inf:
+        fps = None
+    if type(interval) not in (int, float) or not 1 < interval <= 2**53 - 1 or interval != int(interval):
+        interval = None
+    if fps is None and interval is None:
+        return None
+    return (fps if fps is not None else output_fps) / (interval or 1)
+
+
+def multitrack_reference_frame_indices(
+    start: int, count: int, output_fps: float, sample_rate: float,
+    source_fps: float, frames: torch.Tensor,
+) -> torch.Tensor:
+    """Map output frames through the source-relative sample-and-hold grid."""
+    times = torch.arange(start, start + count, device="cpu", dtype=torch.float64) / output_fps
+    if sample_rate < 1e9:
+        last_sample = max(0, math.ceil(frames.shape[0] / source_fps * sample_rate - 1e-9) - 1)
+        times = torch.floor(times * sample_rate + 1e-9).clamp(max=last_sample) / sample_rate
+    return torch.floor(times * source_fps + 1e-9).clamp(0, frames.shape[0] - 1).long().to(frames.device)
+
+
+def resample_multitrack_shared_video(video: object, output_fps: float, sample_rate: float) -> object:
+    """Apply the sample grid to a standalone shared reference from source time zero."""
+    from comfy_api.latest import InputImpl, Types
+    from .video import ffmpeg_supports_reference_sample_rate
+
+    source = _video_stream_source(video)
+    if source is not None and ffmpeg_supports_reference_sample_rate(sample_rate):
+        width, height = video.get_dimensions()
+        sampled_path = resize_video_with_ffmpeg(
+            source, width, height, "stretch",
+            reference_sampling=(sample_rate, output_fps),
+        )
+        if sampled_path is not None:
+            return InputImpl.VideoFromFile(sampled_path)
+
+    components = video.get_components()
+    frames = components.images
+    source_fps = float(components.frame_rate)
+    if not frames.shape[0] or source_fps <= 0:
+        return video
+    count = max(1, math.ceil(frames.shape[0] * output_fps / source_fps))
+    indices = multitrack_reference_frame_indices(0, count, output_fps, sample_rate, source_fps, frames)
+    return InputImpl.VideoFromComponents(Types.VideoComponents(
+        images=frames[indices], audio=components.audio, frame_rate=output_fps,
+    ))
 
 
 def _slot_index(slot_name: str | None) -> int:

@@ -589,7 +589,10 @@ async def handle_video_preview_frame(request: web.Request) -> web.Response:
         else:
             video_path = resolve_segment_video_path(data)
         async with _PREVIEW_FRAME_LOCK:
-            image = await asyncio.to_thread(decode_multitrack_preview_frame, video_path, frame, float(fps))
+            image = await asyncio.to_thread(
+                decode_multitrack_preview_frame, video_path, frame, float(fps),
+                reference_sampling=data.get("reference_sampling") is True,
+            )
         return web.Response(body=image, content_type="image/jpeg")
     except (ValueError, FileNotFoundError) as error:
         return web.json_response({"error": str(error)}, status=400)

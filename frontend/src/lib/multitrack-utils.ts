@@ -1142,6 +1142,7 @@ export interface ActivePreviewVideoSegment {
   trackId: string
   segment: MultiTrackSegment
   localTime: number
+  referenceSample?: { fps: number; frame: number }
 }
 
 function segmentContainsTime(segment: MultiTrackSegment, time: number): boolean {
@@ -1159,35 +1160,43 @@ function segmentSourceFrame(segment: MultiTrackSegment, currentFrame: number): n
   return Math.max(0, currentFrame - (segment.origin_start_frame ?? segment.start_frame))
 }
 
+export function getReferenceSampleRate(content: MultiTrackSegmentContent, outputFps: number): number | undefined {
+  if (content.reference_fps === undefined && content.reference_interval === undefined) return
+  return (content.reference_fps ?? outputFps) / (content.reference_interval ?? 1)
+}
+
+export function getReferenceVideoSample(sourceTime: number, fps: number, duration?: number): { fps: number; frame: number } {
+  const frame = Math.floor(sourceTime * fps + 1e-9)
+  const lastFrame = duration && duration > 0 ? Math.max(0, Math.ceil(duration * fps - 1e-9) - 1) : frame
+  return { fps, frame: Math.min(frame, lastFrame) }
+}
+
 export function getActivePreviewVideoSegment(
   data: TrackData,
   currentTime: number,
   selectedSegmentId: string | null,
+  format?: string,
 ): ActivePreviewVideoSegment | null {
   const currentFrame = getMultiTrackPreviewFrame(data, currentTime)
-  const videoTracks = data.tracks.filter((track) => track.type === 'video')
-  if (selectedSegmentId) {
-    for (const track of videoTracks) {
-      const segment = track.segments.find((item) => item.id === selectedSegmentId)
-      if (!segment || segment.content.media_type !== 'video' || !segmentContainsTime(segment, currentFrame)) continue
-      return {
-        trackId: track.id,
-        segment,
-        localTime: frameToSeconds(segmentSourceFrame(segment, currentFrame), data.frame_rate),
-      }
-    }
-    return null
-  }
-
-  for (const track of videoTracks) {
+  for (const track of data.tracks) {
+    if (track.type !== 'video') continue
     const segment = track.segments.find((item) => (
-      item.content.media_type === 'video' && segmentContainsTime(item, currentFrame)
+      (!selectedSegmentId || selectedSegmentId === item.id)
+      && item.content.media_type === 'video' && segmentContainsTime(item, currentFrame)
     ))
     if (!segment) continue
+    const sourceFrame = segmentSourceFrame(segment, currentFrame)
+    const sampleRate = format === 'MiniMax' && track.audio_locked !== true
+      ? getReferenceSampleRate(segment.content, data.frame_rate)
+      : undefined
+    if (sampleRate !== undefined) {
+      const referenceSample = getReferenceVideoSample(sourceFrame / data.frame_rate, sampleRate, segment.content.duration)
+      return { trackId: track.id, segment, localTime: referenceSample.frame / sampleRate, referenceSample }
+    }
     return {
       trackId: track.id,
       segment,
-      localTime: frameToSeconds(segmentSourceFrame(segment, currentFrame), data.frame_rate),
+      localTime: frameToSeconds(sourceFrame, data.frame_rate),
     }
   }
   return null
@@ -1732,6 +1741,14 @@ function normalizeLegacySegment(segment: LegacyMultiTrackSegment): MultiTrackSeg
     volume_db: normalizedVolumeDb(segment.content.volume_db),
   } as MultiTrackSegment['content'] & { audio_locked?: unknown }
   delete content.audio_locked
+  if (content.media_type !== 'video' || typeof content.reference_fps !== 'number'
+    || !Number.isFinite(content.reference_fps) || content.reference_fps < 1) {
+    delete content.reference_fps
+  }
+  if (content.media_type !== 'video' || !Number.isSafeInteger(content.reference_interval)
+    || (content.reference_interval ?? 1) <= 1) {
+    delete content.reference_interval
+  }
   if (content.media_type === 'audio' || content.media_type === 'video') {
     content.shared_reference = content.shared_reference === true || content.speaker_reference === true
   }

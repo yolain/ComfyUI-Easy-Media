@@ -317,7 +317,7 @@ export function PreviewArea({
   const previewSelectedSegment = selectedSegment?.trackType === 'audio' ? null : selectedSegment
   const activeVideo = previewSelectedSegment?.trackType === 'task'
     ? null
-    : getActivePreviewVideoSegment(data, currentTime, previewSelectedSegment?.trackType === 'video' ? previewSelectedSegment.segment.id : null)
+    : getActivePreviewVideoSegment(data, currentTime, previewSelectedSegment?.trackType === 'video' ? previewSelectedSegment.segment.id : null, resolutionInput.format)
   const activeAudioSources = getActivePreviewAudioSources(data, currentTime, previewSelectedSegment)
   const activeTaskImages = previewSelectedSegment === null ? getActiveTaskImages(data, currentTime) : null
   const activeTaskPrompt = previewSelectedSegment === null ? getActiveTaskPrompt(data, currentTime) : null
@@ -338,6 +338,13 @@ export function PreviewArea({
   const selectedMediaDuration = selectedSegment?.trackType === 'video' || selectedSegment?.trackType === 'audio'
     ? frameToSeconds(segmentDuration(selectedSegment.segment), data.frame_rate)
     : null
+  const selectedTrack = data.tracks.find((track) => track.id === selectedSegment?.trackId)
+  const referenceVideo = resolutionInput.format === 'MiniMax'
+    && selectedTrack?.type === 'video'
+    && selectedTrack.audio_locked !== true
+    && selectedSegment?.segment.content.media_type === 'video'
+    ? selectedSegment.segment
+    : undefined
   const selectedSubtitleStyle = selectedSegment?.trackType === 'subtitle'
     ? clampSubtitleStyle({
         ...DEFAULT_SUBTITLE_STYLE,
@@ -1540,7 +1547,8 @@ export function PreviewArea({
           ? selectedSegment.segment.content.muted === true
           : false}
         selectedMediaDuration={selectedMediaDuration}
-        selectedTrackAudioLocked={data.tracks.find((track) => track.id === selectedSegment?.trackId)?.audio_locked === true}
+        referenceVideo={referenceVideo}
+        selectedTrackAudioLocked={selectedTrack?.audio_locked === true}
         onSelectedTrackAudioSettingsChange={selectedSegment && onTrackAudioSettingsChange
           ? (patch) => onTrackAudioSettingsChange(selectedSegment.trackId, patch)
           : undefined}

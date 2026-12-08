@@ -96,9 +96,12 @@ from ..utils.multitrack import (
     _trim_track_audio,
     _video_stream_source,
     multitrack_audio_lock_is_effective,
+    multitrack_reference_frame_indices,
+    multitrack_reference_sample_rate,
     multitrack_runtime_cache,
+    resample_multitrack_shared_video,
 )
-from ..utils.video import extract_video_audio, video_frame_batch
+from ..utils.video import extract_video_audio, ffmpeg_supports_reference_sample_rate, video_frame_batch
 
 
 # ---------------------------------------------------------------------------
@@ -639,6 +642,7 @@ def _merge_video_track_tensor(
     height: int,
     base_volume_db: float = 0.0,
     audio_muted: bool = False,
+    reference_sampling: bool = False,
 ):
     merged_frames = torch.zeros(total_length, height, width, 3)
     embedded_audio_segments: list[tuple[dict, dict]] = []
@@ -654,6 +658,10 @@ def _merge_video_track_tensor(
         segment_frames = end_frame - start_frame
         source_rate = float(components.frame_rate)
         origin_start = int(segment.get("origin_start_frame", start_frame))
+        sample_rate = (
+            multitrack_reference_sample_rate(segment.get("content", {}), frame_rate)
+            if reference_sampling else None
+        )
         source_start_frame = max(0, math.floor((start_frame - origin_start) * source_rate / frame_rate))
         available_frames = (
             min(
@@ -663,7 +671,12 @@ def _merge_video_track_tensor(
             if frames.shape[0] > 0 and source_rate > 0
             else 0
         )
-        if available_frames > 0:
+        if sample_rate is not None and segment_frames > 0 and frames.shape[0] > 0 and source_rate > 0:
+            indices = multitrack_reference_frame_indices(
+                max(0, start_frame - origin_start), segment_frames, frame_rate, sample_rate, source_rate, frames,
+            )
+            merged_frames[start_frame:end_frame] = frames[indices].cpu()
+        elif available_frames > 0:
             indices = source_start_frame + torch.floor(
                 torch.arange(available_frames, device=frames.device) * source_rate / frame_rate
             ).long().clamp(max=frames.shape[0] - 1)
@@ -700,6 +713,8 @@ def _merge_video_track(
     base_volume_db: float = 0.0,
     audio_muted: bool = False,
     resize_method: str | None = None,
+    *,
+    reference_sampling: bool = False,
 ):
     if len(segments) == 1 and total_length > 0 and frame_rate > 0:
         segment, video = segments[0]
@@ -714,6 +729,7 @@ def _merge_video_track(
             and segment_end == total_length
             and resize_method is not None
             and tuple(video.get_dimensions()) != (width, height)
+            and (not reference_sampling or multitrack_reference_sample_rate(content, frame_rate) is None)
         ):
             source = _video_stream_source(video)
             if source is not None:
@@ -754,6 +770,12 @@ def _merge_video_track(
         source_start_frame = max(0, file_segment["start_frame"] - origin_start)
         if source_start_frame > 0:
             file_segment["source_start_frame"] = source_start_frame
+        if reference_sampling:
+            sample_rate = multitrack_reference_sample_rate(content, frame_rate)
+            if sample_rate is not None:
+                if not ffmpeg_supports_reference_sample_rate(sample_rate):
+                    break
+                file_segment["reference_sample_rate"] = sample_rate
         file_segments.append(file_segment)
     else:
         merge_args = (file_segments, total_length, frame_rate, width, height)
@@ -788,6 +810,7 @@ def _merge_video_track(
         height,
         base_volume_db,
         audio_muted,
+        reference_sampling,
     )
 
 
@@ -1075,6 +1098,7 @@ def _build_tracks_info_and_media_outputs(
                     ))
                     shared_segment["content"]["shared_media_index"] = shared_media_index
         elif materialize_video and track_type == "video" and (format_name != "MiniMax" or track_video_segments):
+            reference_sampling = format_name == "MiniMax" and track.get("audio_locked") is not True
             media_index = len(video_out)
             video_out.append(
                 _merge_video_track(
@@ -1085,6 +1109,7 @@ def _build_tracks_info_and_media_outputs(
                     height,
                     track_volume_db,
                     track_muted,
+                    reference_sampling=reference_sampling,
                 )
             )
             normalized_track["media_index"] = media_index
@@ -1106,6 +1131,12 @@ def _build_tracks_info_and_media_outputs(
                 if shared_source is not None:
                     shared_video = _build_shared_reference_video(shared_source)
                     if shared_video is not None:
+                        sample_rate = (
+                            multitrack_reference_sample_rate(shared_segment["content"], frame_rate)
+                            if reference_sampling else None
+                        )
+                        if sample_rate is not None:
+                            shared_video = resample_multitrack_shared_video(shared_video, frame_rate, sample_rate)
                         shared_media_index = len(video_out)
                         video_out.append(shared_video)
                         shared_segment["content"]["shared_media_index"] = shared_media_index
@@ -3241,6 +3272,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
             for track in media_tracks if isinstance(media_tracks, list) else []:
                 if not isinstance(track, dict):
                     continue
+                reference_sampling = is_minimax and track.get("audio_locked") is not True
                 media_index = _track_output_index(track)
                 shared_segment = _shared_reference_segment(track) if not output_full_timeline else None
                 if shared_segment is not None:
@@ -3283,6 +3315,10 @@ class MultiTrackTaskOutput(io.ComfyNode):
                                     deferred_shared_video_cache,
                                     lambda _ratio: None,
                                 )
+                                if reference_sampling:
+                                    sample_rate = multitrack_reference_sample_rate(shared_content, frame_rate)
+                                    if sample_rate is not None:
+                                        shared_video = resample_multitrack_shared_video(shared_video, frame_rate, sample_rate)
                         else:
                             shared_media_index = _shared_reference_output_index(shared_segment)
                             if shared_media_index is not None and 0 <= shared_media_index < len(video_items):
@@ -3396,6 +3432,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             track_volume_db,
                             track_muted,
                             resize_method=str(info.get("resize_method", "stretch")),
+                            reference_sampling=reference_sampling,
                         )
                         selected_video.append(merged_video)
                         if locked_audio_priority < 1 and locked_audio_track:

@@ -115,6 +115,44 @@ function addActiveTaskTrack(data: TrackData): void {
 }
 
 describe('PreviewArea', () => {
+  it('lets unlocked MiniMax reference FPS follow output or override it down to 1', () => {
+    const { data, selectedSegment } = trackData()
+    const onSelectedSegmentContentChange = vi.fn()
+    const props = {
+      selectedSegment, currentTime: 0, isPlaying: false,
+      node: { widgets: [{ name: 'format', value: 'MiniMax' }] },
+      onGlobalSettingsChange: vi.fn(), onSelectedSegmentContentChange,
+      onSelectedSegmentDurationChange: vi.fn(),
+    }
+    const { rerender } = render(<PreviewArea {...props} data={data} />)
+    fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
+    expect(screen.getByRole('slider', { name: 'Output FPS' })).toBeTruthy()
+    const reference = screen.getByRole('spinbutton', { name: 'Reference FPS' }) as HTMLInputElement
+    expect(reference.value).toBe('24')
+    const interval = screen.getByRole('spinbutton', { name: 'Sample interval' }) as HTMLInputElement
+    expect(interval.value).toBe('1')
+    fireEvent.blur(reference)
+    expect(onSelectedSegmentContentChange).not.toHaveBeenCalled()
+    rerender(<PreviewArea {...props} data={{ ...data, frame_rate: 30 }} />)
+    expect(reference.value).toBe('30')
+    fireEvent.change(reference, { target: { value: '1' } })
+    fireEvent.blur(reference)
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: 1 })
+    fireEvent.change(interval, { target: { value: '3' } })
+    fireEvent.blur(interval)
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_interval: 3 })
+    const segment = { ...selectedSegment.segment, content: { ...selectedSegment.segment.content, reference_fps: 1 } }
+    const overrideProps = { ...props, selectedSegment: { ...selectedSegment, segment } }
+    const track = { ...data.tracks[0], segments: [segment] }
+    rerender(<PreviewArea {...overrideProps} data={{ ...data, frame_rate: 25, tracks: [track] }} />)
+    expect(reference.value).toBe('1')
+    fireEvent.click(screen.getByRole('button', { name: 'Follow output FPS' }))
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: undefined })
+    rerender(<PreviewArea {...overrideProps} data={{ ...data, tracks: [{ ...track, audio_locked: true }] }} />)
+    expect(screen.queryByRole('spinbutton', { name: 'Reference FPS' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: 'Sample interval' })).toBeNull()
+  })
+
   it('routes floating audio lock changes to the selected track', () => {
     const { data, selectedSegment } = trackData()
     data.tracks[0].audio_locked = true

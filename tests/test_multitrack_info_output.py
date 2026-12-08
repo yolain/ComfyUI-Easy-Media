@@ -2218,6 +2218,86 @@ def test_paused_multitrack_preview_uses_output_frame_sampling(tmp_path, monkeypa
     assert sampled[14, 8, 8, 2] > sampled[14, 8, 8, 0]
 
 
+@pytest.mark.parametrize(("format_name", "locked", "reference_fps", "interval", "hold"), [
+    ("MiniMax", False, 1, None, 24),
+    ("MiniMax", False, 4, 3, 18),
+    ("MiniMax", False, None, 3, 3),
+    ("MiniMax", True, 1, 3, 1),
+    ("MiniMax", False, None, None, 1),
+    ("None", False, 1, 3, 1),
+])
+def test_reference_video_sampling_on_a_cropped_task(
+    format_name, locked, reference_fps, interval, hold,
+):
+    module = _load_basic_module()
+    frames = torch.arange(144.0).reshape(-1, 1, 1, 1).expand(-1, 32, 32, 3)
+    source_video = _FakeVideo(_VideoComponents(frames, None, Fraction(24)))
+    module._resolve_multitrack_video = lambda *_args: source_video
+    content = {"media_type": "video", "source_type": "input", "file_path": "sample.mp4"}
+    if reference_fps is not None:
+        content["reference_fps"] = reference_fps
+    if interval is not None:
+        content["reference_interval"] = interval
+    data = {
+        "frame_rate": 24, "total_length": 144,
+        "tracks": [
+            {"type": "task", "segments": [
+                {"start_frame": 0, "end_frame": 12, "content": {"images": []}},
+                {"start_frame": 12, "end_frame": 144, "content": {"images": []}},
+            ]},
+            {"type": "video", "audio_locked": locked, "segments": [
+                {"start_frame": 0, "end_frame": 144, "content": content},
+            ]},
+        ],
+    }
+    info = module.MultiTrackEditor.execute(
+        {"resolution": "32 x 32 (1:1)", "resize_method": "stretch"},
+        format_name, json.dumps(data),
+    ).values[0]
+    assert info["tracks"][1]["segments"][0]["content"].get("reference_fps") == reference_fps
+    assert info["tracks"][1]["segments"][0]["content"].get("reference_interval") == interval
+    result = module.MultiTrackTaskOutput.execute(info, task_index=1)
+    output = result.values[6][0].get_components()
+    assert output.frame_rate == 24
+    assert output.images[:, 0, 0, 0].tolist() == [frame // hold * hold for frame in range(12, 144)]
+
+
+def test_reference_preview_matches_ffmpeg_track_sample_and_hold(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("FFmpeg is unavailable")
+    source = tmp_path / "reference.mp4"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-y",
+        "-f", "lavfi", "-i", "nullsrc=s=64x64:r=24:d=6,geq=lum=32+N:cb=128:cr=128",
+        "-c:v", "libx264", "-crf", "0", str(source),
+    ], check=True)
+    video = _load_video_utils_module(tmp_path)
+    video.folder_paths.get_temp_directory = lambda: str(tmp_path)
+    composed = video.merge_video_track_with_ffmpeg(
+        [{
+            "source": str(source), "start_frame": 0, "end_frame": 132,
+            "source_start_frame": 12, "reference_sample_rate": 4 / 3,
+        }],
+        132, 24, 64, 64,
+    )
+    assert composed is not None
+    decoded = subprocess.run([
+        ffmpeg, "-v", "error", "-i", composed, "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+    ], capture_output=True, check=True).stdout
+    frames = torch.frombuffer(bytearray(decoded), dtype=torch.uint8).reshape(-1, 64, 64, 3)
+    assert len(frames) == 132
+    for frame in (0, 5, 6, 24, 96, 131):
+        sample = (frame + 12) // 18
+        expected_image = Image.open(stdlib_io.BytesIO(
+            video.decode_multitrack_preview_frame(source, sample, 4 / 3, reference_sampling=True)
+        )).convert("RGB")
+        expected = torch.frombuffer(bytearray(expected_image.tobytes()), dtype=torch.uint8).reshape(64, 64, 3)
+        assert (frames[frame].float() - expected.float()).abs().mean() < 2
+    assert (frames[0].float() - frames[5].float()).abs().mean() < 2
+    assert (frames[5].float() - frames[6].float()).abs().mean() > 10
+
+
 def test_paused_multitrack_preview_seek_matches_full_decode(tmp_path):
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:

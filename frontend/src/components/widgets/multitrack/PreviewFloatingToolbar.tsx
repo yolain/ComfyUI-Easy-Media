@@ -16,7 +16,7 @@ import {
   clampMultiTrackVolumeDb,
   parseMultiTrackDurationTimecode,
 } from '@/lib/multitrack-utils'
-import type { MultiTrackSegmentContent, TrackData } from '@/types/multitrack'
+import type { MultiTrackSegment, MultiTrackSegmentContent, TrackData } from '@/types/multitrack'
 
 interface PreviewFloatingToolbarProps {
   globalMuted: boolean
@@ -25,6 +25,7 @@ interface PreviewFloatingToolbarProps {
   selectedMediaVolumeDb: number | null
   selectedMediaMuted: boolean
   selectedMediaDuration: number | null
+  referenceVideo?: MultiTrackSegment
   selectedTrackAudioLocked?: boolean
   onSelectedTrackAudioSettingsChange?: (patch: { audio_locked?: boolean }) => void
   rightInset?: number | string
@@ -60,6 +61,7 @@ export function PreviewFloatingToolbar({
   selectedMediaVolumeDb,
   selectedMediaMuted,
   selectedMediaDuration,
+  referenceVideo,
   selectedTrackAudioLocked = false,
   onSelectedTrackAudioSettingsChange,
   rightInset = 12,
@@ -115,6 +117,9 @@ export function PreviewFloatingToolbar({
   }
 
   const frameRateIndex = nearestFrameRateIndex(frameRate)
+  const referenceFps = referenceVideo?.content.reference_fps ?? frameRate
+  const outputFpsLabel = t(referenceVideo ? 'multitrack.outputFps' : 'multitrack.frameRate')
+  const displayedFrameRate = referenceVideo ? frameRate : MULTITRACK_FRAME_RATE_OPTIONS[frameRateIndex]
 
   return (
     <div
@@ -195,13 +200,13 @@ export function PreviewFloatingToolbar({
         </PopoverTrigger>
         <PopoverContent className="w-80 space-y-3" align="end" side="left">
           <div className="flex flex-col gap-3">
-            <SettingsRow label={t('multitrack.frameRate')}>
+            <SettingsRow label={outputFpsLabel}>
               <div className="w-full min-w-0 space-y-2">
                 <div className="text-right text-xs tabular-nums">
-                  {MULTITRACK_FRAME_RATE_OPTIONS[frameRateIndex] ?? MULTITRACK_DEFAULT_FRAME_RATE} {t('multitrack.fps')}
+                  {displayedFrameRate} {t('multitrack.fps')}
                 </div>
                 <Slider
-                  aria-label={t('multitrack.frameRate')}
+                  aria-label={outputFpsLabel}
                   className="cursor-pointer"
                   value={[frameRateIndex]}
                   min={0}
@@ -215,6 +220,55 @@ export function PreviewFloatingToolbar({
                 />
               </div>
             </SettingsRow>
+            {referenceVideo && (
+              <SettingsRow label={t('multitrack.referenceFps')}>
+                <div className="flex items-center gap-2">
+                  {referenceVideo.content.reference_fps !== undefined && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => onSelectedSegmentContentChange({ reference_fps: undefined })}
+                    >
+                      {t('multitrack.followOutputFps')}
+                    </Button>
+                  )}
+                  <NumberInput
+                    key={referenceVideo.id}
+                    aria-label={t('multitrack.referenceFps')}
+                    className="w-24"
+                    min={1}
+                    max={Number.MAX_VALUE}
+                    value={referenceFps}
+                    commitOnBlur
+                    onChange={(fps) => {
+                      if (Number.isFinite(fps) && fps !== referenceFps) {
+                        onSelectedSegmentContentChange({ reference_fps: fps })
+                      }
+                    }}
+                  />
+                </div>
+              </SettingsRow>
+            )}
+            {referenceVideo && (
+              <SettingsRow label={t('multitrack.referenceInterval')} title={t('multitrack.referenceIntervalTooltip')}>
+                <NumberInput
+                  key={referenceVideo.id}
+                  aria-label={t('multitrack.referenceInterval')}
+                  className="w-24"
+                  min={1}
+                  max={Number.MAX_SAFE_INTEGER}
+                  value={referenceVideo.content.reference_interval ?? 1}
+                  commitOnBlur
+                  onChange={(value) => {
+                    const interval = Math.round(value)
+                    if (interval !== (referenceVideo.content.reference_interval ?? 1)) {
+                      onSelectedSegmentContentChange({ reference_interval: interval > 1 ? interval : undefined })
+                    }
+                  }}
+                />
+              </SettingsRow>
+            )}
             {selectedMediaDuration !== null && (
               <SettingsRow label={t('multitrack.duration')}>
                 <Input
