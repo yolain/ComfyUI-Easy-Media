@@ -3,6 +3,7 @@ import inspect
 import io as stdlib_io
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -2260,12 +2261,61 @@ def test_reference_video_sampling_on_a_cropped_task(
     result = module.MultiTrackTaskOutput.execute(info, task_index=1)
     video = result.values[6][0]
     output = video.get_components()
-    assert output.frame_rate == Fraction(24, step)
-    first = 12 + (clip_start - 12) % step
-    # VHS's OpenCV clock advances one native frame past these exact boundaries.
+    sampled = step > 1
+    playback_fps = (reference_fps or 24) if sampled else 24
+    assert output.frame_rate == Fraction(playback_fps)
+    first = clip_start + (math.ceil(max(0, 12 - clip_start) * playback_fps / 24) * step)
+    # VHS's OpenCV clock sometimes advances one native frame at these boundaries.
     native_offset = 1 if step in (18, 24) else 0
     assert output.images[:, 0, 0, 0].tolist() == list(range(first + native_offset, 144, step))
-    assert (getattr(video, "easy_media_reference_fps", None) is not None) == (step > 1)
+    assert (getattr(video, "easy_media_reference_fps", None) is not None) == sampled
+
+
+def test_reference_sampling_shortens_a_five_second_clip_for_each_stride():
+    module = _load_basic_module()
+    frames = torch.arange(120.0).reshape(-1, 1, 1, 1).expand(-1, 32, 32, 3)
+    source = _FakeVideo(_VideoComponents(frames, None, Fraction(24)))
+    module._resolve_multitrack_video = lambda *_args: source
+
+    def build(stride):
+        return {
+            "frame_rate": 24, "total_length": 120,
+            "tracks": [
+                {"type": "task", "segments": [
+                    {"start_frame": 0, "end_frame": 120, "content": {"images": []}},
+                ]},
+                {"type": "video", "segments": [
+                    {"start_frame": 0, "end_frame": 120, "content": {
+                        "media_type": "video", "source_type": "input", "file_path": "sample.mp4",
+                        "duration": 5, "reference_fps": 4, "reference_interval": stride,
+                    }},
+                ]},
+            ],
+        }
+
+    # Retained frame count, timeline length in project frames, and the reference
+    # playback rate for each stride over a five second 4 FPS reference.
+    expectations = {
+        1: (20, 120),
+        2: (10, 60),
+        3: (7, 42),
+    }
+    for stride, (retained, timeline_frames) in expectations.items():
+        info = module.MultiTrackEditor.execute(
+            {"resolution": "32 x 32 (1:1)", "resize_method": "stretch"},
+            "MiniMax", json.dumps(build(stride)),
+        ).values[0]
+        video_segment = info["tracks"][1]["segments"][0]
+        assert video_segment["content"]["reference_source_range"] == {"start": 0.0, "end": 5.0}
+        assert video_segment["end_frame"] - video_segment["start_frame"] == timeline_frames
+
+        result = module.MultiTrackTaskOutput.execute(info, task_index=0)
+        references = result.values[6]
+        assert len(references) == 1
+        components = references[0].get_components()
+        assert components.frame_rate == Fraction(4)
+        assert components.images.shape[0] == retained
+        assert getattr(references[0], "easy_media_reference_fps", None) == 4.0
 
 
 def test_reference_preview_selects_the_base_frame_after_skip_and_stride(tmp_path):

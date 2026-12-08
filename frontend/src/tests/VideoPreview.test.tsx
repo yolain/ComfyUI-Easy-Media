@@ -116,7 +116,7 @@ describe('VideoPreview', () => {
         frameRate={24}
         activeVideo={{
           ...activeVideo(1.25),
-          referenceSample: { fps: 4 / 3, frame: 1, baseFps: 4, baseFrame: 5, sourceTime: 1.5 },
+          referenceSample: { fps: 4, frame: 1, baseFps: 4, baseFrame: 5, sourceTime: 1.25 },
         }}
         resolution={resolution}
         isPlaying
@@ -125,11 +125,11 @@ describe('VideoPreview', () => {
       />,
     )
 
-    expect((screen.getByTestId('multitrack-video-preview') as HTMLVideoElement).currentTime).toBe(1.5)
-    expect(HTMLMediaElement.prototype.play).toHaveBeenCalled()
+    expect((screen.getByTestId('multitrack-video-preview') as HTMLVideoElement).currentTime).toBe(1.25)
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled()
     await waitFor(() => expect(screen.getByTestId('multitrack-timeline-frame').getAttribute('src')).toBe('blob:reference'))
     expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
-      fps: 4 / 3, frame: 1, reference_base_fps: 4, reference_base_frame: 5,
+      fps: 4, frame: 1, reference_base_fps: 4, reference_base_frame: 5,
     })
   })
 

@@ -11,32 +11,33 @@ the output FPS when omitted. `content.reference_interval` is the integer stride
 N (VHS `select_every_nth`) and defaults to 1. The base sequence is created
 from source time zero. Frames before the trimmed clip start are skipped, then
 indices 0, N, 2N, and so on are kept relative to the first base frame after
-that skip. A task window selects the retained frames within its half-open range.
-Successive task windows share the clip's sampling phase.
-The base-frame mapping follows the VHS OpenCV loader's floating-point frame
-clock. At a nominal sample time, its decoded frame can be one native frame
-later than a rational time-to-index calculation would select.
+that skip. A task window selects retained frames by their presentation timestamps in its
+half-open timeline range. Successive task windows share the clip’s sampling phase.
+The source-frame mapping follows the VHS OpenCV loader’s floating-point frame clock.
 
-The reference VIDEO carries the retained frames once at `reference_fps / N`.
-For a six-second clip with output at 24 FPS, base reference FPS of 4 and N of 3
-send eight frames spaced 0.75 seconds apart at an effective reference FPS
-of 4/3. Clip duration, generation interval, output FPS, and audio placement
-continue to follow the timeline. The H3 conditioning implementation uses the
-reference clock for tokenizer timestamps and aligns the VAE input internally
-to the model's `17k + 5` frame grid. The H3 DiT's video latent grid remains fixed.
+The retained frames play consecutively at the reference FPS. Their duration is
+the retained frame count divided by the reference FPS, rounded to the nearest
+project frame for timeline placement, with a minimum of one project frame for
+a nonempty clip. With a six-second source range, 4 reference FPS and N=3, the
+reference VIDEO contains eight frames at 4 FPS and lasts two seconds. The clip
+occupies 48 frames on a 24 FPS timeline. Project generation still uses 24 FPS.
+With N=1, only resampling and whole-frame quantization affect the duration.
 
-The sparse path applies to shared video references and task video tracks with
-one source clip in the task window. When a task window contains multiple clips
-on the same track, the existing per-track VIDEO and prompt binding use the
-timeline frame rate. A single constant-rate VIDEO cannot express arbitrary
-per-clip sampling phases, gaps and rates together. Editor timeline VIDEO,
-full-timeline and passthrough outputs, other formats, tracks with
-`audio_locked: true`, and clips without overrides use normal timeline video.
+The optional `content.reference_source_range` stores the original trim as
+`{ "start": seconds, "end": seconds }` relative to the media. It survives sampling
+changes, saving, and output FPS changes. Disabling sampling or locking the track
+restores that source trim. Older segments without this field derive the trim
+from the segment timeline range and source origin. Other formats and clips
+without overrides use the ordinary timing path.
 
-`POST /easy-media/video/preview-frame` accepts `reference_base_fps` and the
-absolute, zero-based `reference_base_frame` to decode a selected source frame.
-The preview still sends `fps` and `frame` for the effective rate and the
-post-stride sample index. Legacy requests with `reference_sampling: true`
-and no base sequence fields retain the earlier preview grid. While playing,
-the preview follows the timeline clock and displays selected local-file
-frames as they arrive.
+A task window with one sampled source clip exports the retained frames at the
+reference FPS. A window with multiple clips on the same track uses the existing
+per-track composite VIDEO and prompt binding. Timeline VIDEO places the sampled
+frames on the project clock for the shortened clip duration.
+
+The video preview decodes the absolute, zero-based `reference_base_frame` at
+`reference_base_fps` via `POST /easy-media/video/preview-frame`, and selects the
+retained frame by its presentation time at the reference FPS. The request's
+`fps` and `frame` report the playback rate and post-stride sample index.
+Legacy requests with `reference_sampling: true` and no base sequence fields
+use the earlier preview grid.

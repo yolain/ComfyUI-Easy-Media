@@ -99,6 +99,7 @@ from ..utils.multitrack import (
     _video_stream_source,
     multitrack_audio_lock_is_effective,
     multitrack_reference_sampling,
+    reconcile_multitrack_reference_timing,
     multitrack_runtime_cache,
     sample_multitrack_reference_video,
     sample_multitrack_shared_reference,
@@ -704,7 +705,24 @@ def _merge_video_track(
     base_volume_db: float = 0.0,
     audio_muted: bool = False,
     resize_method: str | None = None,
+    *,
+    reference_sampling: bool = False,
 ):
+    if reference_sampling:
+        timeline_segments = []
+        for segment, video in segments:
+            sampling = multitrack_reference_sampling(segment.get("content", {}), frame_rate)
+            if sampling is not None:
+                video = sample_multitrack_reference_video(
+                    video, segment, total_length, frame_rate, sampling, width, height,
+                    resize_method or "stretch", timeline_video=True,
+                )
+                if video is None:
+                    continue
+                segment = {**segment, "origin_start_frame": segment.get("start_frame", 0)}
+            timeline_segments.append((segment, video))
+        segments = timeline_segments
+
     if len(segments) == 1 and total_length > 0 and frame_rate > 0:
         segment, video = segments[0]
         content = segment.get("content", {})
@@ -820,6 +838,7 @@ def _build_tracks_info_and_media_outputs(
     materialize_video = "video" in materialized_types
 
     frame_rate = float(data.get("frame_rate", 24.0))
+    tracks = reconcile_multitrack_reference_timing(tracks, frame_rate, format_name)
     total_length_is_final = data.get("_total_length_is_final") is True
     total_length = int(data.get("total_length", 0))
     segment_timeline_end = max(
@@ -915,7 +934,7 @@ def _build_tracks_info_and_media_outputs(
     width, height = _resolve_configured_dimensions(resolution, format_name, source_dimensions)
     resize_method = _configured_resize_method(resolution)
     resized_video_cache: dict[tuple, object] = {}
-    has_sampled_video_slot = False
+    has_reference_video_slot = False
 
     normalized_tracks: list[dict] = []
     for track_index, track in enumerate(tracks):
@@ -1018,7 +1037,7 @@ def _build_tracks_info_and_media_outputs(
                         and normalized_content.get("source_type") == "slot"
                         and multitrack_reference_sampling(content, frame_rate) is not None
                     ):
-                        has_sampled_video_slot = True
+                        has_reference_video_slot = True
                     progress_start = progress_value
 
                     def update_video_progress(ratio: float) -> None:
@@ -1096,6 +1115,7 @@ def _build_tracks_info_and_media_outputs(
                     height,
                     track_volume_db,
                     track_muted,
+                    reference_sampling=format_name == "MiniMax" and track.get("audio_locked") is not True,
                 )
             )
             normalized_track["media_index"] = media_index
@@ -1158,7 +1178,7 @@ def _build_tracks_info_and_media_outputs(
             "audio": audio_result,
             "video": video_result,
         }
-        if has_sampled_video_slot:
+        if has_reference_video_slot:
             tracks_info["_reference_video_slots"] = video_input
     return (
         tracks_info,
@@ -3456,6 +3476,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             track_volume_db,
                             track_muted,
                             resize_method=str(info.get("resize_method", "stretch")),
+                            reference_sampling=reference_sampling and timeline_video,
                         )
                         selected_video.append(merged_video)
                         if locked_audio_priority < 1 and locked_audio_track:

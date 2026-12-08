@@ -174,7 +174,7 @@ export function VideoPreview({
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || !activeVideo || isPlaying) return
+    if (!video || !activeVideo || (isPlaying && !usesReferenceSampling)) return
     seekVideo(video, activeLocalTime)
   }, [activeSegmentId, activeLocalTime, isPlaying, usesReferenceSampling, videoUrl])
 
@@ -201,8 +201,8 @@ export function VideoPreview({
   useEffect(() => {
     const video = videoRef.current
     if (!video || !activeVideo) return
-    if (isPlaying) {
-      seekVideo(video, activeVideo.referenceSample?.sourceTime ?? activeVideo.localTime)
+    if (isPlaying && !usesReferenceSampling) {
+      seekVideo(video, activeVideo.localTime)
       const playResult = video.play()
       if (playResult) {
         playResult.catch((error: unknown) => {

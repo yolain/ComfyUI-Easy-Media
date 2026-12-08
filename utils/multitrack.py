@@ -233,6 +233,7 @@ def multitrack_segments_in_window(
         local_segment["end_frame"] = overlap_end - start_frame
         local_segment["origin_start_frame"] = origin_start - start_frame
         local_segment["reference_start_frame"] = segment_start - start_frame
+        local_segment["reference_end_frame"] = segment_end - start_frame
         local_segment["content"] = dict(content)
         clipped.append(local_segment)
     return clipped
@@ -301,6 +302,111 @@ def multitrack_reference_sampling(content: dict, output_fps: float) -> tuple[Fra
     return Fraction(str(fps if fps is not None else output_fps)), int(interval or 1)
 
 
+def _reference_source_range(segment: dict, timeline_fps: Fraction) -> tuple[Fraction, Fraction]:
+    source_range = segment.get("content", {}).get("reference_source_range")
+    if isinstance(source_range, dict):
+        start, end = source_range.get("start"), source_range.get("end")
+        if type(start) in (int, float) and type(end) in (int, float) and 0 <= start < end < math.inf:
+            return Fraction(str(start)), Fraction(str(end))
+    start = int(segment.get("reference_start_frame", segment.get("start_frame", 0)))
+    end = int(segment.get("reference_end_frame", segment.get("end_frame", start)))
+    origin = int(segment.get("origin_start_frame", start))
+    return max(0, start - origin) / timeline_fps, max(0, end - origin) / timeline_fps
+
+
+def _reference_ceil(value: Fraction) -> int:
+    # Stored source seconds may have passed through JSON's floating point clock.
+    nearest = round(value)
+    if abs(value - nearest) <= 4 * math.ulp(max(1, abs(float(value)))):
+        return nearest
+    return math.ceil(value)
+
+
+def _reference_base_range(
+    source_range: tuple[Fraction, Fraction], fps: Fraction, stride: int,
+) -> range:
+    first, stop = (_reference_ceil(seconds * fps) for seconds in source_range)
+    return range(first, stop, stride)
+
+
+def reconcile_multitrack_reference_timing(tracks: list, timeline_fps: float, format_name: str) -> list:
+    "Migrate original trims and convert reference playback lengths to timeline frames."
+    if not math.isfinite(timeline_fps) or timeline_fps <= 0:
+        return tracks
+    timeline_rate = Fraction(str(timeline_fps))
+    primary_video = next((track for track in tracks if isinstance(track, dict) and track.get("type") == "video"), None)
+    task_ranges = {}
+    updated_tracks = []
+    for track in tracks:
+        if not isinstance(track, dict) or track.get("type") != "video" or not any(
+            isinstance(segment, dict)
+            and isinstance(content := segment.get("content"), dict)
+            and (
+                content.get("reference_source_range") is not None
+                or (format_name == "MiniMax" and track.get("audio_locked") is not True
+                    and multitrack_reference_sampling(content, timeline_fps) is not None)
+            )
+            for segment in track.get("segments", [])
+        ):
+            updated_tracks.append(track)
+            continue
+        cursor = 0
+        resized = False
+        segments = []
+        for segment in sorted(track.get("segments", []), key=lambda item: _multitrack_frame_value(
+            item.get("start_frame") if isinstance(item, dict) else None,
+        )):
+            if not isinstance(segment, dict) or not isinstance(segment.get("content"), dict):
+                segments.append(segment)
+                continue
+            content = segment["content"]
+            old_start = int(segment.get("start_frame", 0))
+            old_end = int(segment.get("end_frame", old_start))
+            sampling = (
+                multitrack_reference_sampling(content, timeline_fps)
+                if format_name == "MiniMax" and track.get("audio_locked") is not True else None
+            )
+            length = old_end - old_start
+            origin = int(segment.get("origin_start_frame", old_start))
+            if sampling is not None or content.get("reference_source_range") is not None:
+                source_range = _reference_source_range(segment, timeline_rate)
+                duration = source_range[1] - source_range[0]
+                if sampling is not None:
+                    fps, stride = sampling
+                    duration = Fraction(len(_reference_base_range(source_range, fps, stride))) / fps
+                length = max(1, math.floor(duration * timeline_rate + Fraction(1, 2)))
+                origin = old_start - math.floor(source_range[0] * timeline_rate + Fraction(1, 2))
+                content = {**content, "reference_source_range": {
+                    "start": float(source_range[0]), "end": float(source_range[1]),
+                }}
+            resized |= old_end - old_start != length
+            start = max(old_start, cursor) if resized else old_start
+            end = start + length
+            cursor = max(cursor, end)
+            if start != old_start or end != old_end or content is not segment["content"]:
+                segment = {**segment, "start_frame": start, "end_frame": end, "content": content,
+                           "origin_start_frame": origin + start - old_start}
+                if track is primary_video:
+                    task_ranges[(old_start, old_end)] = (start, end)
+            segments.append(segment)
+        updated_tracks.append({**track, "segments": segments})
+
+    if not task_ranges:
+        return updated_tracks
+
+    def sync_task(segment: dict) -> dict:
+        if not isinstance(segment, dict):
+            return segment
+        bounds = task_ranges.get((segment.get("start_frame"), segment.get("end_frame")))
+        return {**segment, "start_frame": bounds[0], "end_frame": bounds[1]} if bounds else segment
+
+    return [
+        {**track, "segments": [sync_task(segment) for segment in track.get("segments", [])]}
+        if isinstance(track, dict) and track.get("type") == "task" else track
+        for track in updated_tracks
+    ]
+
+
 def sample_multitrack_reference_video(
     video: object,
     segment: dict,
@@ -312,8 +418,10 @@ def sample_multitrack_reference_video(
     resize_method: str,
     volume_db: float = 0.0,
     muted: bool = False,
+    *,
+    timeline_video: bool = False,
 ) -> object | None:
-    """Keep VHS sample indices in a task window and place audio on the original timeline."""
+    """Sample source frames on the VHS grid and select them on the playback clock."""
     from .video import vhs_reference_source_indices
 
     components = video.get_components()
@@ -323,39 +431,54 @@ def sample_multitrack_reference_video(
         return None
 
     base_fps, stride = sampling
-    base_per_timeline_frame = base_fps / Fraction(str(timeline_fps))
+    timeline_rate = Fraction(str(timeline_fps))
     start = int(segment.get("start_frame", 0))
     end = min(total_length, int(segment.get("end_frame", total_length)))
-    origin = int(segment.get("origin_start_frame", start))
     clip_start = int(segment.get("reference_start_frame", start))
-    skip = math.ceil(max(0, clip_start - origin) * base_per_timeline_frame)
-    first = math.ceil(max(0, start - origin) * base_per_timeline_frame)
-    first += (skip - first) % stride
-    stop = min(
-        math.ceil(max(0, end - origin) * base_per_timeline_frame),
-        math.ceil(frames.shape[0] * base_fps / source_fps),
-    )
-    indices = list(vhs_reference_source_indices(range(first, stop, stride), base_fps, source_fps, frames.shape[0]))
+    clip_end = int(segment.get("reference_end_frame", end))
+    source_range = _reference_source_range(segment, timeline_rate)
+    source_range = (source_range[0], min(source_range[1], frames.shape[0] / source_fps))
+    base_indices = _reference_base_range(source_range, base_fps, stride)
+    first = max(0, math.ceil((start - clip_start) * base_fps / timeline_rate))
+    stop = len(base_indices) if end >= clip_end else math.ceil((end - clip_start) * base_fps / timeline_rate)
+    playback_frames = range(start - clip_start, end - clip_start)
+    rate = base_fps / timeline_rate
+    if timeline_video and playback_frames:
+        first = math.floor(playback_frames[0] * rate)
+        stop = math.floor(playback_frames[-1] * rate) + 1
+    indices = list(vhs_reference_source_indices(base_indices[first:stop], base_fps, source_fps, frames.shape[0]))
     if not indices:
         return None
 
     images = frames.index_select(0, torch.tensor(indices, device=frames.device))
     if tuple(images.shape[1:3]) != (height, width):
         images = resize_image(images, width, height, resize_method)
+    if timeline_video:
+        playback_indices = [min(len(indices) - 1, math.floor(frame * rate) - first) for frame in playback_frames]
+        images = images.index_select(0, torch.tensor(playback_indices, device=images.device))
+        audio = components.audio
+        if isinstance(audio, dict):
+            source_start = start - int(segment.get("origin_start_frame", start))
+            audio = _trim_track_audio(audio, max(0, source_start), end - start, timeline_fps)
+        return _sampled_reference_video(images, audio, timeline_rate, sampled=False)
+
     audio = (
         _merge_audio_track([(segment, components.audio)], total_length, timeline_fps, volume_db, muted)
         if isinstance(components.audio, dict) else None
     )
-    return _sampled_reference_video(images, audio, base_fps / stride)
+    return _sampled_reference_video(images, audio, base_fps)
 
 
-def _sampled_reference_video(frames: torch.Tensor, audio: dict | None, frame_rate: Fraction) -> object:
+def _sampled_reference_video(
+    frames: torch.Tensor, audio: dict | None, frame_rate: Fraction, *, sampled: bool = True,
+) -> object:
     from comfy_api.latest import InputImpl, Types
 
     result = InputImpl.VideoFromComponents(Types.VideoComponents(
         images=frames, audio=audio, frame_rate=frame_rate,
     ))
-    result.easy_media_reference_fps = float(frame_rate)
+    if sampled:
+        result.easy_media_reference_fps = float(frame_rate)
     return result
 
 
@@ -366,7 +489,10 @@ def sample_multitrack_shared_reference(
     start = int(segment.get("start_frame", 0))
     source_offset = start - int(segment.get("origin_start_frame", start))
     length = min(int(segment.get("end_frame", start)) - start, round(MAX_MULTITRACK_SHARED_VIDEO_SECONDS * timeline_fps))
-    local_segment = {**segment, "start_frame": 0, "end_frame": length, "origin_start_frame": -source_offset}
+    local_segment = {
+        **segment, "start_frame": 0, "end_frame": length, "origin_start_frame": -source_offset,
+        "reference_start_frame": 0, "reference_end_frame": int(segment.get("end_frame", start)) - start,
+    }
     return sample_multitrack_reference_video(
         video, local_segment, length, timeline_fps, sampling, width, height, resize_method,
     )

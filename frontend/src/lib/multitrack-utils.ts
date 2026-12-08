@@ -1162,25 +1162,93 @@ function segmentSourceFrame(segment: MultiTrackSegment, currentFrame: number): n
 
 export function getReferenceSampleRate(content: MultiTrackSegmentContent, outputFps: number): number | undefined {
   if (content.reference_fps === undefined && content.reference_interval === undefined) return
-  return (content.reference_fps ?? outputFps) / (content.reference_interval ?? 1)
+  return content.reference_fps ?? outputFps
+}
+
+function referenceSourceRange(segment: MultiTrackSegment, outputFps: number) {
+  return segment.content.reference_source_range ?? {
+    start: segmentSourceFrame(segment, segment.start_frame) / outputFps,
+    end: segmentSourceFrame(segment, segment.end_frame) / outputFps,
+  }
+}
+
+function referenceCeil(value: number): number {
+  return Math.ceil(value - Number.EPSILON * Math.max(1, Math.abs(value)) * 4)
+}
+
+function referenceVideoTiming(segment: MultiTrackSegment, outputFps: number) {
+  const fps = getReferenceSampleRate(segment.content, outputFps)
+  if (fps === undefined) return
+  const range = referenceSourceRange(segment, outputFps)
+  const stride = segment.content.reference_interval ?? 1
+  const first = referenceCeil(range.start * fps)
+  const count = Math.max(0, Math.ceil((referenceCeil(range.end * fps) - first) / stride))
+  return { fps, stride, range, first, count }
 }
 
 export function getReferenceVideoSample(segment: MultiTrackSegment, currentFrame: number, outputFps: number) {
-  const { content } = segment
-  const fps = getReferenceSampleRate(content, outputFps)
-  if (fps === undefined) return
-  const baseFps = content.reference_fps ?? outputFps
-  const stride = content.reference_interval ?? 1
-  const sourceTime = segmentSourceFrame(segment, currentFrame) / outputFps
-  const clipStart = segmentSourceFrame(segment, segment.start_frame) / outputFps
-  const skip = Math.ceil(clipStart * baseFps - 1e-9)
-  const frame = Math.max(0, Math.floor((sourceTime * baseFps - skip + 1e-9) / stride))
-  const duration = content.duration
-  const lastFrame = duration && duration > 0
-    ? Math.max(0, Math.floor((Math.ceil(duration * baseFps - 1e-9) - 1 - skip) / stride))
-    : frame
-  const sample = Math.min(frame, lastFrame)
-  return { fps, frame: sample, baseFps, baseFrame: skip + sample * stride, sourceTime }
+  const timing = referenceVideoTiming(segment, outputFps)
+  if (!timing?.count) return
+  const { fps, stride, first, count } = timing
+  const frame = Math.min(count - 1, Math.max(0, Math.floor((currentFrame - segment.start_frame) * fps / outputFps)))
+  const baseFrame = first + frame * stride
+  return { fps, frame, baseFps: fps, baseFrame, sourceTime: baseFrame / fps }
+}
+
+/** Translate a presentation boundary to a source trim boundary. */
+export function getReferenceSourceBoundary(segment: MultiTrackSegment, frame: number, outputFps: number): number {
+  const timing = referenceVideoTiming(segment, outputFps)
+  if (!timing?.count) return referenceSourceRange(segment, outputFps).start
+  const { fps, stride, first, count, range } = timing
+  const index = referenceCeil((frame - segment.start_frame) * fps / outputFps)
+  if (index === 0) return range.start
+  if (index === count) return range.end
+  return Math.max(0, Math.min(segment.content.duration ?? Infinity, (first + index * stride) / fps))
+}
+
+export function reconcileReferenceVideoTiming(data: TrackData, format?: string): TrackData {
+  if (!format) return data
+  let changed = false
+  const tracks = data.tracks.map((track) => {
+    if (track.type !== 'video') return track
+    let cursor = 0
+    let resized = false
+    const segments = track.segments.map((segment) => {
+      const { content } = segment
+      const timing = format === 'MiniMax' && track.audio_locked !== true
+        ? referenceVideoTiming(segment, data.frame_rate)
+        : undefined
+      const sourceRange = timing?.range ?? content.reference_source_range
+      if (sourceRange) {
+        const duration = timing
+          ? timing.count / timing.fps
+          : sourceRange.end - sourceRange.start
+        const end = segment.start_frame + Math.max(1, Math.round(duration * data.frame_rate))
+        const origin = segment.start_frame - Math.round(sourceRange.start * data.frame_rate)
+        if (end !== segment.end_frame || sourceRange !== content.reference_source_range
+          || (segment.origin_start_frame ?? segment.start_frame) !== origin) {
+          resized ||= end !== segment.end_frame
+          changed = true
+          segment = {
+            ...segment,
+            end_frame: end,
+            origin_start_frame: origin,
+            content: { ...content, reference_source_range: sourceRange },
+          }
+        }
+      }
+      if (resized && segment.start_frame < cursor) {
+        changed = true
+        segment = repositionSegment(segment, cursor, cursor + segmentDuration(segment))
+      }
+      cursor = Math.max(cursor, segment.end_frame)
+      return segment
+    })
+    return { ...track, segments }
+  })
+  if (!changed) return data
+  const syncedTracks = syncMatchingTasksToPrimaryVideoTrack(data.tracks, tracks)
+  return { ...data, tracks: syncedTracks, total_length: calculateTotalLength(syncedTracks, data.frame_rate) }
 }
 
 export function getActivePreviewVideoSegment(
@@ -1759,6 +1827,11 @@ function normalizeLegacySegment(segment: LegacyMultiTrackSegment): MultiTrackSeg
   if (content.media_type !== 'video' || !Number.isSafeInteger(content.reference_interval)
     || (content.reference_interval ?? 1) <= 1) {
     delete content.reference_interval
+  }
+  const range = content.reference_source_range
+  if (content.media_type !== 'video' || !range || !Number.isFinite(range.start)
+    || !Number.isFinite(range.end) || range.start < 0 || range.end <= range.start) {
+    delete content.reference_source_range
   }
   if (content.media_type === 'audio' || content.media_type === 'video') {
     content.shared_reference = content.shared_reference === true || content.speaker_reference === true

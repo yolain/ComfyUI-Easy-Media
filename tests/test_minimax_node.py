@@ -6039,7 +6039,7 @@ def test_locked_video_timing_is_forwarded_to_reference_bridge(monkeypatch):
 
 def test_sampled_reference_reaches_h3_before_internal_vae_padding(monkeypatch):
     module = _load_minimax_node(monkeypatch)
-    video = types.SimpleNamespace(easy_media_reference_fps=4 / 3)
+    video = types.SimpleNamespace(easy_media_reference_fps=4)
     output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(mode=["reference"], videos=[video]))
     conditioning = _graph_node(output, module.REFERENCE_BRIDGE_NODE_ID)
     component_id = conditioning["inputs"]["ref_video_0"][0]
@@ -6048,12 +6048,12 @@ def test_sampled_reference_reaches_h3_before_internal_vae_padding(monkeypatch):
     clip, vae = _Clip(), _Vae()
     frames = _image_values(*range(8)).expand(-1, 32, 32, 3)
     module.EasyMiniMaxH3ReferenceToVideoBridge.execute(
-        clip=clip, vae=vae, prompt="prompt", width=32, height=32, length=141,
-        ref_video_0=frames, ref_video_fps_0=4 / 3,
+        clip=clip, vae=vae, prompt="prompt", width=32, height=32, length=56,
+        ref_video_0=frames, ref_video_fps_0=4,
     )
     item = clip.tokenize_calls[0]["kwargs"]["minimax_ref_items"][0]
-    assert item["timestamps"] == [index * 0.75 for index in range(8)]
-    assert torch.equal(item["data"], frames)
+    assert item["timestamps"] == [0, 0.5, 1, 1.5]
+    assert torch.equal(item["data"], frames[::2])
     assert vae.encoded[0].shape[0] == 22
     assert torch.equal(vae.encoded[0][:8], frames)
     assert torch.equal(vae.encoded[0][8:], frames[-1:].expand(14, *frames.shape[1:]))

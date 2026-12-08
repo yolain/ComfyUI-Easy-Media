@@ -64,6 +64,7 @@ export interface MultiTrackSegmentContent {
   duration?: number
   reference_fps?: number
   reference_interval?: number
+  reference_source_range?: { start: number; end: number }
   volume_db?: number
   muted?: boolean
   speed?: number
