@@ -580,6 +580,15 @@ async def handle_video_preview_frame(request: web.Request) -> web.Response:
             raise ValueError("frame must be a nonnegative integer")
         if not isinstance(fps, (int, float)) or not math.isfinite(fps) or fps <= 0:
             raise ValueError("fps must be a positive finite number")
+        reference_base = None
+        if "reference_base_fps" in data or "reference_base_frame" in data:
+            base_fps = data.get("reference_base_fps")
+            base_frame = data.get("reference_base_frame")
+            if type(base_fps) not in (int, float) or not math.isfinite(base_fps) or base_fps < 1:
+                raise ValueError("reference_base_fps must be finite and at least 1")
+            if type(base_frame) is not int or base_frame < 0:
+                raise ValueError("reference_base_frame must be a nonnegative integer")
+            reference_base = (float(base_fps), base_frame)
         if data.get("source_type") == "url":
             url = data.get("url")
             if not isinstance(url, str) or not url:
@@ -589,7 +598,11 @@ async def handle_video_preview_frame(request: web.Request) -> web.Response:
         else:
             video_path = resolve_segment_video_path(data)
         async with _PREVIEW_FRAME_LOCK:
-            image = await asyncio.to_thread(decode_multitrack_preview_frame, video_path, frame, float(fps))
+            image = await asyncio.to_thread(
+                decode_multitrack_preview_frame, video_path, frame, float(fps),
+                reference_sampling=data.get("reference_sampling") is True,
+                reference_base=reference_base,
+            )
         return web.Response(body=image, content_type="image/jpeg")
     except (ValueError, FileNotFoundError) as error:
         return web.json_response({"error": str(error)}, status=400)

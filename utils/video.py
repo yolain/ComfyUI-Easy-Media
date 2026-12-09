@@ -9,14 +9,16 @@ import shutil
 import subprocess
 import tempfile
 import urllib.request
-from .media import AUDIO_EXTENSIONS
-from pathlib import Path
+from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Callable
 
 import folder_paths
 import torch
+
+from .media import AUDIO_EXTENSIONS
 
 
 def stage_passthrough_video_media(
@@ -284,8 +286,8 @@ def resize_video_with_ffmpeg(
         "-progress",
         "pipe:1",
         "-nostats",
-        output_path,
     ]
+    command.append(output_path)
 
     if progress_callback is not None:
         progress_callback(0.0)
@@ -512,10 +514,8 @@ def merge_video_track_with_ffmpeg(
         # two frames longer than the frames FFmpeg can actually decode. Pad with
         # the final decoded frame before enforcing the exact timeline length so
         # the black base cannot leak through at a segment boundary.
-        video_filters.extend([
-            f"tpad=stop_mode=clone:stop_duration={duration}",
-            f"trim=end_frame={frame_count}",
-        ])
+        video_filters.append(f"tpad=stop_mode=clone:stop_duration={duration}")
+        video_filters.append(f"trim=end_frame={frame_count}")
         # fps sets the time base to one frame, so use an integer offset to
         # avoid rounding a fractional-second start down to the previous frame.
         video_filters.append(f"setpts=PTS-STARTPTS+{start_frame}")
@@ -649,10 +649,153 @@ def get_ffmpeg_path(name: str = "ffmpeg") -> str | None:
     return None
 
 
+def vhs_reference_source_indices(
+    base_indices: range, base_fps: Fraction, source_fps: Fraction, source_count: int,
+) -> Iterator[int]:
+    """Map force-rate indices through VHS_LoadVideo's OpenCV frame clock."""
+    if not base_indices or source_count <= 0:
+        return
+    if base_fps > 60:
+        # Saved Easy Media workflows can use rates above the VHS widget's range.
+        ratio = source_fps / base_fps
+        for index in base_indices:
+            source_index = int(index * ratio)
+            if source_index >= source_count:
+                return
+            yield source_index
+        return
+    indices = iter(base_indices)
+    next_index = next(indices)
+    source_period = 1 / float(source_fps)
+    base_period = 1 / float(base_fps)
+    offset = base_period
+    source_index = 0
+    for base_index in range(base_indices[-1] + 1):
+        while offset < base_period:
+            source_index += 1
+            if source_index >= source_count:
+                return
+            offset += source_period
+        offset -= base_period
+        if base_index == next_index:
+            yield source_index
+            next_index = next(indices, -1)
+
+
+def _decode_reference_audio(path: str, end_seconds: Fraction) -> dict | None:
+    """Read just audio from its original time origin, including codec priming."""
+    import av
+    import numpy as np
+
+    with av.open(path) as container:
+        stream = next((s for s in reversed(container.streams.audio) if s.codec_context is not None), None)
+        if stream is None:
+            return None
+        sample_rate = stream.sample_rate
+        samples_left = math.ceil(end_seconds * sample_rate)
+        resampler = av.audio.resampler.AudioResampler(format="fltp")
+        blocks = []
+        at_start = True
+        for frame in container.decode(stream):
+            for block in resampler.resample(frame):
+                start = max(0, int(-block.pts * stream.time_base * sample_rate)) if at_start else 0
+                if start >= block.samples:
+                    continue
+                at_start = False
+                data = block.to_ndarray()[..., start:start + samples_left]
+                blocks.append(data)
+                samples_left -= data.shape[-1]
+            if samples_left <= 0:
+                break
+        if not blocks:
+            return None
+        return {"waveform": torch.from_numpy(np.concatenate(blocks, axis=1)).unsqueeze(0),
+                "sample_rate": sample_rate}
+
+
+def decode_reference_video_window(
+    video: Any, path: str, base_indices: range, base_fps: Fraction,
+    audio_end: Fraction,
+) -> tuple[Any, list[int]] | None:
+    """Seek in fixed-rate file video while preserving the full decode's frame ordinals."""
+    if not base_indices or not os.path.isfile(path):
+        return None
+
+    import av
+    from comfy_api.latest import InputImpl
+
+    if not isinstance(video, InputImpl.VideoFromFile):
+        return None
+
+    try:
+        with av.open(path) as container:
+            if not container.streams.video:
+                return None
+            stream = container.streams.video[0]
+            fps, time_base = stream.average_rate, stream.time_base
+            if not fps or not time_base or stream.start_time != 0 or not stream.frames:
+                return None
+            frame_ticks = 1 / (fps * time_base)
+            if frame_ticks.denominator != 1 or stream.duration != stream.frames * frame_ticks:
+                return None
+
+            base_stop = math.ceil(stream.frames * base_fps / fps)
+            count = max(0, math.ceil(Fraction(base_stop - base_indices.start, base_indices.step)))
+            indices = list(vhs_reference_source_indices(base_indices[:count], base_fps, fps, stream.frames))
+            if not indices:
+                return None
+
+            has_audio = bool(container.streams.audio)
+            seek_seconds = math.floor(Fraction(indices[0], fps))
+            end_seconds = Fraction(indices[-1] + 1, fps)
+            if has_audio and not seek_seconds:
+                end_seconds = max(end_seconds, audio_end)
+            end_seconds += Fraction(1, fps)
+            end_frame = min(stream.frames, math.ceil(end_seconds * fps))
+            first_frame = math.ceil(seek_seconds * fps)
+            end_pts = end_frame * frame_ticks
+
+            # Compression can reorder packets. Verify that the timestamp grid up
+            # to the decode boundary represents consecutive presentation frames.
+            seen = set()
+            for packet in container.demux(stream):
+                if not packet.size:
+                    continue
+                pts, dts = packet.pts, packet.dts
+                if pts is None or dts is None or pts < dts:
+                    return None
+                if dts >= end_pts:
+                    break
+                if pts < end_pts:
+                    if pts < 0 or pts % frame_ticks or pts in seen or packet.duration != frame_ticks:
+                        return None
+                    seen.add(pts)
+            if len(seen) != end_frame:
+                return None
+
+        # End between frame timestamps, independent of float rounding at a boundary.
+        duration = float(Fraction(2 * end_frame - 1, 2 * fps) - seek_seconds)
+        trimmed = video.as_trimmed(start_time=seek_seconds, duration=duration, strict_duration=False)
+        if trimmed is None:
+            return None
+        components = trimmed.get_components()
+        if components.frame_rate != fps or components.images.shape[0] != end_frame - first_frame:
+            return None
+        if has_audio and (seek_seconds or audio_end > duration):
+            components.audio = _decode_reference_audio(path, audio_end)
+    except (av.error.FFmpegError, OSError, ValueError) as error:
+        logging.getLogger(__name__).debug("Bounded reference decode fell back: %s", error)
+        return None
+    return components, [index - first_frame for index in indices]
+
+
 def decode_multitrack_preview_frame(
     video_path: str | Path,
     frame: int,
     frame_rate: float,
+    *,
+    reference_sampling: bool = False,
+    reference_base: tuple[float, int] | None = None,
 ) -> bytes:
     """Return the exact frame selected by the video-track FFmpeg fps filter."""
     if frame < 0 or not math.isfinite(frame_rate) or frame_rate <= 0:
@@ -666,10 +809,29 @@ def decode_multitrack_preview_frame(
     seek_time = max(0, math.floor(frame / frame_rate) - 1)
     seek_args = ["-ss", str(seek_time), "-copyts", "-start_at_zero"] if seek_time else []
     timestamp_filter = "" if seek_time else "setpts=PTS-STARTPTS,"
+    sampling_filter = f"fps=fps={frame_rate}:start_time=0"
+    if reference_sampling and frame == 0:
+        sampling_filter = "null"
+    elif reference_sampling:
+        sampling_filter += ":round=up"
+    selection = f"{timestamp_filter}{sampling_filter},select=eq(n\\,{frame})"
+    if reference_base is not None:
+        base_fps, base_frame = reference_base
+        source = ffprobe_info(str(video_path))
+        source_fps = source.get("fps_fraction")
+        if source_fps is None:
+            raise ValueError("Unable to determine source FPS for reference sampling")
+        count = source.get("frame_count") or math.ceil((base_frame + 1) * source_fps / base_fps) + 1
+        source_frame = next(vhs_reference_source_indices(
+            range(base_frame, base_frame + 1), Fraction(str(base_fps)), source_fps, count,
+        ), None)
+        if source_frame is None:
+            raise ValueError("Requested reference frame is beyond the source video")
+        selection = f"select=eq(n\\,{source_frame})"
+        seek_args = []
     result = subprocess.run(
         [ffmpeg, "-v", "error", *seek_args, "-i", str(video_path),
-         "-vf", f"{timestamp_filter}fps=fps={frame_rate}:start_time=0,"
-                f"select=eq(n\\,{frame}),scale=w='min(960,iw)':h=-2",
+         "-vf", f"{selection},scale=w='min(960,iw)':h=-2",
          "-frames:v", "1", "-an", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
         capture_output=True, check=False, timeout=60,
     )

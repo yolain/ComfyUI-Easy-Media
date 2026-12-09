@@ -538,7 +538,7 @@ def _load_minimax_node(monkeypatch):
 
     basic_module.prepare_multitrack_project_media = prepare_multitrack_project_media
     basic_module.crop_multitrack_project_media = (
-        lambda shared_audio, shared_video, locked_audio, *_args: (
+        lambda shared_audio, shared_video, locked_audio, *_args, **_kwargs: (
             shared_audio,
             shared_video,
             locked_audio,
@@ -648,12 +648,13 @@ def _load_minimax_node(monkeypatch):
         lambda info: basic_module.prepare_multitrack_project_media(info)
     )
     h3_project_module.crop_multitrack_project_media = (
-        lambda shared_audio, shared_video, locked_audio, *args: (
+        lambda shared_audio, shared_video, locked_audio, *args, **kwargs: (
             basic_module.crop_multitrack_project_media(
                 shared_audio,
                 shared_video,
                 locked_audio,
                 *args,
+                **kwargs,
             )
         )
     )
@@ -5867,9 +5868,10 @@ def test_reference_bridge_uses_fixed_inputs_instead_of_autogrow(monkeypatch):
 
     assert schema.node_id == module.REFERENCE_BRIDGE_NODE_ID
     assert "ref_images" not in input_names
-    assert input_names[-18:] == [
+    assert input_names[-21:] == [
         *[f"ref_image_{index}" for index in range(9)],
         *[f"ref_video_{index}" for index in range(3)],
+        *[f"ref_video_fps_{index}" for index in range(3)],
         *[f"ref_video_audio_{index}" for index in range(3)],
         *[f"ref_audio_{index}" for index in range(3)],
     ]
@@ -6033,6 +6035,28 @@ def test_locked_video_timing_is_forwarded_to_reference_bridge(monkeypatch):
 
     conditioning = _graph_node(output, module.REFERENCE_BRIDGE_NODE_ID)
     assert conditioning["inputs"]["locked_video_timing_frames"] == 56
+
+
+def test_sampled_reference_reaches_h3_before_internal_vae_padding(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    video = types.SimpleNamespace(easy_media_reference_fps=4)
+    output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(mode=["reference"], videos=[video]))
+    conditioning = _graph_node(output, module.REFERENCE_BRIDGE_NODE_ID)
+    component_id = conditioning["inputs"]["ref_video_0"][0]
+    assert conditioning["inputs"]["ref_video_fps_0"] == [component_id, 2]
+
+    clip, vae = _Clip(), _Vae()
+    frames = _image_values(*range(8)).expand(-1, 32, 32, 3)
+    module.EasyMiniMaxH3ReferenceToVideoBridge.execute(
+        clip=clip, vae=vae, prompt="prompt", width=32, height=32, length=56,
+        ref_video_0=frames, ref_video_fps_0=4,
+    )
+    item = clip.tokenize_calls[0]["kwargs"]["minimax_ref_items"][0]
+    assert item["timestamps"] == [0, 0.5, 1, 1.5]
+    assert torch.equal(item["data"], frames[::2])
+    assert vae.encoded[0].shape[0] == 22
+    assert torch.equal(vae.encoded[0][:8], frames)
+    assert torch.equal(vae.encoded[0][8:], frames[-1:].expand(14, *frames.shape[1:]))
 
 
 def test_easy_node_reports_progress_for_each_media_input(monkeypatch):

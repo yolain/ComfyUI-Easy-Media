@@ -677,7 +677,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                 io.Int.Input("task_index", default=0, min=0, optional=True),
                 io.Int.Input("task_duration_frames", default=1, min=1, optional=True),
                 io.Float.Input("fps", default=24.0, min=0.001, optional=True),
-                io.Combo.Input("generation_mode", options=["reference", "multi_frames", "last_frame"], default="multi_frames", optional=True),
+                io.Combo.Input("generation_mode", options=["reference", "multi_frames", "last_frame", "passthrough"], default="multi_frames", optional=True),
                 io.String.Input("sampling_plan", default="light", optional=True),
                 io.Combo.Input("sampling_mode", options=["single", "dual", "selflift", "passthrough"], default="single", optional=True),
                 io.Sampler.Input("sampler", optional=True, raw_link=True),
@@ -781,11 +781,12 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                     project_static["shared_audio"], project_static["shared_video"],
                     project_static["full_locked_audio"], int(task_start_frame),
                     int(task_duration_frames), float(fps),
+                    **({"timeline_video": True} if generation_mode == "passthrough" else {}),
                 )
                 task_info = prepare_multitrack_project_task_info(
                     project_static["task_tracks_info_base"], project_static["shared_images"],
-                    task_audio if generation_mode == "reference" else [],
-                    task_video if generation_mode == "reference" else [],
+                    task_audio if generation_mode in {"reference", "passthrough"} else [],
+                    task_video if generation_mode in {"reference", "passthrough"} else [],
                     task_entry=next(
                         (entry for index, entry in enumerate(h3_task_entries(project_static["task_tracks_info_base"]))
                          if index == int(task_index)),
@@ -795,6 +796,8 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                 multitrack_runtime_cache(task_info, create=True)
                 if window_member:
                     task_info["_h3_window_member"] = True
+                if generation_mode == "passthrough":
+                    task_info["_h3_timeline_video"] = True
                 task_info["_easy_media_cache_status"] = {
                     **project_static.get("_cache_status", {}),
                     "segment_media": "首次加载",
@@ -1634,7 +1637,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     project_static=project_media_static.out(0), task_start_frame=task_start_frame,
                     task_index=task_index,
                     task_duration_frames=task_duration_frames, fps=fps,
-                    generation_mode="reference" if task_is_passthrough else generation_mode,
+                    generation_mode="passthrough" if task_is_passthrough else generation_mode,
                     **({"window_member": True} if window_member else {}),
                     **({"refmod_context": refmod_context} if refmod_context is not None else {}),
                     **(
@@ -1655,6 +1658,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 task_shared_audio, task_shared_video, task_locked_audio = crop_multitrack_project_media(
                     shared_audio, shared_video, full_locked_audio, task_start_frame,
                     task_duration_frames, fps,
+                    **({"timeline_video": True} if task_is_passthrough else {}),
                 )
                 task_tracks_info = prepare_multitrack_project_task_info(
                     task_tracks_info_base, shared_images,
@@ -1666,6 +1670,8 @@ class EasyMultiTrackProject(io.ComfyNode):
                     task_tracks_info["_refmod_context"] = refmod_context
                 if window_member:
                     task_tracks_info["_h3_window_member"] = True
+                if task_is_passthrough:
+                    task_tracks_info["_h3_timeline_video"] = True
                 task_output = graph.node(
                     "easy multiTrackTaskOutput", id=f"task_{task_index}",
                     tracks_info=task_tracks_info,

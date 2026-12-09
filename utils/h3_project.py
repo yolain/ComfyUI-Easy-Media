@@ -39,7 +39,10 @@ from .multitrack import (
     multitrack_is_shared_reference,
     multitrack_is_muted_image,
     multitrack_media_identity,
+    multitrack_reference_sampling,
     multitrack_segments_in_window,
+    sample_multitrack_shared_reference,
+    trim_sampled_multitrack_reference,
 )
 from .video import extract_video_audio
 
@@ -1522,7 +1525,7 @@ def _project_shared_audio(
 def _project_shared_video(
     content: dict,
     video_items: list,
-):
+) -> tuple[object | None, bool]:
     raw_index = content.get("shared_media_index", content.get("speaker_media_index"))
     try:
         media_index = int(raw_index)
@@ -1530,8 +1533,8 @@ def _project_shared_video(
         media_index = -1
     eager_video = _media_output_for_index(video_items, media_index)
     if eager_video is not None:
-        return eager_video
-    return _resolve_multitrack_video(content, video_items)
+        return eager_video, True
+    return _resolve_multitrack_video(content, video_items), False
 
 
 def prepare_multitrack_project_media(
@@ -1700,16 +1703,28 @@ def prepare_multitrack_project_media(
             else:
                 if identity is not None and identity in shared_video_identities:
                     continue
-                source_video = _project_shared_video(content, video_items)
+                source_video, eager = _project_shared_video(content, video_items)
                 if source_video is not None:
-                    shared_video.append(_resize_multitrack_video(
+                    resized_video = _resize_multitrack_video(
                         source_video,
                         width,
                         height,
                         resize_method,
                         resize_cache,
                         lambda _ratio: None,
-                    ))
+                    )
+                    if info.get("format") == "MiniMax":
+                        sampling = multitrack_reference_sampling(content, frame_rate)
+                        if sampling is not None:
+                            original = _resolve_multitrack_video(content, info.get("_reference_video_slots")) if eager else source_video
+                            if original is not None:
+                                sampled_video = sample_multitrack_shared_reference(
+                                    original, segment, frame_rate, sampling, width, height, resize_method,
+                                )
+                                if sampled_video is not None:
+                                    sampled_video.easy_media_timeline_video = resized_video
+                                    resized_video = sampled_video
+                    shared_video.append(resized_video)
                     if identity is not None:
                         shared_video_identities.add(identity)
         track["segments"] = retained_segments
@@ -1788,6 +1803,8 @@ def crop_multitrack_project_media(
     start_frame: int,
     duration_frames: int,
     frame_rate: float,
+    *,
+    timeline_video: bool = False,
 ) -> tuple[list[dict], list[object], dict | None]:
     """Create task-length views of media already loaded for the project."""
     duration_frames = max(1, duration_frames)
@@ -1798,6 +1815,11 @@ def crop_multitrack_project_media(
     ]
     cropped_video: list[object] = []
     for video in shared_video:
+        if getattr(video, "easy_media_reference_fps", None) is not None:
+            if not timeline_video:
+                cropped_video.append(trim_sampled_multitrack_reference(video, duration_frames, frame_rate))
+                continue
+            video = video.easy_media_timeline_video
         trimmed = video.as_trimmed(
             start_time=0.0,
             duration=duration_frames / frame_rate,

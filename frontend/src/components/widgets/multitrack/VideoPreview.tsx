@@ -63,12 +63,17 @@ export function VideoPreview({
   const activeSegmentId = activeVideo?.segment.id ?? null
   const isUrlSource = activeVideo?.segment.content.source_type === 'url'
   const activeLocalTime = activeVideo?.localTime ?? 0
-  const sourceFrame = Math.round(activeLocalTime * frameRate)
+  const referenceSample = activeVideo?.referenceSample
+  const usesReferenceSampling = referenceSample !== undefined
+  const previewRate = referenceSample?.fps ?? frameRate
+  const sourceFrame = referenceSample?.frame ?? Math.round(activeLocalTime * frameRate)
+  const baseFps = referenceSample?.baseFps
+  const baseFrame = referenceSample?.baseFrame
   const stillKey = activeVideo && videoUrl
-    ? `${videoUrl}:${frameRate}:${sourceFrame}`
+    ? `${videoUrl}:${previewRate}:${sourceFrame}:${baseFps}:${baseFrame}`
     : null
   const sourceRateKnown = sourceRate?.url === videoUrl
-  const useNativeFrame = sourceRateKnown && sourceRate.fps !== null
+  const useNativeFrame = !usesReferenceSampling && sourceRateKnown && sourceRate.fps !== null
     && Math.abs(sourceRate.fps - frameRate) <= 0.01
 
   useEffect(() => {
@@ -109,14 +114,14 @@ export function VideoPreview({
   }, [videoUrl, isUrlSource])
 
   useEffect(() => {
-    if (isPlaying || isUrlSource || useNativeFrame || !sourceRateKnown || !activeVideo || !videoUrl || stillKey === null) {
+    if ((isPlaying && !usesReferenceSampling) || isUrlSource || useNativeFrame || (!usesReferenceSampling && !sourceRateKnown)
+      || !activeVideo || !videoUrl || stillKey === null) {
       setStill(null)
       setFailedStillKey(null)
       return
     }
     const requestedKey = stillKey
     const controller = new AbortController()
-    let objectUrl: string | null = null
     const content = activeVideo.segment.content
     async function loadFrame() {
       try {
@@ -129,15 +134,18 @@ export function VideoPreview({
             local_path: content.local_path,
             url: content.url,
             frame: sourceFrame,
-            fps: frameRate,
+            fps: previewRate,
+            ...(usesReferenceSampling ? {
+              reference_sampling: true, reference_base_fps: baseFps, reference_base_frame: baseFrame,
+            } : {}),
           }),
           signal: controller.signal,
         })
         if (!response.ok) throw new Error(`Preview frame request failed (${response.status})`)
-        objectUrl = URL.createObjectURL(await response.blob())
+        const blob = await response.blob()
         if (!controller.signal.aborted) {
           setFailedStillKey(null)
-          setStill({ key: requestedKey, url: objectUrl })
+          setStill({ key: requestedKey, url: URL.createObjectURL(blob) })
         }
       } catch (error) {
         if (!controller.signal.aborted) {
@@ -150,9 +158,12 @@ export function VideoPreview({
     return () => {
       clearTimeout(timer)
       controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [activeVideo?.segment.id, frameRate, isPlaying, isUrlSource, sourceFrame, sourceRateKnown, stillKey, useNativeFrame, videoUrl])
+  }, [activeSegmentId, baseFps, baseFrame, isPlaying, isUrlSource, previewRate, sourceFrame, sourceRateKnown, stillKey, useNativeFrame, usesReferenceSampling, videoUrl])
+
+  useEffect(() => () => {
+    if (still) URL.revokeObjectURL(still.url)
+  }, [still])
 
   useEffect(() => {
     const video = videoRef.current
@@ -163,9 +174,9 @@ export function VideoPreview({
 
   useEffect(() => {
     const video = videoRef.current
-    if (!video || !activeVideo || isPlaying) return
-    seekVideo(video, activeVideo.localTime)
-  }, [activeVideo, activeLocalTime, isPlaying])
+    if (!video || !activeVideo || (isPlaying && !usesReferenceSampling)) return
+    seekVideo(video, activeLocalTime)
+  }, [activeSegmentId, activeLocalTime, isPlaying, usesReferenceSampling, videoUrl])
 
   useEffect(() => {
     const video = videoRef.current
@@ -190,7 +201,7 @@ export function VideoPreview({
   useEffect(() => {
     const video = videoRef.current
     if (!video || !activeVideo) return
-    if (isPlaying) {
+    if (isPlaying && !usesReferenceSampling) {
       seekVideo(video, activeVideo.localTime)
       const playResult = video.play()
       if (playResult) {
@@ -201,7 +212,7 @@ export function VideoPreview({
       return
     }
     video.pause()
-  }, [isPlaying, videoUrl, activeSegmentId, playbackNonce])
+  }, [isPlaying, videoUrl, activeSegmentId, playbackNonce, usesReferenceSampling])
 
   return (
     <div
@@ -221,6 +232,9 @@ export function VideoPreview({
           muted={muted}
           playsInline
           preload="auto"
+          onLoadedMetadata={(event) => {
+            if (usesReferenceSampling && !isPlaying) seekVideo(event.currentTarget, activeLocalTime)
+          }}
           onSeeked={markNativeFrameReady}
           onLoadedData={markNativeFrameReady}
           style={{
@@ -241,7 +255,7 @@ export function VideoPreview({
       ) : (
         <div data-testid="multitrack-black-frame" className="h-full w-full bg-black" />
       )}
-      {!isPlaying && still?.key === stillKey && (
+      {still && still.key === stillKey && (!isPlaying || usesReferenceSampling) && (
         <img
           src={still.url}
           alt=""

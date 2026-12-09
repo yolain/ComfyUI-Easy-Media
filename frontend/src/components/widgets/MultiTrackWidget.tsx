@@ -21,6 +21,8 @@ import {
   distributeMultiTrackSegmentsEvenly,
   getContextWindowTasks,
   getMultiTrackTrackHeight,
+  getReferenceSampleRate,
+  getReferenceSourceBoundary,
   getInheritedTaskSegmentContent,
   getSelectedMultiTrackSegment,
   mergeSelectedTaskSegments,
@@ -31,6 +33,7 @@ import {
   moveSelectedSegments,
   moveSegmentBetweenCompatibleTracks,
   normalizeTrackData,
+  reconcileReferenceVideoTiming,
   remapFrameToRate,
   remapTrackDataFrameRate,
   resizeTaskSegmentEnd,
@@ -134,7 +137,15 @@ function getTrackLayoutHeight(data: TrackData): number {
 }
 
 export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactWidgetProps<TrackData>>) {
-  const committedData = useMemo(() => ensureTrackData(value), [value])
+  const resolutionInput = useMultiTrackResolutionInput(node)
+  const normalizedData = useMemo(() => ensureTrackData(value), [value])
+  const committedData = useMemo(
+    () => reconcileReferenceVideoTiming(normalizedData, resolutionInput.format),
+    [normalizedData, resolutionInput.format],
+  )
+  useEffect(() => {
+    if (committedData !== normalizedData) onChange(committedData)
+  }, [committedData, normalizedData, onChange])
   const committedDataKey = JSON.stringify(committedData)
   const [resizePreviewData, setResizePreviewData] = useState<TrackData | null>(null)
   const data = resizePreviewData ?? committedData
@@ -167,7 +178,6 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const timelineWidth = Math.max(1, useElementWidth(timelineContainerRef))
   const scaledTimelineWidth = timelineWidth * zoom
   const canvasScale = useCanvasScale(app)
-  const resolutionInput = useMultiTrackResolutionInput(node)
   const windowTasks = useMemo(
     () => resolutionInput.format === 'MiniMax' ? getContextWindowTasks(data) : [],
     [data, resolutionInput.format],
@@ -266,7 +276,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const missingModelDirectoryName = missingModel?.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? ''
 
   function commitNormalizedTrackChange(nextData: TrackData) {
-    commitTrackChange(normalizeTrackData(nextData))
+    commitTrackChange(reconcileReferenceVideoTiming(normalizeTrackData(nextData), resolutionInput.format))
   }
 
   function setSingleSelectedSegment(segmentId: string | null) {
@@ -1022,6 +1032,32 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
             ? Math.max(1, snapSecondsToFrame(segment.content.duration, sourceData.frame_rate))
             : Number.POSITIVE_INFINITY
 
+          const sourceRange = segment.content.reference_source_range
+          const sampleRate = resolutionInput.format === 'MiniMax' && track.audio_locked !== true
+            ? getReferenceSampleRate(segment.content, sourceData.frame_rate)
+            : undefined
+          if (sourceRange) {
+            const fps = sourceData.frame_rate
+            const min = edge === 'start' ? (prevSegment?.end_frame ?? 0) : segment.start_frame + 1
+            const max = edge === 'start' ? segment.end_frame - 1 : (nextSegment?.start_frame ?? Infinity)
+            const frame = Math.max(min, Math.min(Math.round(nextTime), max))
+            const boundary = sampleRate === undefined
+              ? (edge === 'start' ? sourceRange.start + (frame - segment.start_frame) / fps
+                : sourceRange.end + (frame - segment.end_frame) / fps)
+              : getReferenceSourceBoundary(segment, frame, fps)
+            const range = {
+              ...sourceRange,
+              [edge]: Math.max(0, Math.min(segment.content.duration ?? Infinity, boundary)),
+            }
+            if (range.end <= range.start || range[edge] === sourceRange[edge]) return segment
+            return {
+              ...segment,
+              start_frame: edge === 'start' ? frame : segment.start_frame,
+              end_frame: edge === 'end' ? frame : segment.end_frame,
+              content: { ...segment.content, reference_source_range: range },
+            }
+          }
+
           if (edge === 'start') {
             const nextStart = snapTimeToFrame(nextTime, sourceData.frame_rate)
             const minStart = Math.max(0, prevSegment?.end_frame ?? 0, segment.end_frame - sourceDuration)
@@ -1053,11 +1089,11 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
       resizedTracks,
       segmentId,
     )
-    return {
+    return reconcileReferenceVideoTiming({
       ...sourceData,
       tracks: updatedTracks,
       total_length: calculateTotalLength(updatedTracks, sourceData.frame_rate),
-    }
+    }, resolutionInput.format)
   }
 
   function snappedResizeTime(segmentId: string, edge: 'start' | 'end', nextTime: number, brakeDistanceFrames: number): number {

@@ -3,6 +3,7 @@ import inspect
 import io as stdlib_io
 import json
 import logging
+import math
 import os
 import shutil
 import subprocess
@@ -2216,6 +2217,179 @@ def test_paused_multitrack_preview_uses_output_frame_sampling(tmp_path, monkeypa
     sampled = omnishotcut._read_video(source, 16, 16, 24)
     assert sampled[13, 8, 8, 0] > sampled[13, 8, 8, 2]
     assert sampled[14, 8, 8, 2] > sampled[14, 8, 8, 0]
+
+
+@pytest.mark.parametrize(("format_name", "locked", "reference_fps", "interval", "step", "clip_start"), [
+    ("MiniMax", False, 1, None, 24, 0),
+    ("MiniMax", False, 4, 3, 18, 0),
+    ("MiniMax", False, 4, 3, 18, 12),
+    ("MiniMax", False, None, 3, 3, 0),
+    ("MiniMax", True, 1, 3, 1, 0),
+    ("MiniMax", False, None, None, 1, 0),
+    ("None", False, 1, 3, 1, 0),
+])
+def test_reference_video_sampling_on_a_cropped_task(
+    format_name, locked, reference_fps, interval, step, clip_start,
+):
+    module = _load_basic_module()
+    frames = torch.arange(144.0).reshape(-1, 1, 1, 1).expand(-1, 32, 32, 3)
+    source_video = _FakeVideo(_VideoComponents(frames, None, Fraction(24)))
+    module._resolve_multitrack_video = lambda *_args: source_video
+    content = {"media_type": "video", "source_type": "input", "file_path": "sample.mp4"}
+    if reference_fps is not None:
+        content["reference_fps"] = reference_fps
+    if interval is not None:
+        content["reference_interval"] = interval
+    data = {
+        "frame_rate": 24, "total_length": 144,
+        "tracks": [
+            {"type": "task", "segments": [
+                {"start_frame": 0, "end_frame": 12, "content": {"images": []}},
+                {"start_frame": 12, "end_frame": 144, "content": {"images": []}},
+            ]},
+            {"type": "video", "audio_locked": locked, "segments": [
+                {"start_frame": clip_start, "end_frame": 144, "origin_start_frame": 0, "content": content},
+            ]},
+        ],
+    }
+    info = module.MultiTrackEditor.execute(
+        {"resolution": "32 x 32 (1:1)", "resize_method": "stretch"},
+        format_name, json.dumps(data),
+    ).values[0]
+    assert info["tracks"][1]["segments"][0]["content"].get("reference_fps") == reference_fps
+    assert info["tracks"][1]["segments"][0]["content"].get("reference_interval") == interval
+    result = module.MultiTrackTaskOutput.execute(info, task_index=1)
+    video = result.values[6][0]
+    output = video.get_components()
+    sampled = step > 1
+    playback_fps = (reference_fps or 24) if sampled else 24
+    assert output.frame_rate == Fraction(playback_fps)
+    first = clip_start + (math.ceil(max(0, 12 - clip_start) * playback_fps / 24) * step)
+    # VHS's OpenCV clock sometimes advances one native frame at these boundaries.
+    native_offset = 1 if step in (18, 24) else 0
+    assert output.images[:, 0, 0, 0].tolist() == list(range(first + native_offset, 144, step))
+    assert (getattr(video, "easy_media_reference_fps", None) is not None) == sampled
+
+
+def test_reference_sampling_shortens_a_five_second_clip_for_each_stride():
+    module = _load_basic_module()
+    frames = torch.arange(120.0).reshape(-1, 1, 1, 1).expand(-1, 32, 32, 3)
+    source = _FakeVideo(_VideoComponents(frames, None, Fraction(24)))
+    module._resolve_multitrack_video = lambda *_args: source
+
+    def build(stride):
+        return {
+            "frame_rate": 24, "total_length": 120,
+            "tracks": [
+                {"type": "task", "segments": [
+                    {"start_frame": 0, "end_frame": 120, "content": {"images": []}},
+                ]},
+                {"type": "video", "segments": [
+                    {"start_frame": 0, "end_frame": 120, "content": {
+                        "media_type": "video", "source_type": "input", "file_path": "sample.mp4",
+                        "duration": 5, "reference_fps": 4, "reference_interval": stride,
+                    }},
+                ]},
+            ],
+        }
+
+    # Retained frame count, timeline length in project frames, and the reference
+    # playback rate for each stride over a five second 4 FPS reference.
+    expectations = {
+        1: (20, 120),
+        2: (10, 60),
+        3: (7, 42),
+    }
+    for stride, (retained, timeline_frames) in expectations.items():
+        info = module.MultiTrackEditor.execute(
+            {"resolution": "32 x 32 (1:1)", "resize_method": "stretch"},
+            "MiniMax", json.dumps(build(stride)),
+        ).values[0]
+        video_segment = info["tracks"][1]["segments"][0]
+        assert video_segment["content"]["reference_source_range"] == {"start": 0.0, "end": 5.0}
+        assert video_segment["end_frame"] - video_segment["start_frame"] == timeline_frames
+
+        result = module.MultiTrackTaskOutput.execute(info, task_index=0)
+        references = result.values[6]
+        assert len(references) == 1
+        components = references[0].get_components()
+        assert components.frame_rate == Fraction(4)
+        assert components.images.shape[0] == retained
+        assert getattr(references[0], "easy_media_reference_fps", None) == 4.0
+
+
+def test_reference_file_decode_seeks_and_preserves_source_frame_ordinals(tmp_path):
+    pytest.importorskip("av")
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("FFmpeg is unavailable")
+
+    # Keep the real ComfyUI decoder isolated from this suite's module stubs.
+    subprocess.run([
+        sys.executable, "-c",
+        "import json, runpy, sys; from pathlib import Path; "
+        "sys.path.append(sys.argv[4]); import pytest; "
+        "sys.path[:] = json.loads(sys.argv[1]); "
+        "runpy.run_path(sys.argv[2])['_check_reference_file_decode'](Path(sys.argv[3]))",
+        json.dumps(sys.path), __file__, str(tmp_path), str(Path(pytest.__file__).parents[1]),
+    ], check=True)
+
+
+def _check_reference_file_decode(tmp_path):
+    from comfy_api.latest import InputImpl
+
+    source = tmp_path / "reference.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "nullsrc=s=64x64:r=24:d=8,geq=lum=32+N:cb=128:cr=128",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8",
+        "-c:v", "libx264", "-crf", "0", "-c:a", "aac", str(source),
+    ], check=True)
+    video = _load_video_utils_module(tmp_path)
+    candidate = InputImpl.VideoFromFile(str(source))
+    full = candidate.get_components()
+    base = range(36, 52, 3)
+    fps = Fraction(8)
+
+    window = video.decode_reference_video_window(
+        candidate, str(source), base, fps, Fraction(11, 2),
+    )
+    assert window is not None
+    components, indices = window
+    assert len(components.images) < len(full.images) // 2
+    expected = list(video.vhs_reference_source_indices(base, fps, full.frame_rate, len(full.images)))
+    torch.testing.assert_close(components.images[indices], full.images[expected], rtol=0, atol=0)
+    rate = full.audio["sample_rate"]
+    torch.testing.assert_close(
+        components.audio["waveform"][..., 5 * rate:5 * rate + 256],
+        full.audio["waveform"][..., 5 * rate:5 * rate + 256],
+        rtol=0, atol=0,
+    )
+
+
+def test_reference_preview_selects_the_base_frame_after_skip_and_stride(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        pytest.skip("FFmpeg is unavailable")
+    source = tmp_path / "reference.mp4"
+    subprocess.run([
+        ffmpeg, "-v", "error", "-y",
+        "-f", "lavfi", "-i", "nullsrc=s=64x64:r=24:d=6,geq=lum=32+N:cb=128:cr=128",
+        "-c:v", "libx264", "-crf", "0", str(source),
+    ], check=True)
+    video = _load_video_utils_module(tmp_path)
+    video.folder_paths.get_temp_directory = lambda: str(tmp_path)
+    decoded = subprocess.run([
+        ffmpeg, "-v", "error", "-i", str(source), "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+    ], capture_output=True, check=True).stdout
+    frames = torch.frombuffer(bytearray(decoded), dtype=torch.uint8).reshape(-1, 64, 64, 3)
+    assert len(frames) == 144
+    for sample in range(8):
+        base_frame = 2 + sample * 3
+        expected_image = Image.open(stdlib_io.BytesIO(
+            video.decode_multitrack_preview_frame(source, sample, 4 / 3, reference_base=(4, base_frame))
+        )).convert("RGB")
+        expected = torch.frombuffer(bytearray(expected_image.tobytes()), dtype=torch.uint8).reshape(64, 64, 3)
+        assert (frames[base_frame * 6 + 1].float() - expected.float()).abs().mean() < 2
 
 
 def test_paused_multitrack_preview_seek_matches_full_decode(tmp_path):

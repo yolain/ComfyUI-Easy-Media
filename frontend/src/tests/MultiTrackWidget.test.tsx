@@ -86,6 +86,22 @@ vi.mock('@/components/widgets/multitrack/PreviewArea', () => ({
           {selectedSegment.segment.content.user_prompt ?? ''}
         </div>
       ) : null}
+      {selectedSegment?.trackType === 'video' ? (
+        <>
+          <button
+            type="button"
+            onClick={() => onSelectedSegmentContentChange({ reference_interval: 3 })}
+          >
+            set reference interval 3
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectedSegmentContentChange({ reference_interval: 1 })}
+          >
+            set reference interval 1
+          </button>
+        </>
+      ) : null}
       {!selectedSegment ? (
         <button
           type="button"
@@ -545,6 +561,62 @@ function resizableNode(initialHeight: number) {
 describe('MultiTrackWidget', () => {
   beforeEach(() => {
     vi.mocked(loadBrowserVideoMetadata).mockResolvedValue({ duration: 1, width: 1920, height: 1080 })
+  })
+
+  it('shortens a MiniMax reference clip when the sampling stride changes', async () => {
+    const data = createDefaultTrackData()
+    data.total_length = 120
+    data.tracks[0].segments = [{
+      id: 'task-ref',
+      start_frame: 0,
+      end_frame: 120,
+      color: data.tracks[0].color,
+      content: { media_type: 'none', images: [] },
+    }]
+    data.tracks[1].segments = [{
+      id: 'video-ref',
+      start_frame: 0,
+      end_frame: 120,
+      color: data.tracks[1].color,
+      content: {
+        media_type: 'video',
+        source_type: 'input',
+        file_path: 'clips/shot.mp4',
+        file_name: 'shot.mp4',
+        duration: 5,
+        reference_fps: 4,
+      },
+    }]
+    const onChange = vi.fn()
+    const node = { widgets: [{ name: 'format', value: 'MiniMax' }] }
+    const { rerender } = render(
+      <MultiTrackWidget {...widgetProps()} value={data} onChange={onChange} node={node as never} />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'select video segment' }))
+    fireEvent.click(screen.getByRole('button', { name: 'set reference interval 3' }))
+    await waitFor(() => expect(onChange).toHaveBeenCalled())
+
+    const sampled = onChange.mock.lastCall?.[0] as TrackData
+    const sampledClip = sampled.tracks[1].segments[0]
+    // 5 seconds at 4 FPS keeps 7 frames, so the clip occupies 42 project frames.
+    expect(sampledClip.content.reference_interval).toBe(3)
+    expect(sampledClip.content.reference_source_range).toEqual({ start: 0, end: 5 })
+    expect(sampledClip.end_frame - sampledClip.start_frame).toBe(42)
+    expect(sampled.tracks[0].segments[0].end_frame).toBe(42)
+    expect(sampled.total_length).toBe(42)
+
+    rerender(
+      <MultiTrackWidget {...widgetProps()} value={sampled} onChange={onChange} node={node as never} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'set reference interval 1' }))
+    await waitFor(() => expect(onChange).toHaveBeenCalled())
+
+    const restored = onChange.mock.lastCall?.[0] as TrackData
+    const restoredClip = restored.tracks[1].segments[0]
+    expect(restoredClip.content.reference_interval).toBeUndefined()
+    expect(restoredClip.content.reference_source_range).toEqual({ start: 0, end: 5 })
+    expect(restoredClip.end_frame - restoredClip.start_frame).toBe(120)
   })
 
   it('fills a requested video gap without moving the following clip', async () => {
