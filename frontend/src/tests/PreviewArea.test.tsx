@@ -115,7 +115,7 @@ function addActiveTaskTrack(data: TrackData): void {
 }
 
 describe('PreviewArea', () => {
-  it('lets unlocked MiniMax reference FPS follow output or override it down to 1', () => {
+  it('lets unlocked MiniMax clip FPS follow output or override it down to 1', () => {
     const { data, selectedSegment } = trackData()
     const onSelectedSegmentContentChange = vi.fn()
     const props = {
@@ -127,7 +127,7 @@ describe('PreviewArea', () => {
     const { rerender } = render(<PreviewArea {...props} data={data} />)
     fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
     expect(screen.getByRole('slider', { name: 'Output FPS' })).toBeTruthy()
-    const reference = screen.getByRole('spinbutton', { name: 'Reference FPS' }) as HTMLInputElement
+    const reference = screen.getByRole('spinbutton', { name: 'Clip FPS' }) as HTMLInputElement
     expect(reference.value).toBe('24')
     const interval = screen.getByRole('spinbutton', { name: 'Select every Nth frame' }) as HTMLInputElement
     expect(interval.value).toBe('1')
@@ -149,7 +149,7 @@ describe('PreviewArea', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Follow output FPS' }))
     expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: undefined })
     rerender(<PreviewArea {...overrideProps} data={{ ...data, tracks: [{ ...track, audio_locked: true }] }} />)
-    expect(screen.queryByRole('spinbutton', { name: 'Reference FPS' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: 'Clip FPS' })).toBeNull()
     expect(screen.queryByRole('spinbutton', { name: 'Select every Nth frame' })).toBeNull()
   })
 
