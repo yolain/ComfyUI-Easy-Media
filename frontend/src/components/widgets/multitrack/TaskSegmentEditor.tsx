@@ -802,6 +802,7 @@ export function TaskSegmentEditor({
             <div
               ref={imageDropZoneRef}
               data-testid="task-image-drop-zone"
+              data-multitrack-guide-target="image-area"
               aria-label={t('multitrack.taskImageDropZone')}
               className={cn(
                 'task-image-drop-zone flex h-full min-h-0 w-full items-center justify-center rounded-md border border-dashed transition-colors',
@@ -1051,6 +1052,7 @@ export function TaskSegmentEditor({
                     promptTab === 'user' ? 'bg-background text-primary hover:bg-background/90 hover:text-primary' : 'text-muted-foreground',
                   )}
                   onClick={() => setPromptTab('user')}
+                  data-multitrack-guide-target="user-prompt"
                 >
                   {t('multitrack.userPrompt')}
                 </Button>
@@ -1120,7 +1122,7 @@ export function TaskSegmentEditor({
           )}
           {editMode === 'combined' ? (
             <div className="flex min-h-0 flex-1 flex-col gap-1 p-2">
-              <div className="relative h-full min-h-0 flex-1 overflow-hidden rounded-md bg-card">
+              <div data-multitrack-guide-target="user-prompt" className="relative h-full min-h-0 flex-1 overflow-hidden rounded-md bg-card">
                 <PromptContentEditor
                   ariaLabel={t('multitrack.prompt')}
                   placeholder={promptPlaceholder}
@@ -1174,7 +1176,7 @@ export function TaskSegmentEditor({
       <div className="relative flex shrink-0 items-center justify-between border-t border-dashed border-border p-2">
         <Tabs value={editMode} onValueChange={(value) => setEditMode(value as EditMode)} className={showEditModeToggle ? undefined : 'hidden'}>
           <TabsList className="h-8 bg-card">
-            <TabsTrigger value="individual" className="text-[10px]">{t('multitrack.individualEdit')}</TabsTrigger>
+            <TabsTrigger value="individual" className="text-[10px]" data-multitrack-guide-target={editMode === 'combined' ? 'individual-mode' : undefined}>{t('multitrack.individualEdit')}</TabsTrigger>
             <TabsTrigger value="combined" className="text-[10px]">{t('multitrack.combinedEdit')}</TabsTrigger>
           </TabsList>
         </Tabs>
@@ -1233,7 +1235,7 @@ export function TaskSegmentEditor({
               <TooltipProvider delayDuration={300}>
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <SelectTrigger aria-label={t('multitrack.continuityMode')} className="h-8 w-28 bg-card text-[10px]">
+                    <SelectTrigger data-multitrack-guide-target="continuity-mode" aria-label={t('multitrack.continuityMode')} className="h-8 w-28 bg-card text-[10px]">
                       <SelectValue placeholder={t('multitrack.continuityMode')} />
                     </SelectTrigger>
                   </TooltipTrigger>
@@ -1282,7 +1284,7 @@ export function TaskSegmentEditor({
             <TooltipProvider delayDuration={300}>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <SelectTrigger aria-label={t('multitrack.taskMode')} className="h-8 w-24 bg-card text-[10px]">
+                  <SelectTrigger data-multitrack-guide-target="generation-type" aria-label={t('multitrack.taskMode')} className="h-8 w-24 bg-card text-[10px]">
                     <SelectValue />
                   </SelectTrigger>
                 </TooltipTrigger>

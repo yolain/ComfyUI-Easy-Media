@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { GalleryHorizontalEnd, Magnet, Maximize2, Minimize2, Redo2, Trash2, Undo2, ZoomOut } from 'lucide-react'
+import { BookOpen, GalleryHorizontalEnd, Magnet, Maximize2, Minimize2, Redo2, Trash2, Undo2, ZoomOut } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { SplitCenterIcon, SplitLeftDotsIcon, SplitRightDotsIcon, TaskMarkerIcon } from '@/components/ui/custom-lucide-icon'
 import { Slider } from '@/components/ui/slider'
@@ -25,6 +25,8 @@ interface MultiTrackToolbarProps {
   canAddTaskMarker: boolean
   onAddTaskMarker: () => void
   onTaskOverviewChange: (enabled: boolean) => void
+  onOpenGuide?: () => void
+  guideOpen?: boolean
   onToggleTimeline: () => void
   canDelete: boolean
   onDeleteSelected: () => void
@@ -55,6 +57,8 @@ export function MultiTrackToolbar({
   canAddTaskMarker,
   onAddTaskMarker,
   onTaskOverviewChange,
+  onOpenGuide,
+  guideOpen,
   onToggleTimeline,
   canDelete,
   onDeleteSelected,
@@ -241,6 +245,24 @@ export function MultiTrackToolbar({
       </div>
 
       <div className="ml-auto flex h-6 max-h-6 min-h-6 items-center gap-0.5 overflow-hidden">
+        {renderTooltip(t('multitrackGuide.title'), (
+          <Button
+            type="button"
+            variant={guideOpen ? 'outline' : 'ghost'}
+            size="icon"
+            className={`${TOOLBAR_ICON_BUTTON_CLASS} text-muted-foreground`}
+            data-multitrack-guide-trigger=""
+            data-multitrack-guide-target="guide"
+            aria-label={t('multitrackGuide.title')}
+            aria-expanded={guideOpen ?? false}
+            onClick={(event) => {
+              event.stopPropagation()
+              onOpenGuide?.()
+            }}
+          >
+            <BookOpen className={TOOLBAR_ICON_CLASS} />
+          </Button>
+        ))}
         {renderTooltip(t('multitrack.taskOverview'), (
           <Button
             type="button"
@@ -280,6 +302,7 @@ export function MultiTrackToolbar({
             size="icon"
             className={`${TOOLBAR_ICON_BUTTON_CLASS} text-muted-foreground cursor-pointer`}
             aria-label={timelineCollapsed ? t('multitrack.showTimeline') : t('multitrack.hideTimeline')}
+            data-multitrack-guide-target={timelineCollapsed ? 'show-timeline' : undefined}
             onClick={(event) => {
               event.stopPropagation()
               onToggleTimeline()

@@ -182,6 +182,7 @@ export function AudioTrack({
                 totalLength={totalLength}
                 width={width}
                 ariaLabel={t('multitrack.addAudioSegment')}
+                data-multitrack-guide-target="add-audio"
               />
             </PopoverTrigger>
             <PopoverContent className="w-auto p-0" align="center">
@@ -215,6 +216,7 @@ export function AudioTrack({
                 size="icon"
                 className="h-5 w-5 cursor-pointer"
                 aria-label={t('multitrack.addAudioSegment')}
+                data-multitrack-guide-target="add-audio"
               >
                 <Plus className="h-2.5 w-2.5" />
               </Button>
