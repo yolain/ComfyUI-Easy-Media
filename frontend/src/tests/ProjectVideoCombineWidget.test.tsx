@@ -3,11 +3,13 @@ import { useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProjectVideoCombineWidget } from '@/components/widgets/ProjectVideoCombineWidget'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
+import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 import type { ProjectData } from '@/types/project'
 
 vi.mock('@/hooks/use-canvas-scale', () => ({ useCanvasScale: () => 1 }))
 vi.mock('@/hooks/use-element-width', () => ({ useElementWidth: () => 480 }))
 vi.mock('@/components/widgets/mediaSelector/MediaSelector', () => ({ MediaSelector: () => null }))
+vi.mock('@/lib/video-utils', () => ({ loadBrowserVideoMetadata: vi.fn() }))
 
 const projectData: ProjectData = {
   project_name: 'demo',
@@ -95,6 +97,116 @@ beforeEach(() => {
 })
 
 describe('ProjectVideoCombineWidget', () => {
+  it('accepts typed addresses in the node while the saved playlist loads', async () => {
+    const { props, api } = widgetProps()
+    let finishLoad!: (response: Response) => void
+    api.fetchApi.mockImplementation((_url: string, options?: RequestInit) => {
+      if (options?.method === 'PUT') return Promise.resolve(Response.json(JSON.parse(String(options.body))))
+      return new Promise<Response>((resolve) => { finishLoad = resolve })
+    })
+    vi.mocked(loadBrowserVideoMetadata).mockResolvedValue({ duration: 2, width: 320, height: 180 })
+    const { container } = render(<ProjectVideoCombineWidget {...props} />)
+    const trigger = screen.getByRole('button', { name: 'Configure demo videos' })
+    fireEvent.click(trigger)
+
+    const panel = within(container).getByRole('region', { name: 'Configure demo videos' })
+    const addressInput = within(panel).getByRole<HTMLTextAreaElement>('textbox', { name: 'Demo video addresses' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.change(addressInput, { target: { value: 'input/intro.mp4\nhttps://example.test/outro.webm' } })
+
+    await act(async () => finishLoad(Response.json({ clips: [] })))
+    expect(addressInput.value).toBe('input/intro.mp4\nhttps://example.test/outro.webm')
+    fireEvent.click(within(panel).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'))
+    expect(api.fetchApi).toHaveBeenCalledWith('/easy-media/project/demo?project_name=demo', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ clips: [
+        { url: '/view?filename=intro.mp4&type=input&subfolder=', duration: 2 },
+        { url: 'https://example.test/outro.webm', duration: 2 },
+      ] }),
+    }))
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it('keeps playing when refreshing returns an unchanged demo playlist', async () => {
+    const data = { ...projectData, clips: [] }
+    const { props, api } = widgetProps({ value: data })
+    const demo = { clips: [{ url: '/intro.mp4', duration: 2 }] }
+    api.fetchApi.mockImplementation(async (url: string) => (
+      Response.json(url.includes('/project/demo?') ? demo : data)
+    ))
+    const { container } = render(<ProjectVideoCombineWidget {...props} />)
+    await screen.findByText('Demo preview')
+    fireEvent.click(screen.getByRole('button', { name: 'Play' }))
+    const video = container.querySelector('video')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh project' }))
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh project' }).disabled).toBe(false))
+    expect(container.querySelector('video')).toBe(video)
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy()
+  })
+
+  it('ignores a demo read that finishes after a newly saved playlist', async () => {
+    const data = { ...projectData, clips: [] }
+    const { props, api } = widgetProps({ value: data })
+    const original = { clips: [{ url: '/original.mp4', duration: 2 }] }
+    let holdReads = false
+    let finishRead: ((response: Response) => void) | undefined
+    api.fetchApi.mockImplementation(async (url: string, options?: RequestInit) => {
+      if (!url.includes('/project/demo?')) return Response.json(data)
+      if (options?.method === 'PUT') return Response.json(JSON.parse(String(options.body)))
+      if (!holdReads) return Response.json(original)
+      return new Promise<Response>((resolve) => { finishRead = resolve })
+    })
+    vi.mocked(loadBrowserVideoMetadata).mockResolvedValue({ duration: 2, width: 320, height: 180 })
+    const { container } = render(<ProjectVideoCombineWidget {...props} />)
+    await screen.findByText('Demo preview')
+
+    holdReads = true
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh project' }))
+    await waitFor(() => expect(finishRead).toBeDefined())
+    fireEvent.click(screen.getByRole('button', { name: 'Configure demo videos' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Demo video addresses' }), { target: { value: '/new.mp4' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(container.querySelector('video')?.getAttribute('src')).toBe('/new.mp4'))
+    await act(async () => finishRead!(Response.json(original)))
+    expect(container.querySelector('video')?.getAttribute('src')).toBe('/new.mp4')
+  })
+
+  it('plays demo clips in timeline order and switches to generated clips when available', async () => {
+    const { props, api } = widgetProps({ value: { ...projectData, clips: [] } })
+    const clips = [
+      { url: '/examples/intro.mp4', duration: 2 },
+      { url: 'https://example.test/outro.webm', duration: 3 },
+    ]
+    api.fetchApi.mockImplementation(async (url: string) => ({
+      ok: true,
+      json: async () => url.startsWith('/easy-media/project/demo?')
+        ? { clips }
+        : { ...projectData, clips: [] },
+    }))
+    const { container, rerender } = render(<ProjectVideoCombineWidget {...props} />)
+
+    expect(await screen.findByText('Demo preview')).toBeTruthy()
+    expect((screen.getByRole('button', { name: 'Combine' }) as HTMLButtonElement).disabled).toBe(true)
+    const first = container.querySelector('video')!
+    expect(first.getAttribute('src')).toBe(clips[0].url)
+    fireEvent.click(screen.getByRole('button', { name: 'Play' }))
+    expect(first.play).toHaveBeenCalled()
+    fireEvent.ended(first)
+    const second = container.querySelector('video')!
+    expect(second.getAttribute('src')).toBe(clips[1].url)
+    expect(screen.getByRole('button', { name: 'Demo 2' }).getAttribute('aria-pressed')).toBe('true')
+    fireEvent.click(screen.getByRole('button', { name: 'Demo 1' }))
+    expect(container.querySelector('video')?.getAttribute('src')).toBe(clips[0].url)
+    expect(props.onChange).not.toHaveBeenCalledWith(expect.objectContaining({ clips }))
+
+    rerender(<ProjectVideoCombineWidget {...props} value={projectData} />)
+    expect(screen.queryByText('Demo preview')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Demo 1' })).toBeNull()
+    expect(container.querySelector('video')?.getAttribute('src')).toContain('video_0_1.mp4')
+  })
+
   it('searches a long project list and selects a matching project', async () => {
     const { props, api } = widgetProps()
     const names = Array.from({ length: 80 }, (_, index) => `project-${index}`)

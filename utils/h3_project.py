@@ -1205,9 +1205,15 @@ def select_h3_project_video(
     return _h3_project_data(project_name, project_dir, manifest)
 
 
-def load_h3_project_data(project_name: Any) -> dict[str, Any]:
+def load_h3_project_data(project_name: Any, *, allow_empty: bool = False) -> dict[str, Any]:
     """Build the compact editor payload for the active H3 project generations."""
-    project_dir, manifest = _load_h3_manifest(project_name)
+    try:
+        project_dir, manifest = _load_h3_manifest(project_name)
+    except FileNotFoundError:
+        project_dir = h3_project_directory(project_name)
+        if not allow_empty or not project_dir.is_dir():
+            raise
+        manifest = {}
     return _h3_project_data(project_name, project_dir, manifest)
 
 

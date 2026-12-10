@@ -38,6 +38,7 @@ import folder_paths
 from .utils.prompt_builder import get_system_prompt_options
 from .utils.refmods import list_refmods, refmod_thumbnail
 from .utils.llm_api import load_api_key_from_config
+from .utils.project_demo import load_project_demo, save_project_demo
 from .utils.h3_project import (
     delete_h3_project,
     delete_h3_project_video,
@@ -92,7 +93,7 @@ register_workflow_routes(
 async def handle_h3_project(request: web.Request) -> web.Response:
     project_name = request.rel_url.query.get("project_name", "")
     try:
-        return web.json_response(load_h3_project_data(project_name))
+        return web.json_response(load_h3_project_data(project_name, allow_empty=True))
     except (FileNotFoundError, TypeError, ValueError) as error:
         return web.json_response({"error": str(error)}, status=404)
     except Exception as error:
@@ -119,6 +120,29 @@ async def handle_h3_projects(_request: web.Request) -> web.Response:
     except Exception as error:
         traceback.print_exc()
         return web.json_response({"error": f"Failed to list H3 projects: {error}"}, status=500)
+
+
+@PromptServer.instance.routes.get("/easy-media/project/demo")
+async def handle_get_project_demo(request: web.Request) -> web.Response:
+    project_name = request.rel_url.query.get("project_name", "")
+    try:
+        return web.json_response({"clips": load_project_demo(project_name)})
+    except (OSError, ValueError) as error:
+        return web.json_response({"error": str(error)}, status=500)
+
+
+@PromptServer.instance.routes.put("/easy-media/project/demo")
+async def handle_put_project_demo(request: web.Request) -> web.Response:
+    project_name = request.rel_url.query.get("project_name", "")
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Request must contain a JSON object")
+        return web.json_response({"clips": save_project_demo(project_name, payload.get("clips"))})
+    except (TypeError, ValueError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except OSError as error:
+        return web.json_response({"error": str(error)}, status=500)
 
 
 @PromptServer.instance.routes.delete("/easy-media/project")

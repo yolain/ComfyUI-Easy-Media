@@ -619,5 +619,20 @@
     "addVideoFirst": "添加视频片段后，即可看到锁定按钮。",
     "addAudioFirst": "添加音频片段后，即可看到锁定按钮。",
     "minimaxLock": "将项目格式切换到 MiniMax，即可显示轨道锁定按钮。"
+  },
+  "projectDemo": {
+    "configure": "配置演示视频",
+    "preview": "演示预览",
+    "clip": "演示 {n}",
+    "addresses": "演示视频地址",
+    "browse": "浏览 ComfyUI 视频",
+    "addressHint": "项目：{project}。按播放顺序每行填写一个视频直链。支持站内 /path、ComfyUI 的 input/path 或 output/path，以及 HTTP(S) 视频地址。清空列表即可移除演示。",
+    "invalidAddress": "第 {n} 个视频的地址格式不受支持。",
+    "invalidVideo": "无法在浏览器中读取第 {n} 个视频的画面和时长。",
+    "playFailed": "无法播放此演示视频。",
+    "saveFailed": "无法保存演示视频。",
+    "loadFailed": "无法加载演示视频。",
+    "loading": "正在加载演示视频…",
+    "saving": "正在检查并保存…"
   }
 }

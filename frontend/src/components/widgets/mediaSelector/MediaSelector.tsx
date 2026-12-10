@@ -25,6 +25,7 @@ import { cn } from '@/lib/utils'
 import { useT } from '@/lib/i18n'
 import { $error } from '@/lib/comfy-api'
 import { uploadInputMediaFile } from '@/lib/media-upload'
+import { MULTIPLE_MEDIA_SEPARATOR } from '@/lib/task-image-utils'
 import { taskModName } from '@/lib/task-mod-utils'
 import { useDelayedIntersection } from '@/hooks/use-delayed-intersection'
 import type { SlotItem } from '@/lib/timeline-utils'
@@ -59,7 +60,6 @@ interface MediaSelectorSession {
 
 const mediaSelectorSessions = new Map<MediaType, MediaSelectorSession>()
 
-const MULTIPLE_MEDIA_SEPARATOR = '|MULTIPLE|'
 const MEDIA_REFRESH_COOLDOWN_MS = 2_000
 
 interface MediaSelectorChangeEvent {
@@ -80,6 +80,8 @@ export interface MediaSelectorProps {
   historySource?: 'outputs' | 'combined'
   /** Only render the history tab. Used by watch-output-history flows. */
   historyOnly?: boolean
+  /** Limit selection to files in ComfyUI's input and output folders. */
+  comfyFoldersOnly?: boolean
   /** Enables the image-only batch selection toolbar. */
   allowMultipleSelection?: boolean
   /** Maximum number of files that can be returned in one batch. */
@@ -717,19 +719,20 @@ export function MediaSelector({
   slotItems = [],
   historySource = 'outputs',
   historyOnly = false,
+  comfyFoldersOnly = false,
   allowMultipleSelection = false,
   maxSelectionCount = 9,
 }: Readonly<MediaSelectorProps>) {
   const t = useT()
   const isMod = mediaType === 'mod'
-  const preferredTab = isMod ? 'checkpoints' : defaultTab
-  const showSlotTab = mediaType === 'image' || mediaType === 'audio' || mediaType === 'video'
+  const preferredTab = isMod ? 'checkpoints' : comfyFoldersOnly && defaultTab !== 'outputs' ? 'inputs' : defaultTab
+  const showSlotTab = !comfyFoldersOnly && (mediaType === 'image' || mediaType === 'audio' || mediaType === 'video')
   const initialSession = mediaSelectorSessions.get(mediaType)
   const initialSubfolders = value && ['inputs', 'outputs', 'local', 'checkpoints'].includes(preferredTab)
     ? { ...initialSession?.subfolders, [preferredTab]: getSelectedMediaParent(value) }
     : initialSession?.subfolders ?? {}
   const [activeTab, setActiveTab] = useState<MediaTab>(
-    isMod ? 'checkpoints' : historyOnly ? 'history' : value ? defaultTab : initialSession?.activeTab ?? defaultTab,
+    isMod ? 'checkpoints' : historyOnly ? 'history' : value || comfyFoldersOnly ? preferredTab : initialSession?.activeTab ?? preferredTab,
   )
   const [subfolders, setSubfolders] = useState<Partial<Record<BrowsableMediaTab, string>>>(
     initialSubfolders,
@@ -756,16 +759,16 @@ export function MediaSelector({
     : value
   const selectedValues = getSelectedMediaValues(effectiveValue)
 
-  const previousDefaultTabRef = useRef(defaultTab)
+  const previousDefaultTabRef = useRef(preferredTab)
 
   // Sync defaultTab when it changes after mount (e.g. a mounted selector targets another segment).
   useEffect(() => {
     if (historyOnly || isMod) return
-    if (previousDefaultTabRef.current === defaultTab) return
-    previousDefaultTabRef.current = defaultTab
-    setActiveTab(defaultTab)
+    if (previousDefaultTabRef.current === preferredTab) return
+    previousDefaultTabRef.current = preferredTab
+    setActiveTab(preferredTab)
     setSearchQuery('')
-  }, [defaultTab, historyOnly, isMod])
+  }, [preferredTab, historyOnly, isMod])
 
   useEffect(() => () => {
     if (refreshCooldownTimerRef.current !== null) {
@@ -774,7 +777,7 @@ export function MediaSelector({
   }, [])
 
   function rememberSession(nextTab: MediaTab, nextSubfolders = subfolders) {
-    mediaSelectorSessions.set(mediaType, { activeTab: nextTab, subfolders: nextSubfolders })
+    if (!comfyFoldersOnly) mediaSelectorSessions.set(mediaType, { activeTab: nextTab, subfolders: nextSubfolders })
   }
 
   function handleTabChange(nextTab: MediaTab) {
@@ -1001,15 +1004,16 @@ export function MediaSelector({
               <TabsTrigger value="outputs" className="flex-1 h-full text-[11px] px-1">
                 {t('mediaSelector.tabOutputs')}
               </TabsTrigger>
-              <TabsTrigger value="history" className="flex-1 h-full text-[11px] px-1">
-                {t('mediaSelector.tabHistory')}
-              </TabsTrigger>
-              {/* <TabsTrigger value="local" className="flex-1 h-full text-[11px] px-1">
-                {t('mediaSelector.tabLocal')}
-              </TabsTrigger> */}
-              <TabsTrigger value="url" className="flex-1 h-full text-[11px] px-1">
-                {t('mediaSelector.tabUrl')}
-              </TabsTrigger>
+              {!comfyFoldersOnly && (
+                <>
+                  <TabsTrigger value="history" className="flex-1 h-full text-[11px] px-1">
+                    {t('mediaSelector.tabHistory')}
+                  </TabsTrigger>
+                  <TabsTrigger value="url" className="flex-1 h-full text-[11px] px-1">
+                    {t('mediaSelector.tabUrl')}
+                  </TabsTrigger>
+                </>
+              )}
               {showSlotTab && (
                 <TabsTrigger value="slot" className="flex-1 h-full text-[11px] px-1">
                   {t('mediaSelector.tabSlot')}
