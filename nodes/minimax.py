@@ -2877,7 +2877,7 @@ class EasyH3ProjectArtifact(io.ComfyNode):
             if isinstance(task_segment, dict):
                 task_mode = str(task_segment.get("task_mode", "default"))
                 generation_manifest["task_mode"] = task_mode
-                for field in ("source_task_index", "window_members"):
+                for field in ("source_task_index", "window_members", "window_settings"):
                     if field in task_segment:
                         generation_manifest[field] = task_segment[field]
         if target_context_latent_low is not None:

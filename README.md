@@ -101,6 +101,8 @@ The first segment starts in Shot mode. Set subsequent segments individually or s
 
 To create a Context Window group, select consecutive tasks and choose **Context Window**. The first selected task starts the group, and all selected tasks except the last must have the same duration. The editor labels a group as `1`, `1-2`, `1-3`, and the project runs it as segment `1`. If you split a saved group and queue a later segment, the project tells you which segment to regenerate from. Context Window supports Single and Dual sampling and requires a ComfyUI build with `MiniMaxH3ContextWindows`.
 
+The controls below the prompt apply to the entire window group. **Motion continuation** defaults to 70% of the active sampling steps. Set it to 0% to sample the overlapping windows jointly from the start. **Context overlap** defaults to 39 frames and follows H3's 5, 22, 39, 56… frame grid. ComfyUI limits the effective overlap for short windows.
+
 #### 2. MultiTrack Project: Encoding, Sampling, and Segment Loops
 
 Connect the editor's `TRACKS_INFO` to `tracks_info`, then connect a `model_loader` containing the H3 model, CLIP, video VAE, and audio VAE. The node automatically expands the tasks in sequence, so no manual segment-index loop is needed:

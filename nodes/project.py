@@ -16,6 +16,8 @@ from ..utils import instrument_node_timing, log_node_info
 from ..utils.h3_first_pass_cache import h3_first_pass_cache_key, load_h3_first_pass, save_h3_first_pass
 from ..utils.h3_presets import get_h3_preset_keys, load_h3_presets, select_h3_preset
 from ..utils.h3_project import (
+    H3_CONTEXT_WINDOW_DEFAULT_CONTINUATION,
+    H3_CONTEXT_WINDOW_DEFAULT_OVERLAP,
     H3_CONTEXT_WINDOW_MODE,
     clear_h3_project_segments_from,
     compact_h3_task_segments,
@@ -944,23 +946,33 @@ class EasyH3ProjectContextWindows(io.ComfyNode):
             category="EasyUse/Minimax/dev",
             is_dev_only=True,
             enable_expand=True,
-            inputs=[io.Model.Input("model"), io.Sigmas.Input("sigmas"), io.Int.Input("context_length", min=22)],
+            inputs=[
+                io.Model.Input("model"),
+                io.Sigmas.Input("sigmas"),
+                io.Int.Input("context_length", min=22),
+                io.Int.Input("continuation_percent", default=H3_CONTEXT_WINDOW_DEFAULT_CONTINUATION, min=0, max=100, optional=True),
+                io.Int.Input("context_overlap", default=H3_CONTEXT_WINDOW_DEFAULT_OVERLAP, min=5, step=17, optional=True),
+            ],
             outputs=[io.Model.Output()],
         )
 
     @classmethod
-    def execute(cls, model: Any, sigmas: Any, context_length: int) -> io.NodeOutput:
+    def execute(
+        cls, model: Any, sigmas: Any, context_length: int,
+        continuation_percent: int = H3_CONTEXT_WINDOW_DEFAULT_CONTINUATION,
+        context_overlap: int = H3_CONTEXT_WINDOW_DEFAULT_OVERLAP,
+    ) -> io.NodeOutput:
         graph = GraphBuilder()
         steps = max(0, len(sigmas) - 1)
         patch = graph.node(
             "MiniMaxH3ContextWindows",
             model=model,
             context_length=context_length,
-            context_overlap=22 if context_length <= 124 else 39,
+            context_overlap=context_overlap,
             fuse_method="pyramid",
             freenoise=False,
             split_conds_to_windows=True,
-            sequential_steps=(7 * steps + 5) // 10,
+            sequential_steps=(continuation_percent * steps + 50) // 100,
             carry_frames=5,
         )
         return io.NodeOutput(patch.out(0), expand=graph.finalize())
@@ -1454,8 +1466,9 @@ class EasyMultiTrackProject(io.ComfyNode):
                 "No H3 task segments are available from segment_start_number."
             )
         output_directory = folder_paths.get_output_directory()
+        task_layout = compact_h3_task_segments(output_info)
         checkpoint_layout_matches = validate_h3_window_restart(
-            safe_project_name, compact_h3_task_segments(output_info), segment_start_index, output_directory,
+            safe_project_name, task_layout, segment_start_index, output_directory,
         )
         if first_pass_only and has_second_pass:
             selected_entries = selected_entries[:1]
@@ -1544,6 +1557,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     first_selected_index in window_lengths
                     or (first_selected_index > 0 and first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES)
                 ),
+                window_settings=task_layout[first_selected_index].get("window_settings"),
             ):
                 resume_task_index = first_selected_index
                 log_node_info(
@@ -2143,6 +2157,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     "easy h3ProjectContextWindows", id=f"first_pass_context_windows_{task_index}",
                     model=first_pass_sampling_model, sigmas=first_pass_sigmas,
                     context_length=window_lengths[task_index],
+                    **task_layout[task_index]["window_settings"],
                 ).out(0)
 
             report_segment_step(0.28)
@@ -2369,6 +2384,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                         "easy h3ProjectContextWindows", id=f"second_pass_context_windows_{task_index}",
                         model=second_pass_sampling_model, sigmas=segment_second_pass_sigmas,
                         context_length=window_lengths[task_index],
+                        **task_layout[task_index]["window_settings"],
                     ).out(0)
 
                 report_segment_step(0.62)

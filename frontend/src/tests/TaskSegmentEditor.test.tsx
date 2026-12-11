@@ -280,6 +280,42 @@ describe('TaskSegmentEditor', () => {
     }
   })
 
+  it('edits the group settings on the starting task from a window child', () => {
+    const data = createDefaultTrackData()
+    const root = { ...taskSegment(), id: 'root', start_frame: 0, end_frame: 124 }
+    const child = { ...secondTaskSegment(), id: 'child', start_frame: 124, end_frame: 248 }
+    child.content.continuity_mode = 'context_window'
+    const unrelated = { ...taskSegment(), id: 'unrelated', start_frame: 248, end_frame: 372 }
+    const segments = [root, child, unrelated]
+    data.tracks[0].segments = segments
+    const onTrackSegmentsContentChange = vi.fn()
+    const props = {
+      format: 'MiniMax',
+      trackSegments: segments,
+      windowTasks: getContextWindowTasks(data),
+      onTrackSegmentsContentChange,
+      onContentChange: vi.fn(),
+    }
+    const { rerender } = render(<TaskSegmentEditor {...props} segment={child} />)
+    const continuation = screen.getByRole('spinbutton', { name: 'Motion continuation (%)' })
+    const overlap = screen.getByRole('spinbutton', { name: 'Context overlap (frames)' })
+    expect((continuation as HTMLInputElement).value).toBe('70')
+    expect((overlap as HTMLInputElement).value).toBe('39')
+    fireEvent.change(continuation, { target: { value: '0' } })
+    fireEvent.blur(continuation)
+    expect(onTrackSegmentsContentChange).toHaveBeenLastCalledWith([
+      { segmentId: 'root', patch: { context_window_continuation: 0 } },
+    ])
+    fireEvent.keyDown(overlap, { key: 'ArrowDown' })
+    expect(onTrackSegmentsContentChange).toHaveBeenLastCalledWith([
+      { segmentId: 'root', patch: { context_window_overlap: 22 } },
+    ])
+    expect(props.onContentChange).not.toHaveBeenCalled()
+
+    rerender(<TaskSegmentEditor {...props} segment={unrelated} />)
+    expect(screen.queryByRole('spinbutton', { name: 'Context overlap (frames)' })).toBeNull()
+  })
+
   it('stores the A/B prompt selection, edits B independently, and shows its tooltip on hover', async () => {
     const onContentChange = vi.fn()
     const initialSegment = taskSegment()

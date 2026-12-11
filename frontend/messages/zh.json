@@ -195,6 +195,8 @@
     "applyPromptToAllDescription": "当前片段中非空的用户提示词将覆盖所有任务片段的对应提示词：A 覆盖 A，B 覆盖 B；未填写的提示词不会修改其他片段已有的内容。",
     "applyPromptToAllConfirm": "确认覆盖",
     "taskNumber": "片段 {n}",
+    "contextWindowContinuation": "动作接续 (%)",
+    "contextWindowOverlap": "上下文重叠（帧）",
     "contextWindowUnavailable": "上下文(窗口)需要前一个生成片段和足够的时长。延长已有窗口组时，前两个片段的时长和帧数必须相同。",
     "taskMode": "任务模式",
     "taskModeTooltip": "选择当前片段的视频输出方式。直通模式跳过采样；有参考视频时使用原视频，否则输出黑底视频。",

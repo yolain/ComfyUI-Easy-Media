@@ -813,12 +813,19 @@ def _graph_node(output, class_type):
     )
 
 
-@pytest.mark.parametrize(("length", "steps", "overlap", "sequential"), [(124, 6, 22, 4), (141, 10, 39, 7)])
-def test_h3_project_context_windows_use_the_effective_sigma_schedule(monkeypatch, length, steps, overlap, sequential):
+@pytest.mark.parametrize(("length", "steps", "settings", "overlap", "sequential"), [
+    (90, 6, {}, 39, 4),
+    (141, 10, {}, 39, 7),
+    (90, 9, {"continuation_percent": 0, "context_overlap": 5}, 5, 0),
+    (90, 9, {"continuation_percent": 50, "context_overlap": 22}, 22, 5),
+])
+def test_h3_project_context_windows_use_the_effective_sigma_schedule(
+    monkeypatch, length, steps, settings, overlap, sequential,
+):
     module = _load_minimax_node(monkeypatch)
     model = _MiniMaxH3Model()
     result = module._project_module.EasyH3ProjectContextWindows.execute(
-        model, torch.linspace(1, 0, steps + 1), length,
+        model, torch.linspace(1, 0, steps + 1), length, **settings,
     )
     assert _graph_node(result, "MiniMaxH3ContextWindows")["inputs"] == {
         "model": model, "context_length": length, "context_overlap": overlap,
@@ -851,12 +858,17 @@ def test_h3_project_context_window_groups_use_one_batch_and_both_passes(monkeypa
         ),
         [124, 124, 124, 124], ["shot", "context_window", "context_window", "shot"],
     )
+    segments = inputs["tracks_info"][0]["tracks"][0]["segments"]
+    segments[0]["content"].update(context_window_continuation=0, context_window_overlap=22)
+    segments[1]["content"].update(context_window_continuation=100, context_window_overlap=5)
     result = module.EasyMultiTrackProject.execute(**inputs)
     nodes = list(result.expand.values())
     patches = [node["inputs"] for node in nodes if node["class_type"] == "easy h3ProjectContextWindows"]
     assert len(patches) == 2
     assert {patch["context_length"] for patch in patches} == {124}
     assert {patch["sigmas"][1] for patch in patches} == {10, 12}
+    assert {patch["continuation_percent"] for patch in patches} == {0}
+    assert {patch["context_overlap"] for patch in patches} == {22}
     assert [node["inputs"]["task_index"] for node in nodes if node["class_type"] == "easy multiTrackTaskOutput"] == [0, 1, 2]
     assert len([node for node in nodes if node["class_type"] == "ConditioningCombine"]) == 4
     assert len([node for node in nodes if node["class_type"] in {"SamplerCustomAdvanced", "easy h3SamplingPreviewSampler"}]) == 2

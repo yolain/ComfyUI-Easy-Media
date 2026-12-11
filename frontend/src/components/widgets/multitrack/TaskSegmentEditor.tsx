@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { NumberInput } from '@/components/ui/number-input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import {
@@ -271,6 +272,12 @@ export function TaskSegmentEditor({
   const hasSelectedContinuityTargets = selectedSegments?.some((item) => item.id !== firstTaskSegmentId) === true
   const isBulkEdit = selectedSegments != null && selectedSegments.length > 1 && onTrackSegmentsContentChange != null
   const singleWindowEntries = windowTasks.filter((task) => task.id === segment.id)
+  const windowGroupNumber = singleWindowEntries[0]?.segmentNumber
+  const windowGroup = windowTasks.filter((task) => task.segmentNumber === windowGroupNumber)
+  const windowRoot = windowGroup.length > 1
+    && singleWindowEntries.every((task) => task.segmentNumber === windowGroupNumber)
+    ? editableSegments.find((item) => item.id === windowGroup[0].id)
+    : undefined
   const canJoinWindow = isBulkEdit
     ? windowSelectionUpdates != null
     : singleWindowEntries.length > 0 && singleWindowEntries.every((task) => task.canJoin)
@@ -1166,6 +1173,43 @@ export function TaskSegmentEditor({
                   onChange={handleSystemPromptChange}
                 />
               </div>
+            </div>
+          )}
+          {windowRoot && (windowRoot.id === segment.id || onTrackSegmentsContentChange) && (
+            <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-t border-border px-3 py-2">
+              {([
+                {
+                  field: 'context_window_continuation',
+                  label: t('multitrack.contextWindowContinuation'),
+                  value: windowRoot.content.context_window_continuation ?? 70,
+                  min: 0, max: 100, step: 1,
+                },
+                {
+                  field: 'context_window_overlap',
+                  label: t('multitrack.contextWindowOverlap'),
+                  value: windowRoot.content.context_window_overlap ?? 39,
+                  min: 5, step: 17,
+                },
+              ] as const).map(({ field, label, value, min, step, ...limits }) => (
+                <div key={field} className="flex items-center gap-2">
+                  <span className="text-xs text-muted-foreground">{label}</span>
+                  <NumberInput
+                    key={windowRoot.id}
+                    aria-label={label}
+                    className="w-24"
+                    value={value}
+                    min={min}
+                    step={step}
+                    {...limits}
+                    commitOnBlur
+                    onChange={(next) => {
+                      const patch = { [field]: min + Math.round((next - min) / step) * step }
+                      if (windowRoot.id === segment.id) onContentChange(patch)
+                      else onTrackSegmentsContentChange?.([{ segmentId: windowRoot.id, patch }])
+                    }}
+                  />
+                </div>
+              ))}
             </div>
           )}
           </div>
