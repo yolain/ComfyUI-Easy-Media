@@ -15,7 +15,7 @@ import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, translate } from '@/lib/i18n'
 import { addMediaRevision, mediaContentToViewUrl } from '@/lib/media-url'
 import { formatMultiTrackTime } from '@/lib/multitrack-utils'
-import { requestProjectDemo, type ProjectDemoClip } from '@/lib/project-demo'
+import { projectDemoMediaUrl, requestProjectDemo, type ProjectDemoClip } from '@/lib/project-demo'
 import { cn } from '@/lib/utils'
 import { CompareVideo } from '@/components/widgets/compareVideoWidget'
 import { MultiTrackRuler, MULTITRACK_LEFT_GUTTER, MULTITRACK_RIGHT_RESERVE } from './multitrack/MultiTrackRuler'
@@ -233,7 +233,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   const [playbackNonce, setPlaybackNonce] = useState(0)
   const [previewPauseNonce, setPreviewPauseNonce] = useState(0)
   const [demoConfigProject, setDemoConfigProject] = useState<string | null>(null)
-  const [demoConfig, setDemoConfig] = useState<{ project: string; clips: ProjectDemoClip[] } | null>(null)
+  const [demoConfig, setDemoConfig] = useState<{ project: string; clips: ProjectDemoClip[]; revision?: number } | null>(null)
   const [demoLoadError, setDemoLoadError] = useState<string | null>(null)
   const [demoRevision, setDemoRevision] = useState(0)
   const demoPanelId = useId()
@@ -270,6 +270,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     data.clips.length === 0 && demoConfigIsCurrent ? demoConfig.clips : EMPTY_DEMO,
     data.frame_rate,
   )
+  const demoSrc = demo.active ? projectDemoMediaUrl(demo.active.url, demoConfig?.revision) : null
   const isDemo = demo.total > 0
   const projectOptions = projects.includes(data.project_name) || !data.project_name
     ? projects
@@ -921,12 +922,12 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
           </div>
 
           <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-3">
-            {isDemo && demo.active ? (
+            {isDemo && demoSrc ? (
               <>
                 <video
-                  key={`${projectName}:${demo.index}:${demo.active.url}`}
+                  key={`${projectName}:${demo.index}:${demoSrc}`}
                   ref={demo.videoRef}
-                  src={demo.active.url}
+                  src={demoSrc}
                   preload="metadata"
                   playsInline
                   muted={muted}
@@ -1124,11 +1125,11 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
               loadFailed={!demoConfigIsCurrent && demoLoadError === projectName}
               onClose={closeDemoPanel}
               onRetry={() => setDemoRevision((revision) => revision + 1)}
-              onSave={async (clips, signal) => {
+              onSave={async (clips, signal, revision) => {
                 const saved = await requestProjectDemo(app.api, projectName, clips, signal)
                 if (signal.aborted) return
                 demoLoadRequestRef.current?.abort()
-                setDemoConfig({ project: projectName, clips: saved })
+                setDemoConfig({ project: projectName, clips: saved, revision })
                 closeDemoPanel()
               }}
             />

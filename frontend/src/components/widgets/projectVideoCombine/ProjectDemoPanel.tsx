@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Textarea } from '@/components/ui/textarea'
 import { MediaSelector } from '@/components/widgets/mediaSelector/MediaSelector'
 import { useT } from '@/lib/i18n'
-import { projectDemoVideoUrl, type ProjectDemoClip } from '@/lib/project-demo'
+import { projectDemoMediaUrl, projectDemoVideoUrl, type ProjectDemoClip } from '@/lib/project-demo'
 import { splitSelectedTaskMedia } from '@/lib/task-image-utils'
 import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 
@@ -15,7 +15,7 @@ interface ProjectDemoPanelProps {
   loadFailed: boolean
   onClose: () => void
   onRetry: () => void
-  onSave: (clips: ProjectDemoClip[], signal: AbortSignal) => Promise<void>
+  onSave: (clips: ProjectDemoClip[], signal: AbortSignal, revision: number) => Promise<void>
 }
 
 export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRetry, onSave }: Readonly<ProjectDemoPanelProps>) {
@@ -47,7 +47,9 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
     setSaving(true)
     setBrowsing(false)
     setError('')
-    const known = new Map(clips.map((clip) => [clip.url, clip.duration]))
+    const revision = Date.now()
+    // Re-probe each unique URL on every explicit save, including unchanged addresses.
+    const known = new Map<string, number>()
     try {
       const entries = addresses.split('\n').map((line) => line.trim()).filter(Boolean)
       const urls = entries.map((entry, index) => {
@@ -61,7 +63,7 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
         if (duration === undefined) {
           try {
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)])
-            const metadata = await loadBrowserVideoMetadata(url, signal)
+            const metadata = await loadBrowserVideoMetadata(projectDemoMediaUrl(url, revision), signal)
             if (!metadata.width || !metadata.height || metadata.duration <= 0) {
               throw new Error('Unsupported video metadata')
             }
@@ -75,7 +77,7 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
         playlist.push({ url, duration })
       }
       try {
-        await onSave(playlist, controller.signal)
+        await onSave(playlist, controller.signal, revision)
       } catch (error) {
         throw new Error(t('projectDemo.saveFailed'), { cause: error })
       }

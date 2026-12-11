@@ -128,6 +128,36 @@ describe('ProjectVideoCombineWidget', () => {
     expect(document.activeElement).toBe(trigger)
   })
 
+  it('re-probes an unchanged demo URL on save and uses the replacement duration', async () => {
+    const { props, api } = widgetProps({ value: { ...projectData, clips: [] } })
+    const intro = '/view?filename=intro.mp4&type=input&subfolder='
+    const outro = 'https://example.test/outro.webm?signature=keep'
+    api.fetchApi.mockImplementation(async (_url: string, options?: RequestInit) => Response.json(
+      options?.method === 'PUT'
+        ? JSON.parse(String(options.body))
+        : { clips: [{ url: intro, duration: 2 }, { url: outro, duration: 3 }] },
+    ))
+    const metadata = vi.mocked(loadBrowserVideoMetadata)
+    metadata.mockClear().mockResolvedValueOnce({ duration: 4, width: 320, height: 180 })
+      .mockResolvedValueOnce({ duration: 3, width: 320, height: 180 })
+    const { container } = render(<ProjectVideoCombineWidget {...props} />)
+    await screen.findByText('Demo preview')
+    const trigger = screen.getByRole('button', { name: 'Configure demo videos' })
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(trigger.getAttribute('aria-expanded')).toBe('false'))
+
+    const freshIntro = metadata.mock.calls[0]?.[0]
+    expect(freshIntro).toMatch(/^\/view\?filename=intro\.mp4&type=input&subfolder=&v=\d+$/)
+    expect(metadata).toHaveBeenNthCalledWith(2, outro, expect.any(AbortSignal))
+    expect(container.querySelector('video')?.getAttribute('src')).toBe(freshIntro)
+    expect(api.fetchApi).toHaveBeenCalledWith('/easy-media/project/demo?project_name=demo', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ clips: [{ url: intro, duration: 4 }, { url: outro, duration: 3 }] }),
+    }))
+    expect(screen.getByRole('button', { name: 'Demo 1' }).style.width).toBe(`${96 / 168 * 100}%`)
+  })
+
   it('keeps playing when refreshing returns an unchanged demo playlist', async () => {
     const data = { ...projectData, clips: [] }
     const { props, api } = widgetProps({ value: data })

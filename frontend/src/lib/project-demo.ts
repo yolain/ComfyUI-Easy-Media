@@ -1,4 +1,4 @@
-import { mediaPathToViewUrl } from '@/lib/media-url'
+import { addMediaRevision, mediaPathToViewUrl } from '@/lib/media-url'
 import type { ComfyApp } from '@comfyorg/comfyui-frontend-types'
 
 export interface ProjectDemoClip {
@@ -18,6 +18,14 @@ export function projectDemoVideoUrl(address: string): string | null {
   if (address.startsWith('/') && !address.startsWith('//')) return address
   if (!/^https?:\/\//i.test(address)) return null
   return URL.canParse(address) ? address : null
+}
+
+// Only revise ComfyUI's local media URLs; external URLs might be signed.
+export function projectDemoMediaUrl(url: string, revision?: number): string {
+  if (!url.startsWith('/view?') || revision === undefined) return url
+  const hashIndex = url.indexOf('#')
+  if (hashIndex < 0) return addMediaRevision(url, revision)
+  return addMediaRevision(url.slice(0, hashIndex), revision) + url.slice(hashIndex)
 }
 
 export async function requestProjectDemo(
