@@ -914,6 +914,9 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                         graph, preset_name=str(sampling_plan), is_turbo=second_is_turbo,
                         has_custom_second_pass_sampling=custom_second,
                     )
+                # Consumers can only see the output link while building the graph.
+                if context_sigmas is None:
+                    context_sigmas = second_sigmas
             return io.NodeOutput(
                 static_data, None, model, second_model, clip, vae, audio_vae,
                 preview_vae, locked, first_sampler, first_sigmas, second_sampler,
@@ -1520,11 +1523,10 @@ class EasyMultiTrackProject(io.ComfyNode):
         report_step(27)
         preset_name = str(_first_input(kwargs.get("sampling_plan"), "medium"))
         has_context_second_pass = run_second_pass and has_sampling_tasks and any(
-            task_index > 0 and isinstance(entry.get("task"), dict)
+            task_index > 0
             and not h3_task_is_passthrough(entry)
-            and isinstance(entry["task"].get("content"), dict)
-            and str(entry["task"]["content"].get("continuity_mode", "shot")).lower()
-            in H3_CONTEXT_CONTINUITY_MODES for task_index, entry in selected_entries
+            and _h3_continuity_mode(entry) in H3_CONTEXT_CONTINUITY_MODES
+            for task_index, entry in selected_entries
         )
         if uses_linked_prepare:
             def raw_sampling_input(name: str) -> Any:

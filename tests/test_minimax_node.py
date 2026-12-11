@@ -1949,6 +1949,38 @@ def test_h3_project_static_prepare_exposes_media_cache_boundary(monkeypatch):
     assert static_schema.enable_expand is True
 
 
+@pytest.mark.parametrize("sampling_plan", ["custom", "medium", "legacy"])
+def test_h3_project_static_prepare_falls_back_to_second_pass_sigmas(
+    monkeypatch, sampling_plan,
+):
+    module = _load_minimax_node(monkeypatch)
+    project_module = module._project_module
+    loader = _h3_project_inputs()["model_loader"][0]
+    custom_sampling = {}
+    if sampling_plan == "legacy":
+        presets = project_module.load_h3_presets()
+        legacy = presets["medium"]
+        for variant in legacy["dual"].values():
+            variant.pop("sigmas_2nd_context")
+        monkeypatch.setattr(project_module, "load_h3_presets", lambda: {"legacy": legacy})
+    else:
+        custom_sampling.update(sampler_2nd=["sampler", 0], sigmas_2nd=["sigmas", 0])
+        if sampling_plan == "custom":
+            custom_sampling.update(sampler=["first_sampler", 0], sigmas=["first_sigmas", 0])
+
+    result = project_module.EasyH3ProjectStaticPrepare.execute(
+        model_loader=loader,
+        sampling_mode="dual",
+        sampling_plan=sampling_plan,
+        run_second_pass=True,
+        has_context_second_pass=True,
+        **custom_sampling,
+    )
+
+    assert result.values[12] is not None
+    assert result.values[13] == result.values[12]
+
+
 def test_multitrack_h3_project_keeps_model_and_media_as_prepare_links(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     inputs = _h3_project_inputs(model_loader=[["loader", 0]])
@@ -4714,7 +4746,10 @@ def test_multitrack_h3_first_context_task_does_not_add_an_empty_prefix(monkeypat
     )
 
 
-def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(monkeypatch):
+@pytest.mark.parametrize("continuity_mode", ["context", "context_test"])
+def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(
+    monkeypatch, continuity_mode,
+):
     module = _load_minimax_node(monkeypatch)
     assert module is not None
     module.comfy_nodes.NODE_CLASS_MAPPINGS.update(
@@ -4730,7 +4765,7 @@ def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(monkeypa
             "end_frame": 240,
             "content": {
                 "task_mode": "l2v",
-                "continuity_mode": "context",
+                "continuity_mode": continuity_mode,
                 "images": [{"media_index": 0}],
                 "user_prompt": "continue",
             },
