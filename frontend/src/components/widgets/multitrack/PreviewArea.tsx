@@ -1175,6 +1175,7 @@ export function PreviewArea({
                   <TooltipTrigger asChild>
                     <SelectTrigger
                       data-testid="task-continuity-mode-select"
+                      data-multitrack-guide-target="continuity-mode"
                       aria-label={t('multitrack.continuityMode')}
                       className="h-5 min-h-0 w-24 shrink-0 cursor-pointer border-none bg-transparent px-1 text-[9px] leading-4 text-primary shadow-none focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-3"
                       onClick={(event) => event.stopPropagation()}
@@ -1251,6 +1252,7 @@ export function PreviewArea({
               <TooltipTrigger asChild>
                 <SelectTrigger
                   data-testid="task-mode-select"
+                  data-multitrack-guide-target="generation-type"
                   aria-label={t('multitrack.taskMode')}
                   className="h-5 min-h-0 w-12 shrink-0 cursor-pointer border-none bg-transparent px-1 text-[9px] leading-4 text-primary shadow-none focus-visible:ring-1 focus-visible:ring-ring [&_svg]:size-3"
                   onClick={(event) => event.stopPropagation()}

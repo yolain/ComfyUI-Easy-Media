@@ -405,6 +405,9 @@ export function MultiTrackSegmentBlock({
         <div
           role="button"
           data-multitrack-segment=""
+          data-multitrack-guide-target={trackType === 'task'
+            ? (segmentIndex > 0 && segment.content.task_mode !== 'passthrough' ? 'task-segment continuity-task' : 'task-segment')
+            : undefined}
           tabIndex={0}
           className={`absolute top-1 bottom-1 flex items-center rounded select-none active:opacity-70 ${trackType === 'audio' ? 'overflow-visible' : 'overflow-hidden'} ${dimmed ? 'opacity-50' : ''}`}
           style={blockStyle}
@@ -544,6 +547,7 @@ export function MultiTrackSegmentBlock({
                   size="icon"
                   variant={sharedReference ? 'secondary' : 'ghost'}
                   data-testid={`${trackType}-shared-reference`}
+                  data-multitrack-guide-target="share"
                   aria-label={sharedReference ? t('multitrack.disableSharedReference') : t('multitrack.enableSharedReference')}
                   aria-pressed={sharedReference}
                   className={`absolute ${audioLockEnabled ? 'right-8' : 'right-2'} top-0.5 z-20 h-5 w-5 cursor-pointer bg-background/80 shadow-sm [&_svg]:!size-3 ${sharedReference ? 'text-highlight' : 'text-muted-foreground'}`}
@@ -575,6 +579,7 @@ export function MultiTrackSegmentBlock({
                     size="icon"
                     variant={audioLocked ? 'secondary' : 'ghost'}
                     data-testid={trackType === 'audio' ? 'audio-segment-lock' : 'video-segment-audio-lock'}
+                    data-multitrack-guide-target={trackType === 'audio' ? 'audio-lock' : 'video-lock'}
                     aria-label={audioLocked ? t('multitrack.unlockAudio') : t('multitrack.lockAudio')}
                     aria-pressed={audioLocked}
                     className={`absolute right-2 top-0.5 z-20 h-5 w-5 cursor-pointer bg-background/80 shadow-sm [&_svg]:!size-3 ${audioLocked ? 'text-highlight' : 'text-muted-foreground'}`}

@@ -34,6 +34,7 @@ export function TaskReferenceActions({
       <Button
         type="button" variant="ghost" size="sm" className={buttonClass}
         aria-haspopup="dialog" aria-expanded={openPicker === 'image'}
+        data-multitrack-guide-target="add-image"
         disabled={imageCount >= MAX_TASK_IMAGES}
         onClick={() => onPick('image')}
       >

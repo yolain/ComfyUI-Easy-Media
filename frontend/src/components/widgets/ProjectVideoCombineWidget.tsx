@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import { Check, ChevronDown, Loader2, Maximize2, Minimize2, Pause, Play, RefreshCw, Trash2, Volume2, VolumeX, ZoomOut } from 'lucide-react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { Check, ChevronDown, Film, Loader2, Maximize2, Minimize2, Pause, Play, RefreshCw, Trash2, Volume2, VolumeX, ZoomOut } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ProjectPicker } from './projectVideoCombine/ProjectPicker'
+import { ProjectDemoPanel } from './projectVideoCombine/ProjectDemoPanel'
 import { Slider } from '@/components/ui/slider'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { useCanvasScale } from '@/hooks/use-canvas-scale'
 import { useElementWidth } from '@/hooks/use-element-width'
 import { usePauseMediaOnPageExit } from '@/hooks/use-pause-media-on-page-exit'
+import { useProjectDemoPlayback } from '@/hooks/use-project-demo-playback'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, translate } from '@/lib/i18n'
 import { addMediaRevision, mediaContentToViewUrl } from '@/lib/media-url'
 import { formatMultiTrackTime } from '@/lib/multitrack-utils'
+import { projectDemoMediaUrl, requestProjectDemo, type ProjectDemoClip } from '@/lib/project-demo'
 import { cn } from '@/lib/utils'
 import { CompareVideo } from '@/components/widgets/compareVideoWidget'
 import { MultiTrackRuler, MULTITRACK_LEFT_GUTTER, MULTITRACK_RIGHT_RESERVE } from './multitrack/MultiTrackRuler'
@@ -21,6 +24,7 @@ import { DEFAULT_PROJECT_DATA, type ProjectClip, type ProjectData, type ProjectV
 const MIN_CLIP_FRAMES = 1
 const PLAYBACK_UI_UPDATE_INTERVAL_MS = 100
 const ICON_BUTTON_CLASS = 'h-6 w-6 shrink-0 [&_svg]:size-3.5'
+const EMPTY_DEMO: ProjectDemoClip[] = []
 
 interface GraphLink {
   origin_id?: number | string
@@ -228,6 +232,13 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   const [previewFilePaths, setPreviewFilePaths] = useState<Record<string, string[]>>({})
   const [playbackNonce, setPlaybackNonce] = useState(0)
   const [previewPauseNonce, setPreviewPauseNonce] = useState(0)
+  const [demoConfigProject, setDemoConfigProject] = useState<string | null>(null)
+  const [demoConfig, setDemoConfig] = useState<{ project: string; clips: ProjectDemoClip[]; revision?: number } | null>(null)
+  const [demoLoadError, setDemoLoadError] = useState<string | null>(null)
+  const [demoRevision, setDemoRevision] = useState(0)
+  const demoPanelId = useId()
+  const demoButtonRef = useRef<HTMLButtonElement>(null)
+  const demoLoadRequestRef = useRef<AbortController | null>(null)
   const videoRefs = useRef(new Map<string, HTMLVideoElement>())
   const currentFrameRef = useRef(0)
   const playbackStartFrameRef = useRef(0)
@@ -251,9 +262,52 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     ? enabledClips[(activeIndex + 1) % enabledClips.length]
     : undefined
   const nextUrl = nextClip ? projectClipUrl(nextClip) : null
+  const projectName = data.project_name || 'default'
+  const demoConfigOpen = demoConfigProject === projectName
+  const demoConfigIsCurrent = demoConfig?.project === projectName
+  const shouldLoadDemo = !isDeleting && ((!isRefreshing && data.clips.length === 0) || demoConfigOpen)
+  const demo = useProjectDemoPlayback(
+    data.clips.length === 0 && demoConfigIsCurrent ? demoConfig.clips : EMPTY_DEMO,
+    data.frame_rate,
+  )
+  const demoSrc = demo.active ? projectDemoMediaUrl(demo.active.url, demoConfig?.revision) : null
+  const isDemo = demo.total > 0
   const projectOptions = projects.includes(data.project_name) || !data.project_name
     ? projects
     : [...projects, data.project_name]
+
+  function closeDemoPanel() {
+    setDemoConfigProject(null)
+    demoButtonRef.current?.focus({ preventScroll: true })
+  }
+
+  useEffect(() => {
+    if (!shouldLoadDemo) return
+    const controller = new AbortController()
+    demoLoadRequestRef.current = controller
+    setDemoLoadError(null)
+    void requestProjectDemo(app.api, projectName, undefined, controller.signal).then(
+      (clips) => {
+        if (controller.signal.aborted) return
+        setDemoConfig((current) => {
+          if (current?.project === projectName && current.clips.length === clips.length
+            && current.clips.every((clip, index) => clip.url === clips[index].url && clip.duration === clips[index].duration)) {
+            return current
+          }
+          return { project: projectName, clips }
+        })
+      },
+      (error: unknown) => {
+        if (controller.signal.aborted) return
+        console.error('[ProjectVideoCombineWidget] failed to load demo:', error)
+        setDemoLoadError(projectName)
+      },
+    )
+    return () => {
+      controller.abort()
+      if (demoLoadRequestRef.current === controller) demoLoadRequestRef.current = null
+    }
+  }, [app.api, demoRevision, projectName, shouldLoadDemo])
 
   function selectedFilePaths(clip: ProjectClip): string[] {
     const availablePaths = new Set(projectVideoFiles(clip).map((file) => file.file_path))
@@ -339,6 +393,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     setIsRefreshing(true)
     const switchingProject = projectName !== data.project_name
     if (switchingProject) {
+      setDemoConfigProject(null)
       setIsPlaying(false)
       setCurrentFrame(0)
       setSelectedClipId(null)
@@ -521,6 +576,8 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
       setCurrentFrame(0)
       setSelectedClipId(null)
       setPreviewFilePaths({})
+      setDemoConfigProject(null)
+      setDemoConfig(null)
       setProjects((names) => projectName === 'default'
         ? names
         : names.filter((name) => name !== projectName))
@@ -610,6 +667,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   }, [])
 
   usePauseMediaOnPageExit(() => {
+    demo.pause()
     pausePreviewMedia()
     setCurrentFrame(currentFrameRef.current)
     setIsPlaying(false)
@@ -628,6 +686,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
         && nextWorkflowKey !== null
         && nextWorkflowKey !== activeWorkflowKey
       ) {
+        demo.pause()
         pausePreviewMedia()
         setCurrentFrame(currentFrameRef.current)
         setIsPlaying(false)
@@ -635,7 +694,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
       }
       activeWorkflowKey = nextWorkflowKey
     })
-  }, [app.extensionManager.workflow, pausePreviewMedia])
+  }, [app.extensionManager.workflow, demo.pause, pausePreviewMedia])
 
   useEffect(() => {
     if (!isPlaying || total <= 0) {
@@ -796,13 +855,16 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   }
 
   const playableWidth = Math.max(1, scaledTimelineWidth - MULTITRACK_LEFT_GUTTER - MULTITRACK_RIGHT_RESERVE)
-  const playheadLeft = MULTITRACK_LEFT_GUTTER + (Math.min(currentFrame, total) / Math.max(total, 1)) * playableWidth
+  const previewFrame = isDemo ? demo.frame : currentFrame
+  const previewTotal = isDemo ? demo.total : total
+  const previewPlaying = isDemo ? demo.playing : isPlaying
+  const playheadLeft = MULTITRACK_LEFT_GUTTER + (Math.min(previewFrame, previewTotal) / Math.max(previewTotal, 1)) * playableWidth
 
 
   return (
     <LocaleContext.Provider value={locale}>
       <TooltipProvider>
-        <div className="flex h-full min-h-[520px] w-full flex-col overflow-hidden rounded-md border border-border bg-background text-foreground">
+        <div className="relative isolate flex h-full min-h-[520px] w-full flex-col overflow-hidden rounded-md border border-border bg-background text-foreground">
           <div className="flex h-10 shrink-0 items-center justify-between border-b border-border px-2">
             <div className="flex items-center gap-1">
               <ProjectPicker
@@ -817,10 +879,34 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                   {isDeleting ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
                 </Button>
               ))}
+              {tooltip(t('projectDemo.configure'), (
+                <Button
+                  ref={demoButtonRef}
+                  type="button"
+                  variant={demoConfigOpen ? 'outline' : 'ghost'}
+                  size="icon"
+                  className="h-7 w-7"
+                  disabled={isDeleting || isRefreshing || deletingFilePath !== null}
+                  aria-label={t('projectDemo.configure')}
+                  aria-expanded={demoConfigOpen}
+                  aria-controls={demoConfigOpen ? demoPanelId : undefined}
+                  onClick={() => {
+                    if (demoConfigOpen) {
+                      closeDemoPanel()
+                      return
+                    }
+                    demo.pause()
+                    setDemoConfigProject(projectName)
+                    if (demoLoadError === projectName) setDemoRevision((revision) => revision + 1)
+                  }}
+                >
+                  <Film className="size-3.5" />
+                </Button>
+              ))}
             </div>
             <div className="flex items-center gap-2">
               {tooltip(t('projectVideoCombine.refresh'), (
-                <Button type="button" variant="ghost" size="icon" className="h-7 w-7" disabled={isRefreshing || deletingFilePath !== null} aria-label={t('projectVideoCombine.refresh')} onClick={() => void refreshProject(data.project_name || 'default')}>
+                <Button type="button" variant="ghost" size="icon" className="h-7 w-7" disabled={isRefreshing || deletingFilePath !== null} aria-label={t('projectVideoCombine.refresh')} onClick={() => void refreshProject(projectName)}>
                   {isRefreshing ? <Loader2 className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
                 </Button>
               ))}
@@ -836,7 +922,25 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
           </div>
 
           <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-3">
-            {isComparing ? (
+            {isDemo && demoSrc ? (
+              <>
+                <video
+                  key={`${projectName}:${demo.index}:${demoSrc}`}
+                  ref={demo.videoRef}
+                  src={demoSrc}
+                  preload="metadata"
+                  playsInline
+                  muted={muted}
+                  className="h-full max-h-full w-full object-contain"
+                  onLoadedMetadata={(event) => demo.loaded(event.currentTarget)}
+                  onTimeUpdate={(event) => demo.onTimeUpdate(event.currentTarget)}
+                  onEnded={demo.ended}
+                  onError={demo.onError}
+                />
+                <span className="pointer-events-none absolute left-3 top-3 rounded bg-background/85 px-2 py-1 text-xs">{t('projectDemo.preview')}</span>
+                {demo.failed && <p role="alert" className="absolute rounded bg-background p-2 text-xs text-destructive">{t('projectDemo.playFailed')}</p>}
+              </>
+            ) : isComparing ? (
               <CompareVideo
                 key={`${active!.clip.id}:${compareUrls.join('|')}`}
                 app={app}
@@ -897,9 +1001,9 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
               ))}
             </div>
             <div className="flex items-center gap-2 text-muted-foreground">
-              <span className="w-16 text-right tabular-nums text-gradient">{formatMultiTrackTime(currentFrame, { frameRate: data.frame_rate, showFrames: true })}</span>
-              <Button type="button" variant="secondary" size="icon" className={`${ICON_BUTTON_CLASS} rounded-full`} disabled={total === 0} aria-label={isPlaying ? t('multitrack.pause') : t('multitrack.play')} onClick={togglePlayback}>{isPlaying ? <Pause /> : <Play />}</Button>
-              <span className="w-16 tabular-nums">{formatMultiTrackTime(total, { frameRate: data.frame_rate, showFrames: true })}</span>
+              <span className="w-16 text-right tabular-nums text-gradient">{formatMultiTrackTime(previewFrame, { frameRate: data.frame_rate, showFrames: true })}</span>
+              <Button type="button" variant="secondary" size="icon" className={`${ICON_BUTTON_CLASS} rounded-full`} disabled={previewTotal === 0} aria-label={previewPlaying ? t('multitrack.pause') : t('multitrack.play')} onClick={isDemo ? demo.toggle : togglePlayback}>{previewPlaying ? <Pause /> : <Play />}</Button>
+              <span className="w-16 tabular-nums">{formatMultiTrackTime(previewTotal, { frameRate: data.frame_rate, showFrames: true })}</span>
             </div>
             <div className="ml-auto flex items-center gap-1">
               {tooltip(timelineCollapsed ? t('multitrack.showTimeline') : t('multitrack.hideTimeline'), <Button type="button" variant="ghost" size="icon" className={ICON_BUTTON_CLASS} aria-label={timelineCollapsed ? t('multitrack.showTimeline') : t('multitrack.hideTimeline')} onClick={() => setTimelineCollapsed((collapsed) => !collapsed)}>{timelineCollapsed ? <Maximize2 /> : <Minimize2 />}</Button>)}
@@ -914,10 +1018,22 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
             aria-hidden={timelineCollapsed}
           >
             <div style={{ width: scaledTimelineWidth, minWidth: '100%' }}>
-              <MultiTrackRuler totalLength={total} frameRate={data.frame_rate} width={scaledTimelineWidth} canvasScale={canvasScale} currentTime={currentFrame} taskMarkers={[]} selectedTaskMarkerId={null} onSeek={seek} onSelectTaskMarker={() => {}} onMoveTaskMarker={() => {}} onDeleteTaskMarker={() => {}} />
+              <MultiTrackRuler totalLength={previewTotal} frameRate={data.frame_rate} width={scaledTimelineWidth} canvasScale={canvasScale} currentTime={previewFrame} taskMarkers={[]} selectedTaskMarkerId={null} onSeek={isDemo ? demo.seek : seek} onSelectTaskMarker={() => {}} onMoveTaskMarker={() => {}} onDeleteTaskMarker={() => {}} />
               <div className="relative h-20" style={{ width: scaledTimelineWidth }}>
                 <div className="absolute top-2 flex h-14 overflow-hidden rounded-sm border border-border bg-muted/40" style={{ left: MULTITRACK_LEFT_GUTTER, width: playableWidth }}>
-                  {data.clips.filter((clip) => clip.enabled !== false).map((clip) => {
+                  {isDemo ? demo.segments.map((clip, index) => (
+                    <Button
+                      key={`${index}:${clip.url}`}
+                      type="button"
+                      variant="ghost"
+                      className="h-full min-w-0 shrink-0 rounded-none border-r border-border px-2 aria-pressed:bg-primary/20"
+                      style={{ width: `${clip.frames / previewTotal * 100}%` }}
+                      aria-pressed={index === demo.index}
+                      onClick={() => demo.seek(clip.start)}
+                    >
+                      <span className="truncate text-[11px]">{t('projectDemo.clip', { n: index + 1 })}</span>
+                    </Button>
+                  )) : enabledClips.map((clip) => {
                       const selected = selectedClipId === clip.id
                       const blockClassName = `h-full min-w-0 shrink-0 rounded-none border-r border-border px-2 ${selected ? 'bg-primary/20 ring-1 ring-inset ring-primary' : 'bg-secondary/40 hover:bg-secondary/60'}`
                       const blockStyle = { width: `${(clipDuration(clip) / Math.max(total, 1)) * 100}%` }
@@ -1000,6 +1116,24 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
               </div>
             </div>
           </div>
+          {demoConfigOpen && (
+            <ProjectDemoPanel
+              key={projectName}
+              id={demoPanelId}
+              project={projectName}
+              clips={demoConfigIsCurrent ? demoConfig.clips : null}
+              loadFailed={!demoConfigIsCurrent && demoLoadError === projectName}
+              onClose={closeDemoPanel}
+              onRetry={() => setDemoRevision((revision) => revision + 1)}
+              onSave={async (clips, signal, revision) => {
+                const saved = await requestProjectDemo(app.api, projectName, clips, signal)
+                if (signal.aborted) return
+                demoLoadRequestRef.current?.abort()
+                setDemoConfig({ project: projectName, clips: saved, revision })
+                closeDemoPanel()
+              }}
+            />
+          )}
         </div>
       </TooltipProvider>
     </LocaleContext.Provider>
