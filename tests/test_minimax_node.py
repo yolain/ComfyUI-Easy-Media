@@ -428,7 +428,9 @@ def _load_minimax_node(monkeypatch):
         Conditioning=_PortType,
         ControlAfterGenerate=types.SimpleNamespace(fixed="fixed"),
         DynamicCombo=_DynamicCombo,
-        Hidden=types.SimpleNamespace(prompt="PROMPT", unique_id="UNIQUE_ID"),
+        Hidden=types.SimpleNamespace(
+            prompt="PROMPT", unique_id="UNIQUE_ID", execution_list="EXECUTION_LIST",
+        ),
         Custom=lambda **kwargs: _PortType,
         Float=_PortType,
         Guider=_PortType,
@@ -2200,12 +2202,14 @@ def test_project_memory_boundaries_follow_artifact_saves(monkeypatch, sampling_m
     assert boundaries[0]["class_type"] == "easy h3ProjectArtifact"
     assert "video_path" in boundaries[0]["inputs"]
     assert "context_latent" in boundaries[0]["inputs"]
-    first_pass = boundaries[0]["_meta"].get("easy_media_reusable_first_pass")
+    checkpoints = [node for node in tagged if node["class_type"] == "easy h3FirstPassCheckpoint"]
     if sampling_mode == "dual" and not first_only:
-        assert first_pass.endswith("first_pass_sample_0")
-        assert result.expand[first_pass]["class_type"] == "SamplerCustomAdvanced"
+        checkpoint, = checkpoints
+        sample, socket = checkpoint["inputs"]["latent"]
+        assert result.expand[sample]["class_type"] == "SamplerCustomAdvanced"
+        assert socket == 1
     else:
-        assert first_pass is None
+        assert not checkpoints
     assert all(
         "easy_media_segment" not in node.get("_meta", {})
         for node in result.expand.values()
@@ -2254,7 +2258,7 @@ def test_dual_context_retry_keeps_first_pass_inputs_when_upscale_changes(monkeyp
 
     before = expand(1.0, "None")
     after = expand(1.5, "h3.safetensors")
-    first_pass = next(node_id for node_id in before if node_id.endswith("first_pass_sample_1"))
+    first_pass = next(node_id for node_id in before if node_id.endswith("first_pass_checkpoint_1"))
     second_pass = next(node_id for node_id in before if node_id.endswith("second_pass_sample_1"))
     assert branch(before, first_pass) == branch(after, first_pass)
     assert branch(before, second_pass) != branch(after, second_pass)
@@ -2279,6 +2283,62 @@ def test_h3_context_prompt_offsets_shot_headers_using_the_actual_prefix(monkeypa
         prompt, _h3_context_latent(video_steps=video_steps), 22,
     )
     assert result.values == (prompt.replace("00:59.900", expected),)
+
+
+def test_h3_context_prompt_offsets_chinese_shots_and_dialogue_ranges(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    prompt = (
+        "[Shot 1] 反打特寫。參考 <Video 1> 的 00:05.000。\n"
+        "在 00:00.600 至 00:02.300 期間說：<d>[Chinese] 是她。</d>\n"
+        "[Shot 7] 在 00:07.500 時切到兩人擁抱。\n"
+        "在 00:08.300 至 00:10.900 期間說：<d>[Chinese] 熏，我想起来了。</d>"
+        "整句對白必須在 00:11.000 之前結束。"
+    )
+    result = module._project_module.EasyH3ContextPrompt.execute(prompt, _h3_context_latent(), 22)
+    expected = (
+        "[Shot 1] 反打特寫。參考 <Video 1> 的 00:05.000。\n"
+        "在 00:01.517 至 00:03.217 期間說：<d>[Chinese] 是她。</d>\n"
+        "[Shot 7] 在 00:08.417 時切到兩人擁抱。\n"
+        "在 00:09.217 至 00:11.817 期間說：<d>[Chinese] 熏，我想起来了。</d>"
+        "整句對白必須在 00:11.917 之前結束。"
+    )
+    assert result.values == (expected,)
+
+
+def test_dual_first_pass_disk_checkpoint_is_lazy_and_replaces_previous_sample(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    project = module._project_module
+    checkpoint = project.EasyH3FirstPassCheckpoint
+    monkeypatch.setattr(module.folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    execution = types.SimpleNamespace()
+    checkpoint.hidden = types.SimpleNamespace(execution_list=execution, unique_id="sample0")
+    monkeypatch.setattr(project, "h3_first_pass_cache_key", lambda _, node_id: node_id)
+
+    sample = _h3_context_latent()
+    sample["noise_mask"] = _NestedTensor(tuple(
+        torch.ones_like(stream[:, :1]) for stream in sample["samples"].unbind()
+    ))
+    sample.update(batch_index=[0], downscale_ratio_spacial=16)
+    assert checkpoint.check_lazy_status() == ["latent"]
+    assert checkpoint.execute(sample).values[0] is sample
+    assert not vars(execution)
+
+    assert checkpoint.check_lazy_status() == []
+    restored, = checkpoint.execute().values
+    assert restored["batch_index"] == [0]
+    assert restored["downscale_ratio_spacial"] == 16
+    for name in ("samples", "noise_mask"):
+        assert all(torch.equal(actual, original) for actual, original in zip(
+            restored[name].unbind(), sample[name].unbind(), strict=True,
+        ))
+    assert not vars(execution)
+
+    checkpoint.hidden.unique_id = "sample1"
+    assert checkpoint.check_lazy_status() == ["latent"]
+    checkpoint.execute(sample)
+    assert len(list(tmp_path.rglob("*.safetensors"))) == 1
+    checkpoint.hidden.unique_id = "sample0"
+    assert checkpoint.check_lazy_status() == ["latent"]
 
 
 def test_multitrack_h3_project_prepends_shared_media_before_h3_conditioning(
@@ -4870,11 +4930,17 @@ def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(
         for node in result.expand.values()
         if node["class_type"] == "easy MiniMaxH3MotionContextHard"
     )
+    checkpoint_id = next(
+        node_id
+        for node_id, node in result.expand.items()
+        if node["class_type"] == "easy h3FirstPassCheckpoint"
+        and node["inputs"]["latent"] == [samples[0][0], 1]
+    )
     low_trim_id, low_trim = next(
         (node_id, node)
         for node_id, node in result.expand.items()
         if node["class_type"] == "easy h3MotionContextLatentTrim"
-        and node["inputs"]["latent"] == [samples[0][0], 1]
+        and node["inputs"]["latent"] == [checkpoint_id, 0]
     )
     assert motion["inputs"]["context_latent"] == [low_trim_id, 0]
     assert low_trim["inputs"]["context_length"] == "22"
@@ -5059,9 +5125,9 @@ def test_multitrack_h3_context_swap_uses_drift_control_only_in_first_pass(
     low_context = result.expand[low_context_id]
     assert low_context["class_type"] == "easy h3MotionContextLatentTrim"
     assert artifacts[0]["inputs"]["context_latent_low"] == [low_context_id, 0]
-    assert result.expand[low_context["inputs"]["latent"][0]]["class_type"] == (
-        "SamplerCustomAdvanced"
-    )
+    checkpoint = result.expand[low_context["inputs"]["latent"][0]]
+    assert checkpoint["class_type"] == "easy h3FirstPassCheckpoint"
+    assert result.expand[checkpoint["inputs"]["latent"][0]]["class_type"] == "SamplerCustomAdvanced"
     assert hires["inputs"]["previous_hires_latent"] == artifacts[0]["inputs"][
         "context_latent"
     ]
@@ -6818,7 +6884,7 @@ def test_project_timing_keeps_native_nodes_and_inputs(monkeypatch):
     monkeypatch.setattr(
         module._project_module,
         "_timed_h3_project_graph",
-        lambda graph, _name, _segments=None, _first_passes=None: graph.finalize(),
+        lambda graph, _name, _segments=None: graph.finalize(),
     )
     module.GraphBuilder.set_default_prefix("timing", 0, 0)
     without_timing = module.EasyMultiTrackProject.execute(**inputs)

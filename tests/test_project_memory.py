@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import logging
 import sys
 import types
 import weakref
@@ -32,13 +31,6 @@ def runtime(monkeypatch):
     package = types.ModuleType("comfy_execution")
     package.__path__ = [str(comfy_root / "comfy_execution")]
     monkeypatch.setitem(sys.modules, "comfy_execution", package)
-    provider = types.ModuleType("comfy_execution.cache_provider")
-    provider._has_cache_providers = lambda: False
-    provider._get_cache_providers = lambda: ()
-    provider._contains_self_unequal = lambda value: False
-    provider.CacheValue = object
-    provider._logger = logging.getLogger(__name__)
-    monkeypatch.setitem(sys.modules, "comfy_execution.cache_provider", provider)
     node_types = types.ModuleType("comfy.comfy_types.node_typing")
     node_types.ComfyNodeABC = object
     node_types.InputTypeDict = dict
@@ -52,6 +44,10 @@ def runtime(monkeypatch):
     api_latest = types.ModuleType("comfy_api.latest")
     api_latest._io = types.SimpleNamespace()
     monkeypatch.setitem(sys.modules, "comfy_api.latest", api_latest)
+    api_caching = types.ModuleType("comfy_api.latest._caching")
+    api_caching.CacheContext = api_caching.CacheProvider = api_caching.CacheValue = object
+    monkeypatch.setitem(sys.modules, "comfy_api.latest._caching", api_caching)
+    _load("comfy_execution.cache_provider", comfy_root / "comfy_execution/cache_provider.py", monkeypatch)
     nodes = types.ModuleType("nodes")
     nodes.NODE_CLASS_MAPPINGS = {}
     monkeypatch.setitem(sys.modules, "nodes", nodes)
@@ -79,14 +75,13 @@ def _node(segment=None, saved=False, **inputs):
     return {"class_type": "Test", "inputs": inputs, "_meta": metadata}
 
 
-def _cache(caches, mode, key_class=None):
-    key_class = key_class or caches.CacheKeySetID
+def _cache(caches, mode):
     if mode == "classic":
-        return caches.HierarchicalCache(key_class)
+        return caches.HierarchicalCache(caches.CacheKeySetID)
     if mode == "lru":
-        return caches.LRUCache(key_class, max_size=100)
+        return caches.LRUCache(caches.CacheKeySetID, max_size=100)
     if mode == "ram":
-        return caches.RAMPressureCache(key_class)
+        return caches.RAMPressureCache(caches.CacheKeySetID)
     return caches.NullCache()
 
 
@@ -107,45 +102,42 @@ def _setup(runtime, mode, segments=3):
     return scheduler
 
 
-@pytest.mark.parametrize("mode", ["classic", "lru", "ram"])
-def test_dual_keeps_only_the_latest_saved_first_pass(runtime, mode):
-    scheduler = _setup(runtime, mode)
-    references = []
-    for index in range(3):
-        latent_id = f"latent{index}"
-        artifact_id = f"saved{index}"
-        scheduler.dynprompt.get_node(artifact_id)["_meta"]["easy_media_reusable_first_pass"] = latent_id
-        latent = torch.ones(1024)
-        references.append(weakref.ref(latent))
-        _finish(scheduler, latent_id, latent)
-        _finish(scheduler, f"video{index}", "video")
-        _finish(scheduler, f"tail{index}", "tail")
-        del latent
-        _finish(scheduler, artifact_id, "demo")
-        assert all(ref() is None for ref in references[:-1])
-        assert references[-1]() is not None
+def _finish(scheduler, node_id, value):
+    asyncio.run(scheduler.output_cache.set(node_id, types.SimpleNamespace(outputs=[value])))
+    scheduler.staged_node_id = node_id
+    scheduler.blocking[node_id] = {}
+    scheduler.pendingNodes[node_id] = True
+    scheduler.complete_node_execution()
 
 
 @pytest.mark.parametrize("mode", ["classic", "lru", "ram"])
-def test_dual_reuses_first_pass_across_upscale_edit(runtime, mode, monkeypatch):
+def test_dual_checkpoint_key_tracks_first_pass_inputs_and_releases_cache(runtime, mode, monkeypatch):
     graph, caches, _ = runtime
+    h3_cache = _load(
+        "h3_first_pass_cache_under_test",
+        Path(__file__).resolve().parents[1] / "utils/h3_first_pass_cache.py",
+        monkeypatch,
+    )
+
     class TestNode:
         INPUT_TYPES = staticmethod(dict)
-
-    monkeypatch.setitem(sys.modules["nodes"].NODE_CLASS_MAPPINGS, "Test", TestNode)
-    cache = _cache(caches, mode, caches.CacheKeySetInputSignature)
 
     class Fingerprints:
         async def get(self, node_id):
             return None
 
-    def queue(index, upscale):
+    monkeypatch.setitem(sys.modules["nodes"].NODE_CLASS_MAPPINGS, "Test", TestNode)
+    cache = _cache(caches, mode)
+    cache.key_class = caches.CacheKeySetInputSignature
+
+    def queue(upscale, seed):
         prompt = graph.DynamicPrompt({"project": _node(upscale=upscale)})
-        sample = f"sample{index}"
-        prompt.add_ephemeral_node(sample, _node(index, seed=42, segment_index=index), "project", "project")
-        artifact = _node(index, True, upscale=upscale, latent=[sample, 0])
-        artifact["_meta"]["easy_media_reusable_first_pass"] = sample
-        prompt.add_ephemeral_node("saved", artifact, "project", "project")
+        for node_id, node in {
+            "sample": _node(0, seed=seed),
+            "checkpoint": _node(0, latent=["sample", 0]),
+            "saved": _node(0, True, upscale=upscale, latent=["checkpoint", 0]),
+        }.items():
+            prompt.add_ephemeral_node(node_id, node, "project", "project")
 
         async def prepare():
             await cache.set_prompt(prompt, prompt.original_prompt, Fingerprints())
@@ -155,32 +147,19 @@ def test_dual_reuses_first_pass_across_upscale_edit(runtime, mode, monkeypatch):
         asyncio.run(prepare())
         scheduler = graph.ExecutionList(prompt, cache)
         scheduler.pendingNodes = dict.fromkeys(prompt.all_node_ids(), True)
-        return scheduler, sample
+        return scheduler, h3_cache.h3_first_pass_cache_key(scheduler, "checkpoint")
 
-    scheduler, sample = queue(0, 1.25)
+    scheduler, key = queue(1.25, 42)
+    assert key is not None
     latent = torch.ones(1024)
     reference = weakref.ref(latent)
-    _finish(scheduler, sample, latent)
+    _finish(scheduler, "sample", latent)
+    _finish(scheduler, "checkpoint", latent)
     del latent
     _finish(scheduler, "saved", "demo")
-
-    scheduler, sample = queue(0, 1.5)
-    assert cache.get_local(sample).outputs[0] is reference()
-    _finish(scheduler, "saved", "demo")  # Only pass two and its artifact run.
-    assert reference() is not None
-
-    scheduler, sample = queue(1, 1.5)
-    _finish(scheduler, sample, torch.ones(1024))
-    _finish(scheduler, "saved", "demo")
     assert reference() is None
-
-
-def _finish(scheduler, node_id, value):
-    asyncio.run(scheduler.output_cache.set(node_id, types.SimpleNamespace(outputs=[value])))
-    scheduler.staged_node_id = node_id
-    scheduler.blocking[node_id] = {}
-    scheduler.pendingNodes[node_id] = True
-    scheduler.complete_node_execution()
+    assert queue(1.5, 42)[1] == key
+    assert queue(1.5, 43)[1] != key
 
 
 @pytest.mark.parametrize("mode", ["classic", "lru", "ram", "none"])

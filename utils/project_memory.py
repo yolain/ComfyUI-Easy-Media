@@ -14,7 +14,6 @@ from typing import Any
 LOGGER = logging.getLogger(__name__)
 SEGMENT_META = "easy_media_segment"
 BOUNDARY_META = "easy_media_segment_saved"
-FIRST_PASS_META = "easy_media_reusable_first_pass"
 
 
 def _segment_scope(prompt: Any, node_id: str) -> tuple[str, int] | None:
@@ -30,12 +29,7 @@ def _segment_scope(prompt: Any, node_id: str) -> tuple[str, int] | None:
     return None
 
 
-def _evict_outputs(
-    cache: Any,
-    retired: set[str],
-    owner: str | None = None,
-    retained: str | None = None,
-) -> int:
+def _evict_outputs(cache: Any, retired: set[str]) -> int:
     """Handle hierarchical, flat LRU/RAM-pressure, and disabled output caches.
 
     Distinct nodes can share an input-signature key. Keep a shared entry if any
@@ -51,18 +45,6 @@ def _evict_outputs(
         for node_id in key_set.all_node_ids():
             key = key_set.get_data_key(node_id)
             (retired_keys if node_id in retired else live_keys).add(key)
-        if owner is not None:
-            # Flat caches also hold keys from older prompts. Track a single
-            # retained first pass per project node so those keys can be retired.
-            first_passes = getattr(cache, "_easy_media_first_passes", None)
-            if first_passes is None:
-                first_passes = cache._easy_media_first_passes = {}
-            previous = first_passes.pop(owner, None)
-            current = key_set.get_data_key(retained) if retained is not None else None
-            if current is not None and current in values:
-                first_passes[owner] = current
-            if previous is not None:
-                retired_keys.add(previous)
         for key in retired_keys - live_keys:
             if key in values:
                 del values[key]
@@ -72,7 +54,7 @@ def _evict_outputs(
                 if isinstance(metadata, dict):
                     metadata.pop(key, None)
     for child in getattr(cache, "subcaches", {}).values():
-        removed += _evict_outputs(child, retired, owner, retained)
+        removed += _evict_outputs(child, retired)
     return removed
 
 
@@ -130,10 +112,7 @@ def _release_saved_outputs(execution_list: Any, owner: str, state: dict[str, Any
             ):
                 protected.add(value[0])
     evicted = retired - protected
-    retained = state.get("first_pass")
-    if retained is not None:
-        evicted.discard(retained)
-    removed = _evict_outputs(execution_list.output_cache, evicted, owner, retained)
+    removed = _evict_outputs(execution_list.output_cache, evicted)
     removed += _release_stale_execution_cache(execution_list, evicted)
     return removed
 
@@ -149,14 +128,9 @@ def _after_project_node(execution_list: Any, node_id: str) -> None:
         execution_list._easy_media_memory = states
     state = states.setdefault(owner, {"saved": -1, "completed": {}})
     state["completed"][node_id] = segment
-    metadata = execution_list.dynprompt.get_node(node_id).get("_meta", {})
-    if metadata.get(BOUNDARY_META) and segment >= state["saved"]:
-        state["saved"] = segment
-        first_pass = metadata.get(FIRST_PASS_META)
-        state["first_pass"] = first_pass
-        if first_pass is not None:
-            # A cache hit consumes the sample without completing its node again.
-            state["completed"].setdefault(first_pass, segment)
+    boundary = execution_list.dynprompt.get_node(node_id).get("_meta", {}).get(BOUNDARY_META)
+    if boundary:
+        state["saved"] = max(state["saved"], segment)
     if segment > state["saved"]:
         return
     removed = _release_saved_outputs(execution_list, owner, state)

@@ -13,6 +13,7 @@ from comfy.utils import ProgressBar
 
 from ..modules.motion_context.core import FPS as H3_NATIVE_FPS, motion_context_frame_count
 from ..utils import instrument_node_timing, log_node_info
+from ..utils.h3_first_pass_cache import h3_first_pass_cache_key, load_h3_first_pass, save_h3_first_pass
 from ..utils.h3_presets import get_h3_preset_keys, load_h3_presets, select_h3_preset
 from ..utils.h3_project import (
     H3_CONTEXT_WINDOW_MODE,
@@ -47,7 +48,6 @@ from ..utils.h3_project import (
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
 from ..utils.project_memory import (
     BOUNDARY_META,
-    FIRST_PASS_META,
     SEGMENT_META,
     install_project_memory_cleanup,
 )
@@ -305,7 +305,6 @@ def _timed_h3_project_graph(
     graph: GraphBuilder,
     project_name: str,
     segment_nodes: dict[str, int] | None = None,
-    first_pass_samples: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Tag timing and segment cache lifetimes without changing node inputs."""
     expanded = graph.finalize()
@@ -331,9 +330,6 @@ def _timed_h3_project_graph(
             node.setdefault("_meta", {})[SEGMENT_META] = segment_nodes[node_id]
             if node["class_type"] == "easy h3ProjectArtifact":
                 node["_meta"][BOUNDARY_META] = True
-                first_pass = (first_pass_samples or {}).get(segment_nodes[node_id])
-                if first_pass is not None:
-                    node["_meta"][FIRST_PASS_META] = first_pass
         if node["class_type"] not in timed_types:
             continue
         target = _h3_node_mapping(node["class_type"])
@@ -968,6 +964,50 @@ class EasyH3ProjectContextWindows(io.ComfyNode):
             carry_frames=5,
         )
         return io.NodeOutput(patch.out(0), expand=graph.finalize())
+
+
+class EasyH3FirstPassCheckpoint(io.ComfyNode):
+    """Reuse the last Dual result without retaining sampler tensors between jobs."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        execution_list = getattr(io.Hidden, "execution_list", None)
+        return io.Schema(
+            node_id="easy h3FirstPassCheckpoint",
+            display_name="H3 First Pass Checkpoint",
+            category="EasyUse/Minimax/dev",
+            is_dev_only=True,
+            inputs=[io.Latent.Input("latent", lazy=True)],
+            outputs=[io.Latent.Output()],
+            hidden=[io.Hidden.unique_id, execution_list] if execution_list is not None else [],
+        )
+
+    @classmethod
+    def check_lazy_status(cls, latent: dict[str, Any] | None = None) -> list[str]:
+        if latent is not None:
+            return []
+        hidden = getattr(cls, "hidden", None)
+        execution_list = getattr(hidden, "execution_list", None)
+        node_id = getattr(hidden, "unique_id", None)
+        key = h3_first_pass_cache_key(execution_list, node_id)
+        if key is not None and (restored := load_h3_first_pass(key)) is not None:
+            # Hand the loaded tensors to execute without a second disk read.
+            execution_list._easy_media_h3_first_pass = restored
+            return []
+        return ["latent"]
+
+    @classmethod
+    def execute(cls, latent: dict[str, Any] | None = None) -> io.NodeOutput:
+        hidden = getattr(cls, "hidden", None)
+        execution_list = getattr(hidden, "execution_list", None)
+        node_id = getattr(hidden, "unique_id", None)
+        if latent is None:
+            latent = execution_list._easy_media_h3_first_pass
+            del execution_list._easy_media_h3_first_pass
+            log_node_info("MultiTrack Project", "Restored Dual first pass from the temporary checkpoint")
+        elif (key := h3_first_pass_cache_key(execution_list, node_id)) is not None:
+            save_h3_first_pass(key, latent)
+        return io.NodeOutput(latent)
 
 
 class EasyH3ContextPrompt(io.ComfyNode):
@@ -1820,7 +1860,6 @@ class EasyMultiTrackProject(io.ComfyNode):
 
         segment_total = len(selected_entries)
         segment_nodes: dict[str, int] = {}
-        first_pass_samples: dict[int, str] = {}
         for segment_position, (task_index, entry) in enumerate(selected_entries):
             previous_graph_nodes = set(graph.nodes)
             def report_segment_step(
@@ -2221,7 +2260,11 @@ class EasyMultiTrackProject(io.ComfyNode):
                     )
                     first_pass_latent = first_pass_sample.out(1)
                     if run_second_pass:
-                        first_pass_samples[task_index] = first_pass_sample.id
+                        first_pass_latent = graph.node(
+                            "easy h3FirstPassCheckpoint",
+                            id=f"first_pass_checkpoint_{task_index}",
+                            latent=first_pass_latent,
+                        ).out(0)
             final_latent = first_pass_latent
             report_segment_step(0.42)
 
@@ -2698,7 +2741,7 @@ class EasyMultiTrackProject(io.ComfyNode):
         return io.NodeOutput(
             last_project_output,
             full_locked_audio,
-            expand=_timed_h3_project_graph(graph, safe_project_name, segment_nodes, first_pass_samples),
+            expand=_timed_h3_project_graph(graph, safe_project_name, segment_nodes),
         )
 
 

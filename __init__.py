@@ -131,6 +131,7 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3ProjectArtifact,
             EasyH3ProjectStaticPrepare,
             EasyH3ProjectContextWindows,
+            EasyH3FirstPassCheckpoint,
             EasyH3ContextPrompt,
             EasyH3WindowConditioning,
             EasyMultiTrackProject,

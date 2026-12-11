@@ -1,32 +1,36 @@
 import re
 
 
-_H3_SHOT_TIMESTAMP = re.compile(
-    r"(?P<header>\[Shot[ \t]+\d+\]\s+At[ \t]+)"
-    r"(?P<minutes>\d{2,}):(?P<seconds>[0-5]\d)\.(?P<millis>\d{3})(?!\d)"
-    r"|<d>.*?</d>",
-    re.IGNORECASE | re.DOTALL,
+_H3_TIMESTAMP = r"\d{2,}:[0-5]\d\.\d{3}(?!\d)"
+_H3_TIMED_CUE = re.compile(
+    rf"<d>.*?</d>"
+    rf"|\[Shot[ \t]+\d+\]\s+(?:At[ \t]+|在\s*){_H3_TIMESTAMP}"
+    rf"|(?:^[ \t]*在|(?<=必须)在|(?<=必須)在)\s*{_H3_TIMESTAMP}"
+    rf"(?:\s*(?:至|到)\s*{_H3_TIMESTAMP})?\s*(?:期间|期間|时|時|之前|前)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
+_H3_TIMECODE = re.compile(_H3_TIMESTAMP)
 
 
 def shift_h3_shot_timestamps(prompt: str, offset_ms: int) -> str:
-    """Offset H3 shot cues while preserving spoken text and reference timecodes."""
+    """Offset structured shot and dialogue cues on the sampling timeline."""
     if not offset_ms:
         return prompt
 
     def shift(match: re.Match[str]) -> str:
-        header = match["header"]
-        if header is None:
-            return match[0]
+        minutes, seconds, millis = map(int, re.split(r"[:.]", match[0]))
         milliseconds = (
-            int(match["minutes"]) * 60_000 + int(match["seconds"]) * 1000
-            + int(match["millis"]) + offset_ms
+            minutes * 60_000 + seconds * 1000 + millis + offset_ms
         )
         minutes, remainder = divmod(milliseconds, 60_000)
         seconds, millis = divmod(remainder, 1000)
-        return f"{header}{minutes:02d}:{seconds:02d}.{millis:03d}"
+        return f"{minutes:02d}:{seconds:02d}.{millis:03d}"
 
-    return _H3_SHOT_TIMESTAMP.sub(shift, prompt)
+    def shift_cue(match: re.Match[str]) -> str:
+        cue = match[0]
+        return cue if cue.lower().startswith("<d>") else _H3_TIMECODE.sub(shift, cue)
+
+    return _H3_TIMED_CUE.sub(shift_cue, prompt)
 
 
 T2V_TEMPLATE = """你是一位电影导演，旨在为用户输入的原始prompt添加电影元素，改写为优质（英文）Prompt，使其完整、具有表现力注意，输出必须是英文！
