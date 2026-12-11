@@ -44,12 +44,23 @@ def runtime(monkeypatch):
     node_types.InputTypeDict = dict
     node_types.InputTypeOptions = dict
     monkeypatch.setitem(sys.modules, "comfy.comfy_types.node_typing", node_types)
+    # The scheduler tests use legacy stub nodes, so they do not need the V3
+    # schema implementation or its media dependencies.
+    api_internal = types.ModuleType("comfy_api.internal")
+    api_internal._ComfyNodeInternal = type("_ComfyNodeInternal", (), {})
+    monkeypatch.setitem(sys.modules, "comfy_api.internal", api_internal)
+    api_latest = types.ModuleType("comfy_api.latest")
+    api_latest._io = types.SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "comfy_api.latest", api_latest)
     nodes = types.ModuleType("nodes")
     nodes.NODE_CLASS_MAPPINGS = {}
     monkeypatch.setitem(sys.modules, "nodes", nodes)
     patcher = types.ModuleType("comfy.model_patcher")
     patcher.is_model_patcher_output = lambda value: False
     monkeypatch.setitem(sys.modules, "comfy.model_patcher", patcher)
+    system_memory = types.ModuleType("comfy.system_memory")
+    system_memory.virtual_memory_available = lambda: 2**40
+    monkeypatch.setitem(sys.modules, "comfy.system_memory", system_memory)
     comfy = types.ModuleType("comfy")
     comfy.model_management = types.SimpleNamespace(soft_empty_cache=lambda: None)
     monkeypatch.setitem(sys.modules, "comfy", comfy)
@@ -68,13 +79,14 @@ def _node(segment=None, saved=False, **inputs):
     return {"class_type": "Test", "inputs": inputs, "_meta": metadata}
 
 
-def _cache(caches, mode):
+def _cache(caches, mode, key_class=None):
+    key_class = key_class or caches.CacheKeySetID
     if mode == "classic":
-        return caches.HierarchicalCache(caches.CacheKeySetID)
+        return caches.HierarchicalCache(key_class)
     if mode == "lru":
-        return caches.LRUCache(caches.CacheKeySetID, max_size=100)
+        return caches.LRUCache(key_class, max_size=100)
     if mode == "ram":
-        return caches.RAMPressureCache(caches.CacheKeySetID)
+        return caches.RAMPressureCache(key_class)
     return caches.NullCache()
 
 
@@ -93,6 +105,74 @@ def _setup(runtime, mode, segments=3):
     scheduler = graph.ExecutionList(prompt, cache)
     scheduler.pendingNodes = dict.fromkeys(prompt.all_node_ids(), True)
     return scheduler
+
+
+@pytest.mark.parametrize("mode", ["classic", "lru", "ram"])
+def test_dual_keeps_only_the_latest_saved_first_pass(runtime, mode):
+    scheduler = _setup(runtime, mode)
+    references = []
+    for index in range(3):
+        latent_id = f"latent{index}"
+        artifact_id = f"saved{index}"
+        scheduler.dynprompt.get_node(artifact_id)["_meta"]["easy_media_reusable_first_pass"] = latent_id
+        latent = torch.ones(1024)
+        references.append(weakref.ref(latent))
+        _finish(scheduler, latent_id, latent)
+        _finish(scheduler, f"video{index}", "video")
+        _finish(scheduler, f"tail{index}", "tail")
+        del latent
+        _finish(scheduler, artifact_id, "demo")
+        assert all(ref() is None for ref in references[:-1])
+        assert references[-1]() is not None
+
+
+@pytest.mark.parametrize("mode", ["classic", "lru", "ram"])
+def test_dual_reuses_first_pass_across_upscale_edit(runtime, mode, monkeypatch):
+    graph, caches, _ = runtime
+    class TestNode:
+        INPUT_TYPES = staticmethod(dict)
+
+    monkeypatch.setitem(sys.modules["nodes"].NODE_CLASS_MAPPINGS, "Test", TestNode)
+    cache = _cache(caches, mode, caches.CacheKeySetInputSignature)
+
+    class Fingerprints:
+        async def get(self, node_id):
+            return None
+
+    def queue(index, upscale):
+        prompt = graph.DynamicPrompt({"project": _node(upscale=upscale)})
+        sample = f"sample{index}"
+        prompt.add_ephemeral_node(sample, _node(index, seed=42, segment_index=index), "project", "project")
+        artifact = _node(index, True, upscale=upscale, latent=[sample, 0])
+        artifact["_meta"]["easy_media_reusable_first_pass"] = sample
+        prompt.add_ephemeral_node("saved", artifact, "project", "project")
+
+        async def prepare():
+            await cache.set_prompt(prompt, prompt.original_prompt, Fingerprints())
+            subcache = await cache.ensure_subcache_for("project", prompt.ephemeral_prompt)
+            subcache.clean_unused()
+
+        asyncio.run(prepare())
+        scheduler = graph.ExecutionList(prompt, cache)
+        scheduler.pendingNodes = dict.fromkeys(prompt.all_node_ids(), True)
+        return scheduler, sample
+
+    scheduler, sample = queue(0, 1.25)
+    latent = torch.ones(1024)
+    reference = weakref.ref(latent)
+    _finish(scheduler, sample, latent)
+    del latent
+    _finish(scheduler, "saved", "demo")
+
+    scheduler, sample = queue(0, 1.5)
+    assert cache.get_local(sample).outputs[0] is reference()
+    _finish(scheduler, "saved", "demo")  # Only pass two and its artifact run.
+    assert reference() is not None
+
+    scheduler, sample = queue(1, 1.5)
+    _finish(scheduler, sample, torch.ones(1024))
+    _finish(scheduler, "saved", "demo")
+    assert reference() is None
 
 
 def _finish(scheduler, node_id, value):

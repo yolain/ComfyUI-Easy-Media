@@ -1,3 +1,34 @@
+import re
+
+
+_H3_SHOT_TIMESTAMP = re.compile(
+    r"(?P<header>\[Shot[ \t]+\d+\]\s+At[ \t]+)"
+    r"(?P<minutes>\d{2,}):(?P<seconds>[0-5]\d)\.(?P<millis>\d{3})(?!\d)"
+    r"|<d>.*?</d>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def shift_h3_shot_timestamps(prompt: str, offset_ms: int) -> str:
+    """Offset H3 shot cues while preserving spoken text and reference timecodes."""
+    if not offset_ms:
+        return prompt
+
+    def shift(match: re.Match[str]) -> str:
+        header = match["header"]
+        if header is None:
+            return match[0]
+        milliseconds = (
+            int(match["minutes"]) * 60_000 + int(match["seconds"]) * 1000
+            + int(match["millis"]) + offset_ms
+        )
+        minutes, remainder = divmod(milliseconds, 60_000)
+        seconds, millis = divmod(remainder, 1000)
+        return f"{header}{minutes:02d}:{seconds:02d}.{millis:03d}"
+
+    return _H3_SHOT_TIMESTAMP.sub(shift, prompt)
+
+
 T2V_TEMPLATE = """你是一位电影导演，旨在为用户输入的原始prompt添加电影元素，改写为优质（英文）Prompt，使其完整、具有表现力注意，输出必须是英文！
 任务要求：
 1. 对于用户输入的prompt,在不改变prompt的原意（如主体、动作）前提下，从下列电影美学设定中选择不超过4种合适的时间、光源、光线强度、光线角度、对比度、饱和度、色调、拍摄角度、镜头大小、构图的电影设定细节,将这些内容添加到prompt中，让画面变得更美，注意，可以任选，不必每项都有

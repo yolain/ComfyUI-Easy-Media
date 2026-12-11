@@ -1260,6 +1260,7 @@ class EasyMiniMaxH3HiResContinuity(io.ComfyNode):
                     max=32,
                 ),
                 io.Boolean.Input("video_anchor_only", default=True),
+                io.Vae.Input("vae", optional=True),
             ],
             outputs=[
                 io.Latent.Output("latent"),
@@ -1275,6 +1276,7 @@ class EasyMiniMaxH3HiResContinuity(io.ComfyNode):
         context_length: str = "22",
         video_transition_steps: int = 4,
         video_anchor_only: bool = True,
+        vae: Any | None = None,
     ) -> io.NodeOutput:
         if video_anchor_only:
             output, trim_frames = apply_hires_anchor_continuity(
@@ -1282,6 +1284,7 @@ class EasyMiniMaxH3HiResContinuity(io.ComfyNode):
                 previous_hires_latent=previous_hires_latent,
                 context_length=context_length,
                 anchor_length=str(REENCODED_ANCHOR_FRAMES),
+                vae=vae,
             )
             return io.NodeOutput(output, trim_frames)
         output, trim_frames = apply_hires_continuity(
@@ -1384,12 +1387,12 @@ class EasyH3ProjectContextLatentLoad(io.ComfyNode):
         )
 
     @classmethod
-    def execute(
+    def _latent_path(
         cls,
         project_name: str,
         segment_index: int,
         resolution: str = "high",
-    ) -> io.NodeOutput:
+    ) -> Path:
         if resolution not in {"high", "low", "checkpoint"}:
             raise ValueError("resolution must be 'high', 'low', or 'checkpoint'")
         safe_name = safe_h3_project_name(project_name)
@@ -1417,7 +1420,24 @@ class EasyH3ProjectContextLatentLoad(io.ComfyNode):
             raise ValueError("H3 context latent path escaped the project directory") from error
         if not latent_path.is_file():
             raise FileNotFoundError(f"H3 context latent was not found: {latent_path}")
-        return io.NodeOutput(load_h3_latent(latent_path))
+        return latent_path
+
+    @classmethod
+    def fingerprint_inputs(
+        cls, project_name: str, segment_index: int, resolution: str = "high",
+    ) -> tuple[str, int, int, int] | float:
+        try:
+            path = cls._latent_path(project_name, segment_index, resolution)
+            stat = path.stat()
+        except FileNotFoundError:
+            return float("nan")
+        return str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+    @classmethod
+    def execute(
+        cls, project_name: str, segment_index: int, resolution: str = "high",
+    ) -> io.NodeOutput:
+        return io.NodeOutput(load_h3_latent(cls._latent_path(project_name, segment_index, resolution)))
 
 
 class EasyH3ConditioningCache(io.ComfyNode):

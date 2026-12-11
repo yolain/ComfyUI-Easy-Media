@@ -289,11 +289,13 @@ If the next segment needs a specific new framing rather than whatever the previo
 
 **Automatic application:** when `MultiTrack Task Output` builds a prompt with the default MiniMax reference-mode system prompt, it appends these rules, the incoming ones when the segment is not first and uses `context`, and the outgoing ones when the next segment uses `context`. They reach a rewriting LLM only through the `api` and `llm` prompt formats, because `default` and `promptRelay` do not output a system prompt. Custom system prompts, the base T2VA / I2VA / FL2VA / L2VA prompt, edit mode, and `context_drift` (including the legacy `context_swap`) are left unchanged.
 
-**Timestamps:** Easy Media does not shift prompt timestamps. They are read against the generated clip, which starts 0.92 s before the saved segment, so `[Shot 2] At 00:03.000` is expected to appear about 2.1 s into the saved file. Frames generated beyond the required length are discarded.
+**Timestamps.** Write shot cues from the start of the saved segment. For example, `[Shot 2] At 00:03.000` targets 3 seconds into that clip. MultiTrack adds the context prefix to the cue before conditioning, normally 22 frames (0.917 s at 24 fps). Keep dialogue associated with its shot. H3 interprets the cue through the prompt, so actual speech timing can still vary.
 
 > **Note:** These are conservative defaults based on how the pinned tail works and on third-party field reports, notably the chaining notes in [ComfyUI-H3-Motion-Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context) (the hold-then-change pattern). They have not been benchmarked in this project; adjust the `00:02.000` threshold and the wording against your own renders.
 
 #### Generation Ranges, Regeneration, and Version Retention
+
+When tuning Dual upscaling, requeue just the same clip with the same first-pass inputs and seed. The most recently completed clip can reuse its full first-pass latent while it remains in the ComfyUI execution cache.
 
 | Setting | Behavior |
 |---------|----------|

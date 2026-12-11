@@ -552,6 +552,33 @@ def test_h3_hires_continuity_uses_previous_video_and_freezes_current_audio(
     assert torch.all(audio_mask == 0)
 
 
+def test_h3_hires_continuity_reencodes_anchor_when_upscale_changes(monkeypatch, nested_tensor_module):
+    previous = _av_latent()
+    current = _av_latent(video_steps=12, height=3, width=4)
+    original_video, _ = previous["samples"]
+    _, current_audio = current["samples"]
+    anchor = torch.full((1, 24, 2, 3, 4), 10.)
+
+    def decode(samples):
+        assert torch.equal(samples, original_video[:, :, -2:])
+        return torch.zeros(5, 32, 32, 3)
+
+    def encode(images):
+        assert images.shape == (5, 48, 64, 3)
+        return anchor
+
+    monkeypatch.setattr(core, "_resize_frames", lambda images, width, height: images.new_zeros(
+        (images.shape[0], height, width, 3),
+    ))
+    result, frames = core.apply_hires_anchor_continuity(
+        current, previous, vae=types.SimpleNamespace(decode=decode, encode=encode),
+    )
+    video, audio = result["samples"].tensors
+    assert frames == 22
+    assert torch.equal(video[:, :, 5:7], anchor)
+    assert torch.equal(audio, current_audio)
+
+
 def test_trim_motion_context_latent_keeps_only_detached_cpu_av_tail(
     nested_tensor_module,
 ):

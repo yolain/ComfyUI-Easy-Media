@@ -707,6 +707,7 @@ def _load_minimax_node(monkeypatch):
         "easy_media.utils.h3_project": h3_project_module,
         "easy_media.utils.models": models_module,
         "easy_media.utils.minimax": utils_module,
+        "easy_media.utils.prompt_builder": import_module("utils.prompt_builder"),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -2199,6 +2200,12 @@ def test_project_memory_boundaries_follow_artifact_saves(monkeypatch, sampling_m
     assert boundaries[0]["class_type"] == "easy h3ProjectArtifact"
     assert "video_path" in boundaries[0]["inputs"]
     assert "context_latent" in boundaries[0]["inputs"]
+    first_pass = boundaries[0]["_meta"].get("easy_media_reusable_first_pass")
+    if sampling_mode == "dual" and not first_only:
+        assert first_pass.endswith("first_pass_sample_0")
+        assert result.expand[first_pass]["class_type"] == "SamplerCustomAdvanced"
+    else:
+        assert first_pass is None
     assert all(
         "easy_media_segment" not in node.get("_meta", {})
         for node in result.expand.values()
@@ -2211,6 +2218,67 @@ def test_project_memory_boundaries_follow_artifact_saves(monkeypatch, sampling_m
     )
     conditioning = _graph_node(result, "easy minimaxH3ToVideo")
     assert conditioning["_meta"]["easy_media_segment"] == 0
+
+
+def test_dual_context_retry_keeps_first_pass_inputs_when_upscale_changes(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(module._project_module, "has_h3_context_latent", lambda *args, **kwargs: True)
+    inputs = _h3_project_inputs(model_loader=[["loader", 0]], segment_start_number=[2], segment_count=[1])
+    inputs["tracks_info"][0]["tracks"][0]["segments"].append({
+        "start_frame": 120,
+        "end_frame": 240,
+        "content": {"task_mode": "l2v", "continuity_mode": "context"},
+    })
+
+    def expand(scale, upscaler):
+        module.GraphBuilder.set_default_prefix("project", 0, 0)
+        return module.EasyMultiTrackProject.execute(
+            **inputs, sampling_mode=_h3_sampling_mode(
+                "dual", upscale_by=[scale], upscale_model=[upscaler],
+            ),
+        ).expand
+
+    def branch(graph, output):
+        pending = [output]
+        nodes = {}
+        while pending:
+            node_id = pending.pop()
+            if node_id in graph and node_id not in nodes:
+                node = graph[node_id]
+                nodes[node_id] = node["inputs"]
+                pending.extend(
+                    value[0] for value in node["inputs"].values()
+                    if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                )
+        return nodes
+
+    before = expand(1.0, "None")
+    after = expand(1.5, "h3.safetensors")
+    first_pass = next(node_id for node_id in before if node_id.endswith("first_pass_sample_1"))
+    second_pass = next(node_id for node_id in before if node_id.endswith("second_pass_sample_1"))
+    assert branch(before, first_pass) == branch(after, first_pass)
+    assert branch(before, second_pass) != branch(after, second_pass)
+    cue = next(node_id for node_id in after if node_id.endswith("context_prompt_1"))
+    for suffix, key in (
+        (".conditioning_1", "prompt"),
+        (".second_pass_conditioning_1", "prompt"),
+        (".conditioning_cache_1", "task_output_ready"),
+    ):
+        node = next(node for node_id, node in after.items() if node_id.endswith(suffix))
+        assert node["inputs"][key] == [cue, 0]
+
+
+@pytest.mark.parametrize(("video_steps", "expected"), [(7, "01:00.817"), (2, "01:00.108")])
+def test_h3_context_prompt_offsets_shot_headers_using_the_actual_prefix(monkeypatch, video_steps, expected):
+    module = _load_minimax_node(monkeypatch)
+    prompt = (
+        "[Shot 1] Hold the incoming frame. Use <Video 1> at 00:02.000. "
+        "[Shot 2] At 00:59.900, the speaker says <d>[Shot 3] At 00:01.000</d>."
+    )
+    result = module._project_module.EasyH3ContextPrompt.execute(
+        prompt, _h3_context_latent(video_steps=video_steps), 22,
+    )
+    assert result.values == (prompt.replace("00:59.900", expected),)
 
 
 def test_multitrack_h3_project_prepends_shared_media_before_h3_conditioning(
@@ -6750,7 +6818,7 @@ def test_project_timing_keeps_native_nodes_and_inputs(monkeypatch):
     monkeypatch.setattr(
         module._project_module,
         "_timed_h3_project_graph",
-        lambda graph, _name, _segments=None: graph.finalize(),
+        lambda graph, _name, _segments=None, _first_passes=None: graph.finalize(),
     )
     module.GraphBuilder.set_default_prefix("timing", 0, 0)
     without_timing = module.EasyMultiTrackProject.execute(**inputs)
