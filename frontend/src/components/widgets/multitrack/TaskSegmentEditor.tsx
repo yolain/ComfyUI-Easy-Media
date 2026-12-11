@@ -1176,7 +1176,7 @@ export function TaskSegmentEditor({
             </div>
           )}
           {windowRoot && (windowRoot.id === segment.id || onTrackSegmentsContentChange) && (
-            <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-t border-border px-3 py-2">
+            <div className="flex shrink-0 flex-nowrap items-center gap-4 overflow-x-auto border-t border-border px-3 py-2">
               {([
                 {
                   field: 'context_window_continuation',
@@ -1191,7 +1191,7 @@ export function TaskSegmentEditor({
                   min: 5, step: 17,
                 },
               ] as const).map(({ field, label, value, min, step, ...limits }) => (
-                <div key={field} className="flex items-center gap-2">
+                <div key={field} className="flex shrink-0 items-center gap-2 whitespace-nowrap">
                   <span className="text-xs text-muted-foreground">{label}</span>
                   <NumberInput
                     key={windowRoot.id}

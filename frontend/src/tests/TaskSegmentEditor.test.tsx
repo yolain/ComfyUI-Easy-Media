@@ -297,8 +297,8 @@ describe('TaskSegmentEditor', () => {
       onContentChange: vi.fn(),
     }
     const { rerender } = render(<TaskSegmentEditor {...props} segment={child} />)
-    const continuation = screen.getByRole('spinbutton', { name: 'Motion continuation (%)' })
-    const overlap = screen.getByRole('spinbutton', { name: 'Context overlap (frames)' })
+    const continuation = screen.getByRole('spinbutton', { name: 'Carry (%)' })
+    const overlap = screen.getByRole('spinbutton', { name: 'Overlap (fr)' })
     expect((continuation as HTMLInputElement).value).toBe('70')
     expect((overlap as HTMLInputElement).value).toBe('39')
     fireEvent.change(continuation, { target: { value: '0' } })
@@ -313,7 +313,7 @@ describe('TaskSegmentEditor', () => {
     expect(props.onContentChange).not.toHaveBeenCalled()
 
     rerender(<TaskSegmentEditor {...props} segment={unrelated} />)
-    expect(screen.queryByRole('spinbutton', { name: 'Context overlap (frames)' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: 'Overlap (fr)' })).toBeNull()
   })
 
   it('stores the A/B prompt selection, edits B independently, and shows its tooltip on hover', async () => {
