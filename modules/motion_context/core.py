@@ -211,6 +211,11 @@ def _snap_context_frames(requested: int, available: int) -> int:
     return snapped
 
 
+def motion_context_frame_count(context_latent: dict[str, Any], requested: int) -> int:
+    available = _pixel_frames(int(_video_from_latent(context_latent).shape[2]))
+    return _snap_context_frames(requested, available)
+
+
 def _video_tail_from_latent(
     latent: dict[str, Any], frame_count: int
 ) -> tuple[list[torch.Tensor], list[int], int]:
@@ -829,8 +834,7 @@ def apply_masked_motion_context(
     geiru_drop: bool = False,
 ) -> tuple[Any, int, dict[str, Any]]:
     """Hold the preceding AV prefix in the target latent and keep later guides."""
-    available_frames = _pixel_frames(int(_video_from_latent(context_latent).shape[2]))
-    frames = _snap_context_frames(int(context_length), available_frames)
+    frames = motion_context_frame_count(context_latent, int(context_length))
     _ensure_native_layout()
     output = _hard_av_latent(
         latent, context_latent, frames, 0, 0, masked_hold=True, geiru_drop=geiru_drop
@@ -947,16 +951,24 @@ def apply_hires_anchor_continuity(
     previous_hires_latent: dict[str, Any],
     context_length: int | str = "22",
     anchor_length: int | str = str(REENCODED_ANCHOR_FRAMES),
+    vae: Any | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Hard-pin a re-encoded boundary anchor during ordinary hi-res refine."""
-    available_frames = _pixel_frames(int(_video_from_latent(previous_hires_latent).shape[2]))
-    context_frames = _snap_context_frames(int(context_length), available_frames)
+    context_frames = motion_context_frame_count(previous_hires_latent, int(context_length))
+    anchor = _video_anchor_from_context_latent(previous_hires_latent, int(anchor_length))
+    anchor_samples = anchor["samples"]
+    target_height, target_width = _video_from_latent(current_hires_latent).shape[-2:]
+    anchor_height, anchor_width = anchor_samples.shape[-2:]
+    if vae is not None and (anchor_height, anchor_width) != (target_height, target_width):
+        images = vae.decode(anchor_samples)
+        images = images.reshape(-1, *images.shape[-3:])
+        height, width = images.shape[1:3]
+        anchor = {"samples": vae.encode(_resize_frames(
+            images, width * target_width // anchor_width, height * target_height // anchor_height,
+        ))}
     output = _reencoded_anchor_av_latent(
         current_hires_latent,
-        _video_anchor_from_context_latent(
-            previous_hires_latent,
-            int(anchor_length),
-        ),
+        anchor,
         context_frames=context_frames,
         anchor_frames=int(anchor_length),
     )

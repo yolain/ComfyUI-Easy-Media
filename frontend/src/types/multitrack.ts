@@ -58,6 +58,8 @@ export interface MultiTrackSegmentContent {
   system_prompt?: string
   task_mode?: MultiTrackTaskMode
   continuity_mode?: MultiTrackContinuityMode
+  context_window_continuation?: number
+  context_window_overlap?: number
   ref_image_size?: MultiTrackRefImageSize
   images?: MultiTrackTaskImage[]
   mods?: MultiTrackTaskMod[]

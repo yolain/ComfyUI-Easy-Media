@@ -101,6 +101,8 @@ The first segment starts in Shot mode. Set subsequent segments individually or s
 
 To create a Context Window group, select consecutive tasks and choose **Context Window**. The first selected task starts the group, and all selected tasks except the last must have the same duration. The editor labels a group as `1`, `1-2`, `1-3`, and the project runs it as segment `1`. If you split a saved group and queue a later segment, the project tells you which segment to regenerate from. Context Window supports Single and Dual sampling and requires a ComfyUI build with `MiniMaxH3ContextWindows`.
 
+The controls below the prompt apply to the entire window group. **Motion continuation** defaults to 70% of the active sampling steps. Set it to 0% to sample the overlapping windows jointly from the start. **Context overlap** defaults to 39 frames and follows H3's 5, 22, 39, 56… frame grid. ComfyUI limits the effective overlap for short windows.
+
 #### 2. MultiTrack Project: Encoding, Sampling, and Segment Loops
 
 Connect the editor's `TRACKS_INFO` to `tracks_info`, then connect a `model_loader` containing the H3 model, CLIP, video VAE, and audio VAE. The node automatically expands the tasks in sequence, so no manual segment-index loop is needed:
@@ -289,11 +291,13 @@ If the next segment needs a specific new framing rather than whatever the previo
 
 **Automatic application:** when `MultiTrack Task Output` builds a prompt with the default MiniMax reference-mode system prompt, it appends these rules, the incoming ones when the segment is not first and uses `context`, and the outgoing ones when the next segment uses `context`. They reach a rewriting LLM only through the `api` and `llm` prompt formats, because `default` and `promptRelay` do not output a system prompt. Custom system prompts, the base T2VA / I2VA / FL2VA / L2VA prompt, edit mode, and `context_drift` (including the legacy `context_swap`) are left unchanged.
 
-**Timestamps:** Easy Media does not shift prompt timestamps. They are read against the generated clip, which starts 0.92 s before the saved segment, so `[Shot 2] At 00:03.000` is expected to appear about 2.1 s into the saved file. Frames generated beyond the required length are discarded.
+**Timestamps.** Write shot cues from the start of the saved segment. For example, `[Shot 2] At 00:03.000` targets 3 seconds into that clip. MultiTrack adds the context prefix to English and Chinese shot cues and structured Chinese dialogue ranges before conditioning, normally 22 frames (0.917 s at 24 fps). Keep dialogue associated with its shot. H3 interprets the cue through the prompt, so actual speech timing can still vary.
 
 > **Note:** These are conservative defaults based on how the pinned tail works and on third-party field reports, notably the chaining notes in [ComfyUI-H3-Motion-Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context) (the hold-then-change pattern). They have not been benchmarked in this project; adjust the `00:02.000` threshold and the wording against your own renders.
 
 #### Generation Ranges, Regeneration, and Version Retention
+
+When tuning Dual upscaling, requeue just the same clip with the same first-pass inputs and seed. A single temporary disk checkpoint holds the latest Dual first pass for reuse. ComfyUI can release the full sampling tensors after saving the clip.
 
 | Setting | Behavior |
 |---------|----------|

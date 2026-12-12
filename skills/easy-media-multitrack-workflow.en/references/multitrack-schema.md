@@ -168,7 +168,7 @@ These rules apply to tasks with `task_mode: "ref"` and `continuity_mode: "contex
 - **Pictures define identity only**: do not use `<Picture N>` as the first-frame or composition anchor for `[Shot 1]`. Continuation does not use `<Video N>` or `[video continuation]`.
 - **When a `context` segment follows, end on motion**: do not write "ends", "arrives", "settles", "centered" or "slows down". Do not cut or start new dialogue in the final second.
 - **For an explicit new composition**: use a `shot` segment with keyframes instead of `context`.
-- **Timestamps**: timestamps in the prompt refer to the generated segment, which starts about 0.92 seconds before the saved segment. The node does not shift them automatically.
+- Write shot cues such as `[Shot 2] At 00:03.000` relative to the start of the saved segment. MultiTrack adds the context prefix to English and Chinese shot cues and structured Chinese dialogue ranges before encoding the prompt. Keep the dialogue with its shot, since the cue guides generation and actual speech timing can vary.
 
 When `system_prompt` is empty, the task output node automatically appends the same rules to the default MiniMax reference system prompt: the incoming rule applies when the segment is not the first and uses `context`; the outgoing rule applies when the next segment uses `context`. The rules reach the LLM doing the rewriting only through the `api` and `llm` prompt formats; `default` and `promptRelay` do not output a system prompt. If a custom `system_prompt` is filled in, nothing is appended, so you must write the rules yourself.
 

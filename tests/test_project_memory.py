@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import logging
 import sys
 import types
 import weakref
@@ -32,24 +31,32 @@ def runtime(monkeypatch):
     package = types.ModuleType("comfy_execution")
     package.__path__ = [str(comfy_root / "comfy_execution")]
     monkeypatch.setitem(sys.modules, "comfy_execution", package)
-    provider = types.ModuleType("comfy_execution.cache_provider")
-    provider._has_cache_providers = lambda: False
-    provider._get_cache_providers = lambda: ()
-    provider._contains_self_unequal = lambda value: False
-    provider.CacheValue = object
-    provider._logger = logging.getLogger(__name__)
-    monkeypatch.setitem(sys.modules, "comfy_execution.cache_provider", provider)
     node_types = types.ModuleType("comfy.comfy_types.node_typing")
     node_types.ComfyNodeABC = object
     node_types.InputTypeDict = dict
     node_types.InputTypeOptions = dict
     monkeypatch.setitem(sys.modules, "comfy.comfy_types.node_typing", node_types)
+    # The scheduler tests use legacy stub nodes, so they do not need the V3
+    # schema implementation or its media dependencies.
+    api_internal = types.ModuleType("comfy_api.internal")
+    api_internal._ComfyNodeInternal = type("_ComfyNodeInternal", (), {})
+    monkeypatch.setitem(sys.modules, "comfy_api.internal", api_internal)
+    api_latest = types.ModuleType("comfy_api.latest")
+    api_latest._io = types.SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "comfy_api.latest", api_latest)
+    api_caching = types.ModuleType("comfy_api.latest._caching")
+    api_caching.CacheContext = api_caching.CacheProvider = api_caching.CacheValue = object
+    monkeypatch.setitem(sys.modules, "comfy_api.latest._caching", api_caching)
+    _load("comfy_execution.cache_provider", comfy_root / "comfy_execution/cache_provider.py", monkeypatch)
     nodes = types.ModuleType("nodes")
     nodes.NODE_CLASS_MAPPINGS = {}
     monkeypatch.setitem(sys.modules, "nodes", nodes)
     patcher = types.ModuleType("comfy.model_patcher")
     patcher.is_model_patcher_output = lambda value: False
     monkeypatch.setitem(sys.modules, "comfy.model_patcher", patcher)
+    system_memory = types.ModuleType("comfy.system_memory")
+    system_memory.virtual_memory_available = lambda: 2**40
+    monkeypatch.setitem(sys.modules, "comfy.system_memory", system_memory)
     comfy = types.ModuleType("comfy")
     comfy.model_management = types.SimpleNamespace(soft_empty_cache=lambda: None)
     monkeypatch.setitem(sys.modules, "comfy", comfy)
@@ -101,6 +108,58 @@ def _finish(scheduler, node_id, value):
     scheduler.blocking[node_id] = {}
     scheduler.pendingNodes[node_id] = True
     scheduler.complete_node_execution()
+
+
+@pytest.mark.parametrize("mode", ["classic", "lru", "ram"])
+def test_dual_checkpoint_key_tracks_first_pass_inputs_and_releases_cache(runtime, mode, monkeypatch):
+    graph, caches, _ = runtime
+    h3_cache = _load(
+        "h3_first_pass_cache_under_test",
+        Path(__file__).resolve().parents[1] / "utils/h3_first_pass_cache.py",
+        monkeypatch,
+    )
+
+    class TestNode:
+        INPUT_TYPES = staticmethod(dict)
+
+    class Fingerprints:
+        async def get(self, node_id):
+            return None
+
+    monkeypatch.setitem(sys.modules["nodes"].NODE_CLASS_MAPPINGS, "Test", TestNode)
+    cache = _cache(caches, mode)
+    cache.key_class = caches.CacheKeySetInputSignature
+
+    def queue(upscale, seed):
+        prompt = graph.DynamicPrompt({"project": _node(upscale=upscale)})
+        for node_id, node in {
+            "sample": _node(0, seed=seed),
+            "checkpoint": _node(0, latent=["sample", 0]),
+            "saved": _node(0, True, upscale=upscale, latent=["checkpoint", 0]),
+        }.items():
+            prompt.add_ephemeral_node(node_id, node, "project", "project")
+
+        async def prepare():
+            await cache.set_prompt(prompt, prompt.original_prompt, Fingerprints())
+            subcache = await cache.ensure_subcache_for("project", prompt.ephemeral_prompt)
+            subcache.clean_unused()
+
+        asyncio.run(prepare())
+        scheduler = graph.ExecutionList(prompt, cache)
+        scheduler.pendingNodes = dict.fromkeys(prompt.all_node_ids(), True)
+        return scheduler, h3_cache.h3_first_pass_cache_key(scheduler, "checkpoint")
+
+    scheduler, key = queue(1.25, 42)
+    assert key is not None
+    latent = torch.ones(1024)
+    reference = weakref.ref(latent)
+    _finish(scheduler, "sample", latent)
+    _finish(scheduler, "checkpoint", latent)
+    del latent
+    _finish(scheduler, "saved", "demo")
+    assert reference() is None
+    assert queue(1.5, 42)[1] == key
+    assert queue(1.5, 43)[1] != key
 
 
 @pytest.mark.parametrize("mode", ["classic", "lru", "ram", "none"])

@@ -50,6 +50,8 @@ from .video import extract_video_audio
 H3_FRAME_STEP = 17
 H3_FRAME_REMAINDER = 5
 H3_CONTEXT_WINDOW_MODE = "context_window"
+H3_CONTEXT_WINDOW_DEFAULT_OVERLAP = 39
+H3_CONTEXT_WINDOW_DEFAULT_CONTINUATION = 70
 H3_PROJECT_VERSION_LIMIT = 10
 _PROJECT_NAME_PATTERN = re.compile(r"[^\w\-. ()\u3400-\u9fff]+", re.UNICODE)
 _WINDOWS_RESERVED_PROJECT_NAMES = {
@@ -425,6 +427,18 @@ def minimax_frame_count(
     return H3_FRAME_REMAINDER + max(0, grid_index) * H3_FRAME_STEP
 
 
+def h3_context_window_settings(content: dict[str, Any]) -> dict[str, int]:
+    """Read group-wide sampling options from the starting task."""
+    return {
+        "continuation_percent": min(100, max(0, _frame_value(
+            content.get("context_window_continuation"), H3_CONTEXT_WINDOW_DEFAULT_CONTINUATION,
+        ))),
+        "context_overlap": minimax_frame_count(_frame_value(
+            content.get("context_window_overlap"), H3_CONTEXT_WINDOW_DEFAULT_OVERLAP,
+        )),
+    }
+
+
 def h3_second_pass_dimensions(
     width: int, height: int, has_second_pass: bool, upscale_by: float
 ) -> tuple[int, int]:
@@ -573,6 +587,7 @@ def compact_h3_task_segments(info: dict[str, Any]) -> list[dict[str, Any]]:
         if source_index != index:
             compact[-1]["source_task_index"] = source_index
         if len(group) > 1:
+            compact[-1]["window_settings"] = h3_context_window_settings(content)
             compact[-1]["window_members"] = [
                 [member["task"].get("id"), member["start_frame"], member["end_frame"]]
                 for _, member in group
@@ -788,6 +803,7 @@ def has_h3_first_pass_checkpoint(
     geiru_drop: bool = False,
     geiru_context_frames: int = 0,
     require_full_span: bool = False,
+    window_settings: dict[str, int] | None = None,
 ) -> bool:
     """Return whether the active segment generation can resume at pass two."""
     safe_name = safe_h3_project_name(project_name)
@@ -816,6 +832,7 @@ def has_h3_first_pass_checkpoint(
         or checkpoint.get("geiru_drop", False) != geiru_drop
         or checkpoint.get("geiru_context_frames", 0) != geiru_context_frames
         or (require_full_span and not (checkpoint.get("first_pass_full_span") or geiru_drop))
+        or (window_settings is not None and checkpoint.get("window_settings") != window_settings)
     ):
         return False
     checkpoint_path = (project_dir / str(filename)).resolve()

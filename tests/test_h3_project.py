@@ -326,6 +326,14 @@ def test_first_pass_checkpoint_requires_marker_and_existing_context_latent(tmp_p
     manifest["segments"]["0"]["generations"]["1"]["first_pass_full_span"] = True
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     assert has_h3_first_pass_checkpoint("demo", 0, tmp_path, require_full_span=True)
+    window_settings = {"continuation_percent": 70, "context_overlap": 39}
+    assert not has_h3_first_pass_checkpoint("demo", 0, tmp_path, window_settings=window_settings)
+    manifest["segments"]["0"]["generations"]["1"]["window_settings"] = window_settings
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert has_h3_first_pass_checkpoint("demo", 0, tmp_path, window_settings=window_settings)
+    assert not has_h3_first_pass_checkpoint(
+        "demo", 0, tmp_path, window_settings={**window_settings, "continuation_percent": 0},
+    )
     assert has_h3_first_pass_checkpoint("demo", 0, tmp_path, geiru_drop=True) is False
     manifest["segments"]["0"]["generations"]["1"]["geiru_drop"] = True
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")

@@ -195,6 +195,8 @@
     "applyPromptToAllDescription": "The non-empty user prompts from this segment will replace the matching prompts in every task segment. Prompt A replaces A and prompt B replaces B; empty prompts leave existing content unchanged.",
     "applyPromptToAllConfirm": "Replace all",
     "taskNumber": "Segment {n}",
+    "contextWindowContinuation": "Carry (%)",
+    "contextWindowOverlap": "Overlap (fr)",
     "contextWindowUnavailable": "Context Window needs a preceding generated task and a long enough span. The two preceding tasks in an existing window group must have the same duration.",
     "taskMode": "Task mode",
     "taskModeTooltip": "Choose how this segment produces video. Passthrough skips sampling, uses the source video when available, and otherwise outputs black video.",
