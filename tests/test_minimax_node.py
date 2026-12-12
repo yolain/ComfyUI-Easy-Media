@@ -709,7 +709,6 @@ def _load_minimax_node(monkeypatch):
         "easy_media.utils.h3_project": h3_project_module,
         "easy_media.utils.models": models_module,
         "easy_media.utils.minimax": utils_module,
-        "easy_media.utils.prompt_builder": import_module("utils.prompt_builder"),
     }
     for name, module in modules.items():
         monkeypatch.setitem(sys.modules, name, module)
@@ -2301,6 +2300,7 @@ def test_h3_context_prompt_offsets_chinese_shots_and_dialogue_ranges(monkeypatch
     module = _load_minimax_node(monkeypatch)
     prompt = (
         "[Shot 1] 反打特寫。參考 <Video 1> 的 00:05.000。\n"
+        "[Shot 2] 在 00:01.000 至 00:01.500 期間說：<d>好。</d>\n"
         "在 00:00.600 至 00:02.300 期間說：<d>[Chinese] 是她。</d>\n"
         "[Shot 7] 在 00:07.500 時切到兩人擁抱。\n"
         "在 00:08.300 至 00:10.900 期間說：<d>[Chinese] 熏，我想起来了。</d>"
@@ -2309,6 +2309,7 @@ def test_h3_context_prompt_offsets_chinese_shots_and_dialogue_ranges(monkeypatch
     result = module._project_module.EasyH3ContextPrompt.execute(prompt, _h3_context_latent(), 22)
     expected = (
         "[Shot 1] 反打特寫。參考 <Video 1> 的 00:05.000。\n"
+        "[Shot 2] 在 00:01.917 至 00:02.417 期間說：<d>好。</d>\n"
         "在 00:01.517 至 00:03.217 期間說：<d>[Chinese] 是她。</d>\n"
         "[Shot 7] 在 00:08.417 時切到兩人擁抱。\n"
         "在 00:09.217 至 00:11.817 期間說：<d>[Chinese] 熏，我想起来了。</d>"

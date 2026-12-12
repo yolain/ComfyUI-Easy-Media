@@ -2,11 +2,11 @@ import re
 
 
 _H3_TIMESTAMP = r"\d{2,}:[0-5]\d\.\d{3}(?!\d)"
+_H3_CUE_TIME = rf"{_H3_TIMESTAMP}(?:\s*(?:至|到)\s*{_H3_TIMESTAMP})?"
 _H3_TIMED_CUE = re.compile(
     rf"<d>.*?</d>"
-    rf"|\[Shot[ \t]+\d+\]\s+(?:At[ \t]+|在\s*){_H3_TIMESTAMP}"
-    rf"|(?:^[ \t]*在|(?<=必须)在|(?<=必須)在)\s*{_H3_TIMESTAMP}"
-    rf"(?:\s*(?:至|到)\s*{_H3_TIMESTAMP})?\s*(?:期间|期間|时|時|之前|前)",
+    rf"|\[Shot[ \t]+\d+\]\s+(?:At[ \t]+|在\s*){_H3_CUE_TIME}"
+    rf"|(?:^[ \t]*在|(?<=必须)在|(?<=必須)在)\s*{_H3_CUE_TIME}\s*(?:期间|期間|时|時|之前|前)",
     re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 _H3_TIMECODE = re.compile(_H3_TIMESTAMP)
