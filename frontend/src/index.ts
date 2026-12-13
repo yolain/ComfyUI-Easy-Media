@@ -1,6 +1,7 @@
 import { DEFAULT_BEAUTY_PRESET, type BeautyPreset } from '@/lib/face-beauty'
 import { preserveFaceBeautyNodeSize } from '@/lib/face-beauty-node-size'
 import { addInlineStyles } from "@/lib/add-stylesheet";
+import { migrateStreetViewInputs } from '@/lib/street-view'
 import { installWidgetTheme } from '@/lib/widget-theme'
 import { getEasyMediaSyncPlayMenuItems, installEasyMediaSyncPlay } from "@/lib/sync-play";
 import { preserveTimelineEditorNodeSize } from "@/lib/timeline-node-size";
@@ -28,7 +29,7 @@ declare global {
 
 const [
   { createReactWidget },
-  { FaceBeautyWidget, TimelineWidget, MultiTrackWidget, MultiImagesLoaderWidget, CompareVideoWidget, PromptEnhancerAccountWidget, ProjectVideoCombineWidget },
+  { StreetViewWidget, FaceBeautyWidget, TimelineWidget, MultiTrackWidget, MultiImagesLoaderWidget, CompareVideoWidget, PromptEnhancerAccountWidget, ProjectVideoCombineWidget },
   { createDefaultTimelineData },
   { createDefaultTrackData },
 ] = await Promise.all([
@@ -72,8 +73,15 @@ comfyApp.registerExtension({
     installProjectSamplingPreview(nodeType, nodeData, comfyApp)
   },
 
+  nodeCreated(node) {
+    if (node.comfyClass === 'easy streetViewToVideo') {
+      node.setSize([Math.max(420, node.size[0]), Math.max(680, node.size[1])])
+    }
+  },
+
   beforeConfigureGraph(graphData) {
     migratePromptEnhancerInputs(graphData)
+    migrateStreetViewInputs(graphData)
   },
 
   getNodeMenuItems(node) {
@@ -83,6 +91,12 @@ comfyApp.registerExtension({
 
   getCustomWidgets() {
     return {
+      EASY_STREET_VIEW: createReactWidget<string>(StreetViewWidget, {
+        defaultValue: '37.8199,-122.4783',
+        disposeOnNodeRemoved: true,
+        keepResponsiveWidthInLiteGraph: true,
+        domWidgetOptions: { getMinHeight: () => 344, hideOnZoom: false, serialize: true },
+      }),
       EASY_FACE_BEAUTY: createReactWidget<BeautyPreset>(FaceBeautyWidget, {
         defaultValue: JSON.stringify(DEFAULT_BEAUTY_PRESET),
         disposeOnNodeRemoved: true,

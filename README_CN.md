@@ -367,6 +367,15 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 > 已整合 SaveVideoRGBA 节点包的视频保存节点，并进行了功能完善。支持视频导出，可自定义输出路径、文件名前缀、帧率等参数。
 
 
+### 360° 环绕帧
+
+在 `EasyUse/Video` 下选择节点。输出为按时间排列的 `IMAGE` 批次，默认 1920×1080、30 fps、10 秒，共 300 帧，约占 6.95 GiB 内存。可先对图像批次做后处理，再将图像和帧率接到官方「创建视频」节点，最后连接「保存视频」。旧工作流需重新连接原有的 VIDEO 输出。街景帧不含底部界面。
+
+- **全景图转 360° 环绕帧** 接收一张 2:1 图片。默认使用柱面投影。球形全景照片请选择「等距柱状」。柱面图的垂直覆盖有限，超出范围时请减小俯仰角或视场角。
+- **Google 街景转 360° 环绕帧** 在地图上方输入地名或地址，按 Enter 搜索并选择结果。也可输入 `纬度,经度` 或完整街景链接，不支持分享短链。在 MapLibre 地图上拖动平移，使用滚轮或 + / − 缩放。使用 OpenFreeMap 提供的 OpenStreetMap 矢量底图，无需 API Key。地名跟随 ComfyUI 语言设置，优先匹配简体或繁体中文，缺少译名时显示当地名称。Photon 搜索结果的语言可能与地图不同。单击地图更新坐标，双击进入该位置的街景，或点击「进入街景」预览中心点，再点「返回地图」重新选点。
+  - 地名和地址搜索使用 [Photon](https://github.com/komoot/photon) 和 [OpenStreetMap](https://www.openstreetmap.org/copyright) 数据。坐标直接定位。街景内拖动和移动仅用于预览，导出位置以节点保存的坐标或链接为准。从链接中的朝向开始顺时针旋转，缺省朝向为正北。俯仰角固定为 0°，水平视场角为 90°。默认搜索半径 50 米。街景采集要求分辨率至少为 640×360，总帧数至少为 12 帧。
+  - 无需 API 密钥。在 ComfyUI 所用的 Python 环境中运行 `python -m pip install playwright` 和 `python -m playwright install chromium`。执行工作流时，服务端在独立的 Chromium 中打开街景并逐帧录制。请确保所选位置有完整街景覆盖，并获得视频导出授权。网络速度、同意弹窗和页面改版可能影响录制。
+
 ## 开发测试
 
 1. 在 ComfyUI-Easy-Media 目录下创建一个 `config.yaml` 文件，添加以下内容，表示使用前端开发环境：
@@ -516,7 +525,15 @@ bun run build:release
       <td>将图像列表或批次拆分为多个单图像输出</td>
     </tr>
     <tr>
-      <td rowspan="4">🎬 视频操作 Video Operations</td>
+      <td rowspan="6">🎬 视频操作 Video Operations</td>
+      <td>easy panoramaToVideo</td>
+      <td>将 2:1 全景图转换为环绕帧</td>
+    </tr>
+    <tr>
+      <td>easy streetViewToVideo</td>
+      <td>按选定街景位置生成环绕帧</td>
+    </tr>
+    <tr>
       <td>easy saveVideo</td>
       <td>将图片和可选音频保存为视频文件</td>
     </tr>

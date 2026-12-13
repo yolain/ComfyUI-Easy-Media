@@ -1,4 +1,19 @@
 {
+  "streetView": {
+    "mapFailed": "Map unavailable. Check your connection and WebGL settings or enter coordinates.",
+    "search": "Search places or addresses",
+    "submit": "Search",
+    "clear": "Clear search",
+    "empty": "No places found. Try another name or coordinates.",
+    "failed": "Search failed. Retry or enter coordinates.",
+    "map": "Location map",
+    "in": "Zoom in",
+    "out": "Zoom out",
+    "placeholder": "Coordinates or Street View URL",
+    "open": "Street View",
+    "back": "Back to map",
+    "street": "Google Street View preview"
+  },
   "common": {
     "cancel": "Cancel",
     "save": "Save",

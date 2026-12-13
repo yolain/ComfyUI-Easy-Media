@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -154,3 +155,43 @@ def test_golden_camera_centers_match_typescript_contract():
 def test_projection_rejects_invalid_shapes_and_sizes(image, width, height):
     with pytest.raises(ValueError):
         equirectangular_to_perspective(image, panorama_view(), width, height)
+
+
+@pytest.mark.parametrize(("direction", "quarter"), [("clockwise", .75), ("counterclockwise", .25)])
+def test_turn_returns_one_image_batch_without_duplicate_endpoint(direction, quarter):
+    progress = []
+    images = _PANORAMA.render_panorama_frames(
+        coordinate_panorama(720, 360), width=160, height=90, fps=4,
+        seconds=1, start_yaw=0, pitch=0, hfov=90, direction=direction,
+        projection="cylindrical", progress=progress.append,
+    )
+    assert images.shape == (4, 90, 160, 3)
+    assert images.dtype == torch.float32
+    assert progress == [1, 2, 3, 4]
+    assert images[[0, 1, 3], 45, 80, 0].tolist() == pytest.approx([.5, quarter, 1 - quarter], abs=.005)
+
+
+def test_street_frames_are_normalized_once():
+    rgb = np.array([[[0, 128, 255]]], dtype=np.uint8)
+    frames = _PANORAMA.collect_frames(iter([rgb]), 1, 1, 1, lambda _: None)
+    assert frames[0, 0, 0].tolist() == pytest.approx([0, 128 / 255, 1])
+
+
+def test_incomplete_capture_does_not_return_uninitialized_pixels():
+    with pytest.raises(ValueError, match="received 0"):
+        _PANORAMA.collect_frames(iter([]), 1, 2, 2, lambda _: None)
+
+
+def test_seam_blends_first_and_last_columns():
+    image = coordinate_panorama(720, 360)
+    view = equirectangular_to_perspective(image, panorama_view(yaw=180), 3, 3)
+    assert center_pixel(view)[0].item() == pytest.approx(.5, abs=.001)
+
+
+def test_turn_rejects_non_panorama():
+    with pytest.raises(ValueError, match="2:1"):
+        _PANORAMA.render_panorama_frames(
+            torch.zeros(1, 128, 128, 3), width=160, height=90,
+            fps=4, seconds=1, start_yaw=0, pitch=0, hfov=90, direction="clockwise",
+            projection="equirectangular", progress=lambda _: None,
+        )

@@ -356,6 +356,15 @@ Segments display their Shot / Context mode to help review joins. Selecting an ol
 
 The `trim_frame_count` parameter defaults to `-1`, which keeps all frames of the merged video. When set to a value greater than `0`, the node calculates the duration based on the merged video's frame rate and uses FFmpeg to trim the final video.
 
+### 360° panorama frames
+
+Both nodes under `EasyUse/Video` output a chronological `IMAGE` batch. The default 300 frames at 1920×1080 (10 seconds at 30 fps) use about 6.95 GiB of RAM. Process the batch, then connect the images and fps to ComfyUI’s **Create Video** and connect its output to **Save Video**. Reconnect any previous VIDEO links. Street View frames omit the footer.
+
+- **Panorama to 360° Frames** takes one 2:1 image. Choose cylindrical (default) or equirectangular for spherical photos. Reduce pitch or field of view if the camera exceeds the cylinder's vertical coverage.
+- **Google Street View to 360° Frames** searches for a place or address when you press Enter above the map. Select a result to center the map, or enter `latitude,longitude` or a full Street View URL. Short links are unsupported. Drag the MapLibre map to pan. Zoom with the wheel or + / −. OpenFreeMap supplies OpenStreetMap vector tiles without an API key. Labels follow the ComfyUI language when available and fall back to local names. Photon search results may use a different language. Click to update the coordinates. Double-click to enter Street View at that point, or select **Street View** to preview the center. Choose **Back to map** to change the selection.
+  - Place searches use [Photon](https://github.com/komoot/photon) and [OpenStreetMap](https://www.openstreetmap.org/copyright) data. Coordinates are handled locally. Moving inside the preview does not change the saved location. The export uses the saved coordinates or URL and turns clockwise starting at the heading in the link, or north when omitted. Pitch is fixed at 0° and horizontal field of view at 90°. The default search radius is 50 m. Capture requires at least 640×360 and 12 frames in total.
+  - No API key is required. Run `python -m pip install playwright` and `python -m playwright install chromium` in the ComfyUI Python environment. On execution the server opens Street View in an isolated Chromium and captures a full turn frame by frame. Use a location with full coverage and authorization for video export. Page changes, slow loading and consent screens may interrupt capture.
+
 ## Development & Testing
 
 1. Create a `config.yaml` file in the ComfyUI-Easy-Media directory and add the following content to enable frontend development mode:
@@ -505,7 +514,15 @@ bun run build:release
       <td>Split an image list or batch into multiple single-image outputs</td>
     </tr>
     <tr>
-      <td rowspan="5">🎬 Video Operations</td>
+      <td rowspan="7">🎬 Video Operations</td>
+      <td>easy panoramaToVideo</td>
+      <td>Pan around a 2:1 panorama</td>
+    </tr>
+    <tr>
+      <td>easy streetViewToVideo</td>
+      <td>Render frames from a selected Street View location</td>
+    </tr>
+    <tr>
       <td>easy saveVideo</td>
       <td>Save images and optional audio as video file</td>
     </tr>
