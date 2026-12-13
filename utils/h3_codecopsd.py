@@ -15,6 +15,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -173,7 +174,15 @@ class CodecReferences:
         area = min(768 * 1344, max(320 * 576, width * height))
         ratio = (area - 480 * 832) / (768 * 1344 - 480 * 832)
         self.drop = 0.66 * (1 - ratio) + 0.70 * ratio
-        self.jobs: list[Future[Masks]] = []
+        self.jobs: list[Future[tuple[Masks, float]]] = []
+        self.worker_seconds = 0.0
+        self.wait_seconds = 0.0
+        self.stats: dict[str, int] = {}
+
+    def _analyze(self, pixels: np.ndarray, samples: list[int]) -> tuple[Masks, float]:
+        start = perf_counter()
+        masks = _masks(self.reader, pixels, self.drop, samples)
+        return masks, perf_counter() - start
 
     def prepare(self, frames: torch.Tensor, samples: list[int] | None = None) -> torch.Tensor:
         height, width = frames.shape[1:3]
@@ -181,11 +190,15 @@ class CodecReferences:
         pixels = frames[..., :3].float().clamp(0, 1).mul_(255).round_().byte().cpu().contiguous().numpy()
         if size != (width, height):
             pixels = np.stack([np.asarray(Image.fromarray(f).resize(size, Image.Resampling.LANCZOS)) for f in pixels])
-        self.jobs.append(self.pool.submit(_masks, self.reader, pixels, self.drop, samples or [0]))
+        self.jobs.append(self.pool.submit(self._analyze, pixels, samples or [0]))
         return torch.from_numpy(pixels).float().div_(255)
 
     def encode(self, clip: Any, tokens: Any, blocks: list[dict[str, Any]]) -> tuple[Any, dict[str, Any]]:
-        results = [job.result() for job in self.jobs]
+        start = perf_counter()
+        completed = [job.result() for job in self.jobs]
+        self.wait_seconds = perf_counter() - start
+        self.worker_seconds = sum(seconds for _, seconds in completed)
+        results = [result for result, _ in completed]
         masks = [mask for _, vision in results for mask in vision]
         if masks:
             conditioning, rows = _encode_vision(clip, tokens, masks)
@@ -195,8 +208,8 @@ class CodecReferences:
         visual = (block for block in blocks if block["kind"] != "audio")
         for block, (keep, _) in zip(visual, results, strict=True):
             block["codecopsd"] = {"keep": keep, "text_rows": rows}
-        return conditioning, {
-            "pruning": "default", "drop": self.drop, "vlm_drop": bool(masks),
+        self.stats = {
             "kept": sum(int(keep.sum()) for keep, _ in results),
             "total": sum(keep.numel() for keep, _ in results),
         }
+        return conditioning, {"pruning": "default", "drop": self.drop, "vlm_drop": bool(masks), **self.stats}

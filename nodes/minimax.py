@@ -29,6 +29,8 @@ from ..modules.motion_context.core import (
 from ..modules.motion_context.drift_control_av import apply_context_swap_drift_control
 from ..utils import log_node_info, log_stage_time, synchronize_execution_device
 from ..utils.h3_codecopsd import CodecReferences, codec_reader
+from ..utils.h3_vlm import ReferenceRun
+from ..utils.h3_ref2va import CODEC_NODE_ID, REFERENCE_BRIDGE_NODE_ID, Ref2VAOptions, ref2va_input
 from ..utils.h3_project import (
     choose_h3_generation,
     compact_h3_task_segments,
@@ -77,8 +79,6 @@ AUDIO_LATENT_FPS = 40
 MAX_REF_IMAGES = 9
 MAX_REF_VIDEOS = 3
 MAX_REF_AUDIOS = 3
-REFERENCE_BRIDGE_NODE_ID = "easy MiniMaxH3ReferenceToVideoBridge"
-CODEC_NODE_ID = "easy codecOPSDRef2VAEncode"
 TYPE_TRACKS_INFO = io.Custom(io_type="TRACKS_INFO")
 TYPE_H3_REF_LIST = io.Custom(io_type="H3_REF_LIST")
 TYPE_H3_REF_MODS = io.Custom(io_type="H3_REF_MODS")
@@ -907,10 +907,6 @@ def _encode_h3_references(
     return io.NodeOutput(conditioning, latent)
 
 
-def _reference_encoder_id() -> str:
-    return CODEC_NODE_ID if codec_reader() is not None else REFERENCE_BRIDGE_NODE_ID
-
-
 def _reference_schema(node_id: str, display_name: str) -> io.Schema:
     """Use fixed ports for both internal nodes so expanded graphs need no Autogrow."""
     sizing = []
@@ -950,6 +946,8 @@ def _reference_schema(node_id: str, display_name: str) -> io.Schema:
                 advanced=True,
             ),
             *sizing,
+            io.Boolean.Input("vlm_bf16", default=False, optional=True),
+            io.Boolean.Input("disable_ref_cache", default=False, optional=True),
             *[
                 io.Image.Input(f"ref_image_{index}", optional=True)
                 for index in range(MAX_REF_IMAGES)
@@ -1034,6 +1032,10 @@ class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
         return _reference_schema(REFERENCE_BRIDGE_NODE_ID, "Easy MiniMax H3 Reference Bridge")
 
     @classmethod
+    def fingerprint_inputs(cls, disable_ref_cache: bool = False, **kwargs: Any) -> bool | float:
+        return float("nan") if disable_ref_cache else False
+
+    @classmethod
     def execute(
         cls,
         clip: Any,
@@ -1045,19 +1047,24 @@ class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
         audio_vae: Any | None = None,
         ref_image_size: str = "match",
         locked_video_timing_frames: int = 0,
+        vlm_bf16: bool = False,
+        disable_ref_cache: bool = False,
         **reference_inputs: Any,
     ) -> io.NodeOutput:
+        run = ReferenceRun(vlm_bf16, disable_ref_cache)
         grouped = _group_reference_inputs(reference_inputs, length, locked_video_timing_frames)
         nodes = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {})
         target = nodes.get("MiniMaxH3ReferenceToVideo", MiniMaxH3ReferenceToVideoFallback)
         if "reference_fps" in grouped:
             # The native IMAGE-only node interprets all references at 24 FPS.
             target = MiniMaxH3ReferenceToVideoFallback
-        return target.execute(
-            clip=clip, vae=vae, audio_vae=audio_vae, prompt=prompt,
+        output = target.execute(
+            **run.encoders(clip, vae, audio_vae), prompt=prompt,
             width=width, height=height, length=length, ref_image_size=ref_image_size,
             **grouped,
         )
+        run.report()
+        return output
 
 
 class EasyCodecOPSDRef2VAEncode(io.ComfyNode):
@@ -1066,6 +1073,10 @@ class EasyCodecOPSDRef2VAEncode(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
         return _reference_schema(CODEC_NODE_ID, "Easy CodecOPSD Ref2VA Encode")
+
+    @classmethod
+    def fingerprint_inputs(cls, disable_ref_cache: bool = False, **kwargs: Any) -> bool | float:
+        return float("nan") if disable_ref_cache else False
 
     @classmethod
     def execute(
@@ -1078,18 +1089,24 @@ class EasyCodecOPSDRef2VAEncode(io.ComfyNode):
         length: int,
         audio_vae: Any | None = None,
         locked_video_timing_frames: int = 0,
+        vlm_bf16: bool = False,
+        disable_ref_cache: bool = False,
         **reference_inputs: Any,
     ) -> io.NodeOutput:
         reader = codec_reader()
         if reader is None:
             raise RuntimeError("Easy CodecOPSD Ref2VA Encode requires codecopsd-codec")
+        run = ReferenceRun(vlm_bf16, disable_ref_cache)
         grouped = _group_reference_inputs(reference_inputs, length, locked_video_timing_frames)
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="h3_codec") as pool:
-            return _encode_h3_references(
-                clip=clip, vae=vae, audio_vae=audio_vae, prompt=prompt,
+            codec = CodecReferences(reader, pool, width, height)
+            output = _encode_h3_references(
+                **run.encoders(clip, vae, audio_vae), prompt=prompt,
                 width=width, height=height, length=length,
-                codec=CodecReferences(reader, pool, width, height), **grouped,
+                codec=codec, **grouped,
             )
+        run.report(codec)
+        return output
 
 
 def get_minimax_h3_fallback_nodes() -> list[type[io.ComfyNode]]:
@@ -1551,6 +1568,8 @@ class EasyH3ConditioningCache(io.ComfyNode):
                 io.Conditioning.Input("conditioning", lazy=True),
                 io.Latent.Input("latent", lazy=True),
                 io.Int.Input("generation_frames", min=1, optional=True, force_input=True),
+                io.String.Input("reference_encoder", optional=True, force_input=True),
+                io.Boolean.Input("disable_ref_cache", default=False, optional=True),
             ],
             outputs=[
                 io.Conditioning.Output("conditioning"),
@@ -1572,10 +1591,12 @@ class EasyH3ConditioningCache(io.ComfyNode):
         conditioning: Any | None = None,
         latent: dict[str, Any] | None = None,
         generation_frames: int | None = None,
+        reference_encoder: str | None = None,
+        disable_ref_cache: bool = False,
     ) -> list[str]:
         cache_path = cls._cache_path(segment_index)
         encoder_signature = h3_encoder_signature(
-            clip, vae, audio_vae, model, reference_encoder=_reference_encoder_id(),
+            clip, vae, audio_vae, model, reference_encoder=reference_encoder or Ref2VAOptions().signature,
         )
         all_media_caches_hit = cls._all_media_caches_hit(tracks_info)
         scope_token, execution_id = cls._prepare_cache_pool(
@@ -1596,6 +1617,7 @@ class EasyH3ConditioningCache(io.ComfyNode):
         if (
             conditioning is None
             and latent is None
+            and not disable_ref_cache
             and all_media_caches_hit
             and scope_token is not None
         ):
@@ -1638,10 +1660,12 @@ class EasyH3ConditioningCache(io.ComfyNode):
         conditioning: Any | None = None,
         latent: dict[str, Any] | None = None,
         generation_frames: int | None = None,
+        reference_encoder: str | None = None,
+        disable_ref_cache: bool = False,
     ) -> io.NodeOutput:
         cache_path = cls._cache_path(segment_index)
         encoder_signature = h3_encoder_signature(
-            clip, vae, audio_vae, model, reference_encoder=_reference_encoder_id(),
+            clip, vae, audio_vae, model, reference_encoder=reference_encoder or Ref2VAOptions().signature,
         )
         all_media_caches_hit = cls._all_media_caches_hit(tracks_info)
         scope_token, execution_id = cls._prepare_cache_pool(
@@ -1659,6 +1683,10 @@ class EasyH3ConditioningCache(io.ComfyNode):
             scope_token,
             execution_id,
         )
+        if disable_ref_cache:
+            if conditioning is None or latent is None:
+                raise RuntimeError("Ref2VA cache bypass requires fresh conditioning and latent inputs")
+            return io.NodeOutput(conditioning, latent)
         if conditioning is None and latent is None:
             if not all_media_caches_hit or scope_token is None:
                 raise RuntimeError(
@@ -3005,8 +3033,9 @@ class EasyH3ProjectArtifact(io.ComfyNode):
 class EasyMiniMaxH3ToVideo(io.ComfyNode):
 
     @classmethod
-    def fingerprint_inputs(cls, **kwargs: Any) -> str:
-        return _reference_encoder_id()
+    def fingerprint_inputs(cls, **kwargs: Any) -> str | float:
+        options = Ref2VAOptions.parse(kwargs.get("ref2va_mode"))
+        return float("nan") if options.disable_ref_cache else options.signature
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -3075,11 +3104,12 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                     options=["match", "max"],
                     default="match",
                     tooltip=(
-                        "With codecopsd-codec, CodecOPSD sets the reference short edge to 1024–2048 px. "
+                        "When enabled, CodecOPSD sets the reference short edge to 1024–2048 px. "
                         "Otherwise 'match' limits pixel area to the output size and 'max' caps the short "
                         "edge at 2048 px. Both native modes only downscale."
                     ),
                 ),
+                ref2va_input(),
             ],
             outputs=[
                 io.Conditioning.Output("positive"),
@@ -3103,6 +3133,7 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
         length: list[int] | int = 124,
         locked_video_timing_frames: list[int] | int = 0,
         ref_image_size: list[str] | str = "match",
+        ref2va_mode: list[dict[str, Any]] | dict[str, Any] | str | None = None,
     ) -> io.NodeOutput:
         selected_mode = str(_first_input(mode, "reference"))
         frame_modes = {"multi_frames", "last_frame"}
@@ -3189,7 +3220,12 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                 "height": target_height,
                 "length": target_length,
             }
-            encoder_id = _reference_encoder_id()
+            options = Ref2VAOptions.parse(ref2va_mode)
+            encoder_id = options.encoder_id
+            if options.vlm_bf16:
+                node_inputs["vlm_bf16"] = True
+            if options.disable_ref_cache:
+                node_inputs["disable_ref_cache"] = True
             if encoder_id == REFERENCE_BRIDGE_NODE_ID:
                 node_inputs["ref_image_size"] = str(_first_input(ref_image_size, "match"))
             if locked_timing_frames > 0:

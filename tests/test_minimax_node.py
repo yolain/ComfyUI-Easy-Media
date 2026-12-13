@@ -2,6 +2,7 @@ import importlib.util
 from importlib import import_module
 from io import BytesIO
 import json
+import math
 import os
 import sys
 import types
@@ -1719,6 +1720,7 @@ def test_schema_exposes_list_media_inputs_without_image_position(monkeypatch):
         "length",
         "locked_video_timing_frames",
         "ref_image_size",
+        "ref2va_mode",
     ]
     assert inputs["audio_vae"].kwargs["optional"] is True
     assert inputs["mode"].kwargs["options"] == [
@@ -1762,6 +1764,7 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
         "upscale_by",
         "upscale_model",
         "enabled_tiling",
+        "ref2va_mode",
     ]
     for name in (
         "sampler",
@@ -1785,6 +1788,11 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
     ]
     assert json.loads(json.dumps(sampling_plan_options)) == sampling_plan_options
     assert inputs["sampling_plan"].kwargs["default"] == "light"
+    modes = inputs["ref2va_mode"].kwargs["options"]
+    assert [mode for mode, _ in modes] == ["auto", "native", "custom"]
+    assert {child.name: child.kwargs["default"] for child in modes[2][1]} == {
+        "enable_codecopsd": True, "vlm_bf16": True, "disable_ref_cache": False,
+    }
     sampling_mode_options = inputs["sampling_mode"].kwargs["options"]
     assert [name for name, _ in sampling_mode_options] == [
         "single",
@@ -3008,6 +3016,7 @@ def test_multitrack_h3_project_has_matching_chinese_localization():
         "lowres_scale",
         "enabled_tiling",
         "tile_count",
+        "ref2va_mode", "enable_codecopsd", "vlm_bf16", "disable_ref_cache",
         "model_loader_2nd",
         "1st_pass_only",
         "disable_2nd_noise",
@@ -6362,6 +6371,130 @@ def test_reference_encodes_images_video_audio_and_standalone_audio(monkeypatch):
     assert conditioning["inputs"]["ref_video_0"][1] == 0
 
 
+@pytest.mark.parametrize("sampling", ["single", "dual", "selflift"])
+@pytest.mark.parametrize("use_codec", [False, True])
+@pytest.mark.parametrize("bf16", [False, True])
+def test_project_ref2va_custom_controls_are_independent(monkeypatch, sampling, use_codec, bf16):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    config = {
+        "ref2va_mode": ["custom"], "enable_codecopsd": [use_codec],
+        "vlm_bf16": [bf16], "disable_ref_cache": [True],
+    }
+    module.comfy_nodes.NODE_CLASS_MAPPINGS["ImageResizeKJv2"] = _ImageResizeKJWithNvidia
+    inputs = _h3_project_inputs(sampling_mode=_h3_sampling_mode(sampling), ref2va_mode=config)
+    inputs["tracks_info"][0]["tracks"][0]["segments"][0]["content"]["task_mode"] = "ref"
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    encoder = _graph_node(result, "easy minimaxH3ToVideo")["inputs"]
+    cache = _graph_node(result, "easy h3ConditioningCache")["inputs"]
+    expected = module.CODEC_NODE_ID if use_codec else module.REFERENCE_BRIDGE_NODE_ID
+    assert cache["reference_encoder"] == expected + ("/bf16" if bf16 else "")
+    assert cache["disable_ref_cache"] is True
+    assert encoder["ref2va_mode"] == "custom"
+    for key in ("enable_codecopsd", "vlm_bf16", "disable_ref_cache"):
+        assert encoder[f"ref2va_mode.{key}"] is config[key][0]
+    parent = module.EasyMiniMaxH3ToVideo
+    graph = parent.execute(**_base_inputs(mode=["reference"], images=[_image_values(1)], ref2va_mode=config))
+    child = _graph_node(graph, expected)["inputs"]
+    assert child.get("vlm_bf16", False) is bf16
+    assert child["disable_ref_cache"] is True
+    node = module.EasyCodecOPSDRef2VAEncode if use_codec else module.EasyMiniMaxH3ReferenceToVideoBridge
+    assert math.isnan(node.fingerprint_inputs(**child))
+    assert math.isnan(parent.fingerprint_inputs(ref2va_mode=config))
+    assert math.isnan(module.EasyMultiTrackProject.fingerprint_inputs(ref2va_mode=config)[0])
+
+
+def test_ref2va_native_overrides_reader_and_ignores_hidden_options(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    config = [{"ref2va_mode": ["native"], "vlm_bf16": [True], "disable_ref_cache": [True]}]
+    graph = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
+        mode=["reference"], images=[_image_values(1)], ref2va_mode=config,
+    ))
+    child = _graph_node(graph, module.REFERENCE_BRIDGE_NODE_ID)["inputs"]
+    assert "vlm_bf16" not in child and "disable_ref_cache" not in child
+    assert module.EasyMiniMaxH3ToVideo.fingerprint_inputs(ref2va_mode=config) == module.REFERENCE_BRIDGE_NODE_ID
+    project = module.EasyMultiTrackProject.execute(**_h3_project_inputs(
+        ref2va_mode={"ref2va_mode": "custom", "disable_ref_cache": True},
+    ))
+    assert "ref2va_mode" not in _graph_node(project, "easy minimaxH3ToVideo")["inputs"]
+    assert _graph_node(project, "easy h3ConditioningCache")["inputs"]["disable_ref_cache"] is False
+
+
+def test_ref2va_cache_bypass_and_precision_isolation(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(module.folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    node = module.EasyH3ConditioningCache
+    args = dict(
+        project_name="demo", segment_index=0, task_output_ready="same prompt",
+        tracks_info={"_easy_media_cache_status": {
+            key: "命中恢复缓存" for key in ("project_media", "segment_media", "task_output")
+        }},
+        clip=_Clip(), vae=_Vae(), model=object(),
+    )
+    latent = _empty_h3_context_latent()
+    stored = [(torch.ones(1), {})]
+    fresh = [(torch.zeros(1), {})]
+    for encoder in (module.REFERENCE_BRIDGE_NODE_ID, module.CODEC_NODE_ID):
+        for suffix in ("", "/bf16"):
+            args["reference_encoder"] = encoder + suffix
+            assert node.check_lazy_status(**args) == ["conditioning", "latent"]
+            node.execute(**args, conditioning=stored, latent=latent)
+            assert node.check_lazy_status(**args) == []
+            assert node.check_lazy_status(**args, disable_ref_cache=True) == ["conditioning", "latent"]
+            result = node.execute(**args, disable_ref_cache=True, conditioning=fresh, latent=latent)
+            assert result.values[0] is fresh
+            assert node.check_lazy_status(**args) == []
+            assert node.execute(**args).values[0][0][0].item() == 1
+
+
+def test_native_bf16_is_scoped_and_removed_on_error(monkeypatch, capsys):
+    module = _load_minimax_node(monkeypatch)
+    management = sys.modules["comfy.model_management"]
+    management.should_use_bf16 = lambda device: True
+    observed = []
+
+    class Visual(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([torch.nn.Identity()])
+
+        def forward(self, x):
+            observed.append(x.dtype)
+            return self.blocks[0](x.float())
+
+    class Language(torch.nn.Module):
+        def forward(self, embeds, dtype, deepstack_embeds):
+            observed.extend([embeds.dtype, dtype, deepstack_embeds[0].dtype])
+            return embeds
+
+    transformer = types.SimpleNamespace(visual=Visual(), model=Language())
+
+    class Clip(_Clip):
+        cond_stage_model = types.SimpleNamespace(qwen3vl_32b=types.SimpleNamespace(transformer=transformer))
+
+        def encode_from_tokens_scheduled(self, tokens):
+            x = transformer.visual(torch.ones(1))
+            observed.append(x.dtype)
+            embeds = transformer.model(embeds=x.float(), dtype=torch.float32, deepstack_embeds=[x.float()])
+            return [(embeds.float(), {})]
+
+    args = dict(clip=Clip(), vae=_Vae(), prompt="test", width=32, height=32, length=5, ref_image_0=_image_values(1))
+    bridge = module.EasyMiniMaxH3ReferenceToVideoBridge
+    bridge.execute(**args, vlm_bf16=True, disable_ref_cache=True)
+    assert observed == [torch.bfloat16] * 5
+    logs = capsys.readouterr().out
+    assert "VLM BF16=ON" in logs and "Ref cache=BYPASS" in logs and "VAE=" in logs and "VLM=" in logs
+    management.should_use_bf16 = lambda device: False
+    with pytest.raises(RuntimeError, match="BF16 is unavailable"):
+        bridge.execute(**args, vlm_bf16=True)
+    assert not any(layer._forward_pre_hooks for layer in (
+        transformer.visual, transformer.visual.blocks[0], transformer.model,
+    ))
+    bridge.execute(**args)
+    assert observed[5:] == [torch.float32] * 5
+
+
 @pytest.mark.parametrize("installed", [False, True])
 @pytest.mark.parametrize("upstream_registered", [False, True])
 def test_reference_graph_uses_easy_codec_only_with_reader(monkeypatch, installed, upstream_registered):
@@ -6420,7 +6553,8 @@ def test_codecopsd_runtime_failure_is_not_retried_with_native(monkeypatch):
 
 
 @pytest.mark.parametrize("sampled", [False, True])
-def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, sampled):
+@pytest.mark.parametrize("bf16", [False, True])
+def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, sampled, bf16, capsys):
     module = _load_minimax_node(monkeypatch)
     codec = import_module("easy_media.utils.h3_codecopsd")
     monkeypatch.setattr(codec, "_size", lambda *_: (64, 32))
@@ -6439,6 +6573,8 @@ def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, 
 
     class LanguageModel(torch.nn.Module):
         def forward(self, **kwargs):
+            if bf16:
+                assert kwargs["embeds"].dtype == kwargs["deepstack_embeds"][0].dtype == torch.bfloat16
             rows = kwargs["position_ids"].flatten()
             assert torch.equal(rows, kwargs["embeds"].flatten())
             assert kwargs["deepstack_embeds"][0].flatten().tolist() == [0, 2]
@@ -6446,10 +6582,13 @@ def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, 
             return kwargs["embeds"]
 
     model = LanguageModel()
+    visual = torch.nn.Identity()
+    visual.blocks = torch.nn.ModuleList([torch.nn.Identity()])
+    sys.modules["comfy.model_management"].should_use_bf16 = lambda device: True
 
     class Clip(_Clip):
         cond_stage_model = types.SimpleNamespace(
-            qwen3vl_32b=types.SimpleNamespace(transformer=types.SimpleNamespace(model=model))
+            qwen3vl_32b=types.SimpleNamespace(transformer=types.SimpleNamespace(model=model, visual=visual))
         )
 
         def encode_from_tokens_scheduled(self, tokens):
@@ -6461,7 +6600,7 @@ def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, 
                 visual_pos_masks=((positions > 0) & (positions <= 2 * blocks))[None],
                 deepstack_embeds=[torch.arange(2 * blocks)[:, None]],
                 embeds_info=[
-                    {"type": "image", "index": 2 * i + 1, "extra": {"grid": torch.tensor([[1, 2, 4]])}}
+                    {"type": "image", "index": 2 * i + 1, "size": 2, "extra": {"grid": torch.tensor([[1, 2, 4]])}}
                     for i in range(blocks)
                 ],
             )
@@ -6472,12 +6611,14 @@ def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, 
     audio = {"waveform": torch.ones(1, 1, 8), "sample_rate": 32000}
     output = module.EasyCodecOPSDRef2VAEncode.execute(
         clip=clip, vae=vae, audio_vae=_AudioVae(), prompt="prompt",
-        width=832, height=480, length=22,
+        width=832, height=480, length=22, vlm_bf16=bf16,
         ref_image_0=torch.ones(1, 32, 64, 3), ref_video_0=torch.ones(8 if sampled else 5, 32, 64, 3),
         ref_video_audio_0=audio, ref_audio_0=audio, **extra,
     )
     hidden, metadata = output.values[0][0]
-    assert not model._forward_pre_hooks
+    assert not model._forward_pre_hooks and not visual._forward_pre_hooks
+    logs = capsys.readouterr().out
+    assert f"Vision=2/{6 if sampled else 4}" in logs and "Codec wait=" in logs
     assert torch.equal(hidden.flatten(), metadata["minimax_token_tags"])
     assert hidden.flatten().tolist() == [0, 1, 3, 7 if sampled else 5]
     refs = metadata["minimax_refs"]
@@ -6787,6 +6928,7 @@ def test_minimax_node_has_complete_chinese_localization():
         "height",
         "length",
         "ref_image_size",
+        "ref2va_mode", "enable_codecopsd", "vlm_bf16", "disable_ref_cache",
     }
     assert translation["inputs"]["mode"]["options"] == {
         "reference": "参考生视频",

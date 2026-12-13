@@ -47,6 +47,7 @@ from ..utils.h3_project import (
     validate_h3_project_outputs,
     validate_h3_window_restart,
 )
+from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
 from ..utils.project_memory import (
     BOUNDARY_META,
@@ -1271,6 +1272,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     ],
                     tooltip="Enable shared high-resolution H3 spatial tiling.",
                 ),
+                ref2va_input(),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.unique_id],
             outputs=[
@@ -1285,9 +1287,12 @@ class EasyMultiTrackProject(io.ComfyNode):
         tracks_info: list | tuple | dict | str | None = None,
         **kwargs: Any,
     ) -> tuple[Any, ...]:
+        options = Ref2VAOptions.parse(kwargs.get("ref2va_mode"))
+        if options.disable_ref_cache:
+            return (float("nan"),)
         if _first_input(tracks_info) is None:
-            return ()
-        return track_refmod_fingerprint(parse_tracks_info(tracks_info))
+            return (options.signature,)
+        return (options.signature, track_refmod_fingerprint(parse_tracks_info(tracks_info)))
 
     @classmethod
     def execute(cls, **kwargs: Any) -> io.NodeOutput:
@@ -1355,6 +1360,7 @@ class EasyMultiTrackProject(io.ComfyNode):
         has_second_pass = sampling_mode == "dual"
         transition_ratio = 0.6
         lowres_scale = 0.6
+        ref2va = Ref2VAOptions.parse(kwargs.get("ref2va_mode"))
         tiling_enabled, tile_count = _h3_tiling_config(kwargs.get("enabled_tiling"))
         if is_selflift:
             transition_ratio = float(
@@ -1813,6 +1819,7 @@ class EasyMultiTrackProject(io.ComfyNode):
             }
             if generation_mode == "reference":
                 conditioning_inputs.update({
+                    **ref2va.graph_inputs(),
                     "audios": task_output.out(5),
                     "videos": task_output.out(6),
                 })
@@ -1828,6 +1835,9 @@ class EasyMultiTrackProject(io.ComfyNode):
                 id=f"conditioning_cache_{task_index}",
                 project_name=safe_project_name,
                 segment_index=task_index,
+                # The disk cache has one encoder scope for the entire project.
+                reference_encoder=ref2va.signature,
+                disable_ref_cache=generation_mode == "reference" and ref2va.disable_ref_cache,
                 tracks_info=task_tracks_info,
                 task_output_ready=prompt,
                 model=model,
