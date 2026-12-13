@@ -98,7 +98,9 @@ from ..utils.multitrack import (
     _trim_track_audio,
     _video_stream_source,
     multitrack_audio_lock_is_effective,
+    multitrack_primary_video_track,
     multitrack_reference_sampling,
+    multitrack_video_target,
     reconcile_multitrack_reference_timing,
     multitrack_runtime_cache,
     sample_multitrack_reference_video,
@@ -924,11 +926,16 @@ def _build_tracks_info_and_media_outputs(
             if progress is not None:
                 progress.update_absolute(progress_value)
 
-    first_video = next(iter(resolved_videos.values()), None)
+    primary_video = multitrack_primary_video_track(tracks)
+    first_video = next((
+        video for (index, _), video in resolved_videos.items() if tracks[index] is primary_video
+    ), None)
     if first_video is not None:
         source_dimensions = first_video.get_dimensions()
     elif _resolution_needs_source_dimensions(resolution):
-        source_dimensions = _deferred_video_dimensions(video_segments)
+        source_dimensions = _deferred_video_dimensions([
+            item for item in video_segments if tracks[item[0]] is primary_video
+        ])
     else:
         source_dimensions = None
     width, height = _resolve_configured_dimensions(resolution, format_name, source_dimensions)
@@ -951,6 +958,7 @@ def _build_tracks_info_and_media_outputs(
         normalized_segments: list[dict] = []
         track_audio_segments: list[tuple[dict, dict]] = []
         track_video_segments: list[tuple[dict, object]] = []
+        video_target = (width, height, resize_method) if track is primary_video else None
 
         for segment_index, segment in enumerate(track.get("segments", [])):
             if not isinstance(segment, dict):
@@ -1044,18 +1052,14 @@ def _build_tracks_info_and_media_outputs(
                         if progress is not None:
                             progress.update_absolute(progress_start + min(1.0, max(0.0, ratio)) * 2)
 
-                    rebuilt_video = _resize_multitrack_video(
-                        video,
-                        width,
-                        height,
-                        resize_method,
-                        resized_video_cache,
-                        update_video_progress,
-                    )
+                    if video_target is not None:
+                        video = _resize_multitrack_video(
+                            video, *video_target, resized_video_cache, update_video_progress,
+                        )
                     progress_value = progress_start + 2
                     if progress is not None:
                         progress.update_absolute(progress_value)
-                    track_video_segments.append((segment, rebuilt_video))
+                    track_video_segments.append((segment, video))
 
             normalized_segment = dict(segment)
             normalized_segment.pop("volume", None)
@@ -1106,15 +1110,18 @@ def _build_tracks_info_and_media_outputs(
                     shared_segment["content"]["shared_media_index"] = shared_media_index
         elif materialize_video and track_type == "video" and (format_name != "MiniMax" or track_video_segments):
             media_index = len(video_out)
+            first_source = track_video_segments[0][1] if track_video_segments else None
+            track_width, track_height, method = multitrack_video_target(first_source, video_target)
             video_out.append(
                 _merge_video_track(
                     track_video_segments,
                     track_total_length,
                     frame_rate,
-                    width,
-                    height,
+                    track_width,
+                    track_height,
                     track_volume_db,
                     track_muted,
+                    resize_method=method if video_target is None and len(track_video_segments) > 1 else None,
                     reference_sampling=format_name == "MiniMax" and track.get("audio_locked") is not True,
                 )
             )
@@ -3222,6 +3229,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                 for track in tracks
             ) if isinstance(tracks, list) else False
             media_tracks = tracks if isinstance(tracks, list) else []
+            primary_video = multitrack_primary_video_track(media_tracks)
             if not output_full_timeline:
                 media_tracks = media_tracks[1:]
             if output_full_timeline:
@@ -3279,6 +3287,10 @@ class MultiTrackTaskOutput(io.ComfyNode):
             for track in media_tracks if isinstance(media_tracks, list) else []:
                 if not isinstance(track, dict):
                     continue
+                video_target = (
+                    int(info.get("width", 544)), int(info.get("height", 960)),
+                    str(info.get("resize_method", "stretch")),
+                ) if track is primary_video else None
                 reference_sampling = is_minimax and track.get("audio_locked") is not True
                 media_index = _track_output_index(track)
                 shared_segment = _shared_reference_segment(track) if not output_full_timeline else None
@@ -3317,8 +3329,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             if source is not None:
                                 shared_video = sample_multitrack_shared_reference(
                                     source, shared_segment, frame_rate, sampling,
-                                    int(info.get("width", 544)), int(info.get("height", 960)),
-                                    str(info.get("resize_method", "stretch")),
+                                    *multitrack_video_target(source, video_target),
                                 )
                                 if shared_video is not None:
                                     selected_video.append(shared_video)
@@ -3326,12 +3337,10 @@ class MultiTrackTaskOutput(io.ComfyNode):
                                 continue
                         if deferred_video:
                             shared_video = _resolve_multitrack_video(shared_content, None)
-                            if shared_video is not None:
+                            if shared_video is not None and video_target is not None:
                                 shared_video = _resize_multitrack_video(
                                     shared_video,
-                                    int(info.get("width", 544)),
-                                    int(info.get("height", 960)),
-                                    str(info.get("resize_method", "stretch")),
+                                    *video_target,
                                     deferred_shared_video_cache,
                                     lambda _ratio: None,
                                 )
@@ -3386,8 +3395,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                         if source is not None:
                             reference = sample_multitrack_reference_video(
                                 source, segment, local_duration, frame_rate, sampling,
-                                int(info.get("width", 544)), int(info.get("height", 960)),
-                                str(info.get("resize_method", "stretch")),
+                                *multitrack_video_target(source, video_target),
                                 global_volume_db + audio_volume_db(track),
                                 global_muted or audio_is_muted(track) or (has_solo_track and track.get("solo") is not True),
                             )
@@ -3467,15 +3475,17 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             f"segment={requested_index} | 开始合成视频轨 "
                             f"({len(resolved_video_segments)} 个片段)",
                         )
+                        first_source = resolved_video_segments[0][1] if resolved_video_segments else None
+                        track_width, track_height, method = multitrack_video_target(first_source, video_target)
                         merged_video = _merge_video_track(
                             resolved_video_segments,
                             local_duration,
                             frame_rate,
-                            int(info.get("width", 544)),
-                            int(info.get("height", 960)),
+                            track_width,
+                            track_height,
                             track_volume_db,
                             track_muted,
-                            resize_method=str(info.get("resize_method", "stretch")),
+                            resize_method=method if video_target is not None or len(resolved_video_segments) > 1 else None,
                             reference_sampling=reference_sampling and timeline_video,
                         )
                         selected_video.append(merged_video)

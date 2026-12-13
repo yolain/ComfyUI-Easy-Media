@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PreviewArea } from '@/components/widgets/multitrack/PreviewArea'
 import type { SelectedMultiTrackSegment } from '@/lib/multitrack-utils'
+import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 import type { TrackData } from '@/types/multitrack'
 
 vi.mock('@/lib/video-utils', () => ({
@@ -516,6 +517,41 @@ describe('PreviewArea', () => {
     })
 
     expect(previewFrame.style.aspectRatio).toBe('576 / 1024')
+  })
+
+  it('keeps secondary video previews at source aspect when resolution and selection change', async () => {
+    const { data, selectedSegment } = trackData()
+    const second = {
+      ...selectedSegment.segment,
+      id: 'second-clip',
+      content: { ...selectedSegment.segment.content, file_path: 'clips/portrait.mp4' },
+    }
+    data.tracks.push({ ...data.tracks[0], id: 'second', name: 'Video 2', segments: [second] })
+    const width = { name: 'resolution.width', value: 960 }
+    const props = {
+      data, currentTime: 0, isPlaying: false,
+      node: { widgets: [
+        { name: 'resolution', value: 'width x height (custom)' },
+        { name: 'resolution.resize_method', value: 'crop' },
+        width, { name: 'resolution.height', value: 544 },
+      ] },
+      onGlobalSettingsChange: vi.fn(), onSelectedSegmentContentChange: vi.fn(),
+      onSelectedSegmentDurationChange: vi.fn(),
+    }
+    vi.mocked(loadBrowserVideoMetadata).mockResolvedValueOnce({ width: 720, height: 1280, duration: 2 })
+    const { rerender } = render(<PreviewArea {...props}
+      selectedSegment={{ trackId: 'second', trackType: 'video', segment: second }} />)
+    await act(async () => {})
+    expect(loadBrowserVideoMetadata).toHaveBeenLastCalledWith(expect.stringContaining('portrait.mp4'))
+    const stage = screen.getByTestId('multitrack-video-stage')
+    expect(stage.style.aspectRatio).toBe('720 / 1280')
+    expect(screen.getByTestId('multitrack-video-preview').style.objectFit).toBe('contain')
+    width.value = 1280
+    act(() => { vi.advanceTimersByTime(300) })
+    expect(stage.style.aspectRatio).toBe('720 / 1280')
+    rerender(<PreviewArea {...props} selectedSegment={selectedSegment} />)
+    expect(stage.style.aspectRatio).toBe('1280 / 544')
+    expect(screen.getByTestId('multitrack-video-preview').style.objectFit).toBe('cover')
   })
 
   it('shows the megapixel resolution badge only when no segment is selected', () => {
