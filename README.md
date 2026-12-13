@@ -416,7 +416,7 @@ bun run build:release
     <tr>
       <td rowspan="7">🎬 MiniMax H3</td>
       <td>easy minimaxH3ToVideo</td>
-      <td>Build MiniMax H3 text-to-video, reference-to-video, or first/last-frame conditioning and latent inputs</td>
+      <td>Build MiniMax H3 text-to-video, reference-to-video, or first/last-frame conditioning and latent inputs<br>Ref2VA runs the internal <code>easy codecOPSDRef2VAEncode</code> node for <a href="https://github.com/Kiteretsu77/CodecOPSD/blob/main/comfyui/README_H3_Ref2VA.md">CodecOPSD</a> sizing and pruning when <code>codecopsd-codec</code> is available. Otherwise it uses native H3. Encoding requires FFmpeg with libx264 and works without the upstream node pack. Connect the CodecOPSD LoRA separately for denoising acceleration.</td>
     </tr>
     <tr>
       <td>easy MiniMaxH3ReferenceToVideoBridge</td>

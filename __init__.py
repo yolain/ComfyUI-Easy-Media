@@ -143,6 +143,7 @@ class EasyMediaExtension(ComfyExtension):
             EasyMiniMaxH3ToVideo,
             EasyMinimaxPromptOverride,
             EasyMiniMaxH3ReferenceToVideoBridge,
+            EasyCodecOPSDRef2VAEncode,
             EasyRemoveH3MotionContextLatent,
             # Wan
             BerniniModelPatch,

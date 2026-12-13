@@ -427,7 +427,7 @@ bun run build:release
     <tr>
       <td rowspan="7">🎬 MiniMax H3</td>
       <td>easy minimaxH3ToVideo</td>
-      <td>构建 MiniMax H3 文生视频、参考生视频或首尾帧生视频的条件与潜空间输入</td>
+      <td>构建 MiniMax H3 文生视频、参考生视频或首尾帧生视频的条件与潜空间输入<br>环境中有可用的 <code>codecopsd-codec</code> 时，Ref2VA 自动调用内置开发节点 <code>easy codecOPSDRef2VAEncode</code>，使用 <a href="https://github.com/Kiteretsu77/CodecOPSD/blob/main/comfyui/README_H3_Ref2VA.md">CodecOPSD</a> 的尺寸调整和剪枝逻辑，否则使用官方 H3。编码需要支持 libx264 的 FFmpeg，无需安装上游节点包。要加速去噪，需另接 CodecOPSD LoRA。</td>
     </tr>
     <tr>
       <td>easy MiniMaxH3ReferenceToVideoBridge</td>

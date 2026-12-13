@@ -50,9 +50,11 @@ def h3_encoder_signature(
     vae: Any,
     audio_vae: Any | None,
     model: Any | None = None,
+    reference_encoder: str = "native",
 ) -> str:
     """Return a process-local signature for the H3 model and encoders."""
     components = (
+        reference_encoder,
         _runtime_component_token(model),
         _runtime_component_token(clip),
         _runtime_component_token(vae),
@@ -479,6 +481,12 @@ def _pack_value(
     category: str = "conditioning",
 ) -> dict[str, Any]:
     if isinstance(value, torch.Tensor):
+        # CodecOPSD shares one text-row mask across references. Safetensors
+        # cannot store the same buffer under more than one key.
+        if path.endswith(".codecopsd.text_rows"):
+            for existing_name, tensor in tensors.items():
+                if tensor is value:
+                    return {"kind": "tensor", "name": existing_name}
         name = path
         if name in tensors:
             raise ValueError(f"Duplicate H3 conditioning tensor path: {name}")

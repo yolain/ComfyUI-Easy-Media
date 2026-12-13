@@ -417,6 +417,9 @@ class _MiniMaxH3Model:
 
 
 def _load_minimax_node(monkeypatch):
+    # Collection of multi-track tests can leave a partial prompt builder stub.
+    monkeypatch.delitem(sys.modules, "easy_media.utils.prompt_builder", raising=False)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", None)
     io = types.SimpleNamespace(
         Audio=_PortType,
         AnyType=_PortType,
@@ -6357,6 +6360,194 @@ def test_reference_encodes_images_video_audio_and_standalone_audio(monkeypatch):
     assert vae.encoded[-1].shape[0] == 5
     assert len(audio_vae.encoded) == 2
     assert conditioning["inputs"]["ref_video_0"][1] == 0
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("upstream_registered", [False, True])
+def test_reference_graph_uses_easy_codec_only_with_reader(monkeypatch, installed, upstream_registered):
+    module = _load_minimax_node(monkeypatch)
+    if upstream_registered:
+        module.comfy_nodes.NODE_CLASS_MAPPINGS["CodecOPSDRef2VAEncode"] = object()
+    if installed:
+        monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+
+    output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
+        mode=["reference"], videos=[types.SimpleNamespace(easy_media_reference_fps=4)],
+        images=[_image_values(9)], length=[22], locked_video_timing_frames=[22],
+        ref_image_size=["max"],
+    ))
+    expected = "easy codecOPSDRef2VAEncode" if installed else module.REFERENCE_BRIDGE_NODE_ID
+    assert module.EasyMiniMaxH3ToVideo.fingerprint_inputs() == expected
+    assert {node["class_type"] for node in output.expand.values()} == {expected, "GetVideoComponents"}
+    inputs = _graph_node(output, expected)["inputs"]
+    assert inputs.get("ref_image_size") == (None if installed else "max")
+    assert inputs["locked_video_timing_frames"] == 22
+    assert inputs["ref_video_0"][1] == 0
+    assert inputs["ref_video_audio_0"][1] == 1
+    assert inputs["ref_video_fps_0"][1] == 2
+    assert "ref_image_0" in inputs
+
+
+def test_easy_codec_dev_schema_and_missing_reader(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    node = module.EasyCodecOPSDRef2VAEncode
+    schema = node.define_schema()
+    assert schema.node_id == "easy codecOPSDRef2VAEncode"
+    assert schema.is_dev_only is True
+    native = module.EasyMiniMaxH3ReferenceToVideoBridge.define_schema()
+    assert [port.name for port in schema.inputs] == [
+        port.name for port in native.inputs if port.name != "ref_image_size"
+    ]
+    with pytest.raises(RuntimeError, match="codecopsd-codec"):
+        node.execute(clip=_Clip(), vae=_Vae(), prompt="prompt", width=32, height=32, length=22)
+
+
+def test_codecopsd_runtime_failure_is_not_retried_with_native(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+
+    def fail(**inputs):
+        assert isinstance(inputs["codec"], module.CodecReferences)
+        assert inputs["ref_videos"]["ref_video_1"].shape[0] == 22
+        raise RuntimeError("codec encode failed")
+
+    monkeypatch.setattr(module, "_encode_h3_references", fail)
+    with pytest.raises(RuntimeError, match="codec encode failed"):
+        module.EasyCodecOPSDRef2VAEncode.execute(
+            clip=_Clip(), vae=_Vae(), prompt="prompt", width=32, height=32,
+            length=22, locked_video_timing_frames=22, ref_video_1=_image_values(*range(20)),
+        )
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, sampled):
+    module = _load_minimax_node(monkeypatch)
+    codec = import_module("easy_media.utils.h3_codecopsd")
+    monkeypatch.setattr(codec, "_size", lambda *_: (64, 32))
+    monkeypatch.setattr(codec, "get_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(codec.subprocess, "run", lambda *args, **kwargs: None)
+
+    def read(path, count, height, width, threads):
+        blocks = count * height * width // 256
+        return bytes(4 * blocks), bytes(4 * blocks), bytes(blocks)
+
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=read))
+    extra = {}
+    module.comfy_nodes.NODE_CLASS_MAPPINGS["CodecOPSDRef2VAEncode"] = object()
+    if sampled:
+        extra["ref_video_fps_0"] = 4.0
+
+    class LanguageModel(torch.nn.Module):
+        def forward(self, **kwargs):
+            rows = kwargs["position_ids"].flatten()
+            assert torch.equal(rows, kwargs["embeds"].flatten())
+            assert kwargs["deepstack_embeds"][0].flatten().tolist() == [0, 2]
+            assert kwargs["visual_pos_masks"].sum() == 2
+            return kwargs["embeds"]
+
+    model = LanguageModel()
+
+    class Clip(_Clip):
+        cond_stage_model = types.SimpleNamespace(
+            qwen3vl_32b=types.SimpleNamespace(transformer=types.SimpleNamespace(model=model))
+        )
+
+        def encode_from_tokens_scheduled(self, tokens):
+            blocks = 3 if sampled else 2
+            positions = torch.arange(2 * blocks + 2)
+            hidden = model(
+                embeds=positions.view(1, -1, 1),
+                position_ids=positions.view(1, -1),
+                visual_pos_masks=((positions > 0) & (positions <= 2 * blocks))[None],
+                deepstack_embeds=[torch.arange(2 * blocks)[:, None]],
+                embeds_info=[
+                    {"type": "image", "index": 2 * i + 1, "extra": {"grid": torch.tensor([[1, 2, 4]])}}
+                    for i in range(blocks)
+                ],
+            )
+            return [(hidden, {"minimax_token_tags": positions})]
+
+    clip = Clip()
+    vae = _Vae()
+    audio = {"waveform": torch.ones(1, 1, 8), "sample_rate": 32000}
+    output = module.EasyCodecOPSDRef2VAEncode.execute(
+        clip=clip, vae=vae, audio_vae=_AudioVae(), prompt="prompt",
+        width=832, height=480, length=22,
+        ref_image_0=torch.ones(1, 32, 64, 3), ref_video_0=torch.ones(8 if sampled else 5, 32, 64, 3),
+        ref_video_audio_0=audio, ref_audio_0=audio, **extra,
+    )
+    hidden, metadata = output.values[0][0]
+    assert not model._forward_pre_hooks
+    assert torch.equal(hidden.flatten(), metadata["minimax_token_tags"])
+    assert hidden.flatten().tolist() == [0, 1, 3, 7 if sampled else 5]
+    refs = metadata["minimax_refs"]
+    assert [ref["kind"] for ref in refs] == ["image", "video_audio", "audio"]
+    assert "codecopsd" not in refs[2]
+    assert refs[0]["codecopsd"]["keep"].tolist() == [True, False]
+    assert refs[1]["codecopsd"]["keep"].numel() == (14 if sampled else 4)
+    assert metadata["codecopsd"]["kept"] == 2
+    assert metadata["codecopsd"]["drop"] == pytest.approx(0.66)
+    items = clip.tokenize_calls[0]["kwargs"]["minimax_ref_items"]
+    assert items[2]["timestamps"] == ([0, 0.5, 1, 1.5] if sampled else [0])
+    assert vae.encoded[1].shape[0] == (22 if sampled else 5)
+
+
+def test_codecopsd_audio_only_has_no_vision_masks(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    output = module.EasyCodecOPSDRef2VAEncode.execute(
+        clip=_Clip(), vae=_Vae(), audio_vae=_AudioVae(), prompt="prompt",
+        width=32, height=32, length=5,
+        ref_audio_0={"waveform": torch.ones(1, 1, 8), "sample_rate": 32000},
+    )
+    metadata = output.values[0][0][1]
+    assert metadata["codecopsd"]["vlm_drop"] is False
+    assert metadata["codecopsd"]["total"] == 0
+    assert "codecopsd" not in metadata["minimax_refs"][0]
+
+
+def test_codecopsd_priority_drop_keeps_highest_residual_with_stable_ties(monkeypatch):
+    _load_minimax_node(monkeypatch)
+    codec = import_module("easy_media.utils.h3_codecopsd")
+    monkeypatch.setattr(codec, "get_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(codec.subprocess, "run", lambda *args, **kwargs: None)
+
+    def read(path, count, height, width, threads):
+        # Two spatial tokens per frame. The two highest residuals tie across time.
+        errors = torch.full((5, 2, 4), 512, dtype=torch.int32)
+        errors[0, :, 2:] = 768
+        errors[4, :, :2] = 768
+        return bytes(160), errors.numpy().tobytes(), bytes(40)
+
+    pixels = torch.zeros(5, 32, 64, 3, dtype=torch.uint8).numpy()
+    keep, vision = codec._masks(read, pixels, 0.70, [0])
+    assert keep.tolist() == [False, True, False, False]
+    assert vision.flatten().tolist() == [False, True]
+
+
+def test_codecopsd_shared_text_rows_round_trip_safetensors(monkeypatch, tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    module = _load_minimax_node(monkeypatch)
+    utils = sys.modules["comfy.utils"]
+
+    def load(path, **kwargs):
+        with safe_open(path, framework="pt") as f:
+            return {key: f.get_tensor(key) for key in f.keys()}, f.metadata()
+
+    monkeypatch.setattr(utils, "save_torch_file", save_file)
+    monkeypatch.setattr(utils, "load_torch_file", load)
+    rows = torch.tensor([True, False, True])
+    refs = [{"kind": kind, "codecopsd": {"text_rows": rows, "keep": torch.ones(2, dtype=torch.bool)}}
+            for kind in ("image", "video")]
+    path = tmp_path / "segment.safetensors"
+    module.save_h3_conditioning_cache(
+        [(torch.ones(1, 2, 3), {"minimax_refs": refs})], _empty_h3_context_latent(), path, "enc", "scope",
+    )
+    restored, _ = module.load_h3_conditioning_cache(path, "enc", "scope")
+    for ref in restored[0][1]["minimax_refs"]:
+        assert torch.equal(ref["codecopsd"]["text_rows"], rows)
 
 
 def test_reference_bridge_groups_fixed_inputs_before_direct_execute(monkeypatch):
