@@ -1,4 +1,19 @@
 {
+  "streetView": {
+    "mapFailed": "地图加载失败，请检查网络和 WebGL 设置，或直接输入坐标。",
+    "search": "搜索地点或地址",
+    "submit": "搜索",
+    "clear": "清除搜索",
+    "empty": "未找到地点，请尝试其他关键词或坐标。",
+    "failed": "地点搜索失败，请重试或直接输入坐标。",
+    "map": "选点地图",
+    "in": "放大",
+    "out": "缩小",
+    "placeholder": "纬度,经度 或街景链接",
+    "open": "进入街景",
+    "back": "返回地图",
+    "street": "Google 街景预览"
+  },
   "common": {
     "cancel": "取消",
     "save": "保存",

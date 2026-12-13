@@ -26,6 +26,7 @@
     "embla-carousel-react": "^8.6.0",
     "framer-motion": "^12.42.2",
     "lucide-react": "^1.21.0",
+    "maplibre-gl": "5",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-resizable-panels": "4.11.2",

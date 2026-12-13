@@ -7,6 +7,7 @@ from .ltxv import *
 from .minimax import *
 from .project import *
 from .video import *
+from .panorama import PanoramaToVideo, StreetViewToVideo
 from .rtx_vsr import *
 from .subtitle import *
 from .wan import *

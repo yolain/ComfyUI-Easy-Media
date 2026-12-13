@@ -1,4 +1,92 @@
 {
+  "easy panoramaToVideo": {
+    "display_name": "全景图转 360° 环绕帧",
+    "description": "输入一张 2:1 全景图，镜头原地旋转一周。输出图像批次，可接入创建视频节点。",
+    "inputs": {
+      "image": {
+        "name": "全景图"
+      },
+      "projection": {
+        "name": "投影方式",
+        "options": {
+          "cylindrical": "柱面",
+          "equirectangular": "等距柱状（球面全景）"
+        }
+      },
+      "width": {
+        "name": "宽度"
+      },
+      "height": {
+        "name": "高度"
+      },
+      "seconds": {
+        "name": "时长（秒）"
+      },
+      "fps": {
+        "name": "帧率"
+      },
+      "direction": {
+        "name": "方向",
+        "options": {
+          "clockwise": "顺时针",
+          "counterclockwise": "逆时针"
+        }
+      },
+      "start_yaw": {
+        "name": "起始偏航角（°）",
+        "tooltip": "相对于全景图中心的水平角度。"
+      },
+      "pitch": {
+        "name": "俯仰角（°）"
+      },
+      "hfov": {
+        "name": "水平视场角（°）",
+        "tooltip": "镜头水平方向的可视角度。"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图像帧"
+      },
+      "1": {
+        "name": "帧率"
+      }
+    }
+  },
+  "easy streetViewToVideo": {
+    "display_name": "Google 街景转 360° 环绕帧",
+    "description": "在内嵌地图上选择位置，运行时自动旋转街景并逐帧输出图像批次。无需 API 密钥。",
+    "inputs": {
+      "location": {
+        "name": "街景位置",
+        "tooltip": "单击地图更新坐标，双击进入街景。也可以粘贴街景链接或输入纬度和经度。"
+      },
+      "radius": {
+        "name": "搜索半径（米）",
+        "tooltip": "匹配的街景距选定位置超过此距离时停止采集。"
+      },
+      "width": {
+        "name": "宽度"
+      },
+      "height": {
+        "name": "高度"
+      },
+      "seconds": {
+        "name": "时长（秒）"
+      },
+      "fps": {
+        "name": "帧率"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "图像帧"
+      },
+      "1": {
+        "name": "帧率"
+      }
+    }
+  },
   "easy compareVideos": {
     "display_name": "视频对比",
     "description": "使用交互式对比滑块左右并排预览源视频和输出视频。当两个输入都连接时，以输出视频时长为准。",

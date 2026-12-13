@@ -91,6 +91,8 @@ class EasyMediaExtension(ComfyExtension):
             EasyAudioMerge,
             EasyMinimaxH3AudioLock,
             # Video
+            PanoramaToVideo,
+            StreetViewToVideo,
             EasySaveVideo,
             EasyCompareVideos,
             EasyGetAudioFromVideo,
