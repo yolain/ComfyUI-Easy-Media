@@ -238,10 +238,10 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 | `model_loader` | 一采 H3 模型与共用的 CLIP、视频 VAE、音频 VAE；视频项目也需要音频 VAE |
 | `model_loader_2nd` | 可选的二采 H3 模型；不接时复用一采模型，接入后也仍使用一采加载器的编码器和 VAE |
 | `sampling_plan` | 内置 `ultra_light`、`light`、`medium`、`high` 等预设，根据 Turbo / 非 Turbo 模型选择采样器和 sigmas；也可用 `custom` 自定义 |
-| `ref2va_mode` | 默认 `auto` 自动检测 `codecopsd-codec`。`native` 强制使用官方 H3。`custom` 展开以下三个开关，仅用于参考编码。独立节点 `easy minimaxH3ToVideo` 也提供相同选项。 |
-| `enable_codecopsd` | 启用 Easy Media 内置的尺寸调整和 Token 剪枝。手动开启需要 `codecopsd-codec` 和支持 libx264 的 FFmpeg。去噪加速还需要模型侧的 CodecOPSD 补丁。 |
-| `vlm_bf16` | 对 Qwen3-VL 视觉和语言模型的激活值使用 BF16，可搭配官方编码使用。设备不支持时会报错。保留 VAE 精度和共享模型权重。 |
-| `disable_ref_cache` | 每次重新编码参考素材，保留素材加载缓存。固定输入并预热后，可对比控制台的 Ref2VA 日志。Codec 后台任务与 VAE 编码并行，只有等待时间需要额外计入主流程。 |
+| `ref2va_mode` | 默认 `auto` 仅在当前片段包含参考视频且 `codecopsd-codec` 可用时启用 CodecOPSD，否则使用原生 H3。`native` 固定使用原生 H3。`custom` 可分别设置以下三项。 |
+| `enable_codecopsd` | 调整参考素材尺寸并剪枝 Token。需要 `codecopsd-codec` 和支持 libx264 的 FFmpeg，无需安装上游节点包。加速去噪需另接 CodecOPSD LoRA。 |
+| `vlm_bf16` | 在支持的设备上用 BF16 运行 Qwen3-VL，原生 H3 也可用。VAE 精度不变。 |
+| `disable_ref_cache` | 每次重新编码参考素材，保留素材加载缓存。 |
 | `sampling_mode` | 可选 `single`、`dual` 或 `selflift`；SelfLift 会展开 `transition_ratio`、`lowres_scale` 和 `highres_tiling`。普通片段关闭像素/VAE 修正，上下文续接自动使用内部保守预设；同时分别保存低、高分辨率上下文 |
 | `sampler` / `sigmas` | 成对接入以覆盖一采采样设置；二采对应 `sampler_2nd` / `sigmas_2nd`，也需成对接入。`custom` 需要为实际运行的每个采样阶段提供这两个输入 |
 | `upscale_by` | 相对于编辑器尺寸的二采放大倍率；默认 `1.250`，三位小数，步长 `0.001` |
@@ -431,7 +431,7 @@ bun run build:release
     <tr>
       <td rowspan="7">🎬 MiniMax H3</td>
       <td>easy minimaxH3ToVideo</td>
-      <td>构建 MiniMax H3 文生视频、参考生视频或首尾帧生视频的条件与潜空间输入<br>环境中有可用的 <code>codecopsd-codec</code> 时，Ref2VA 自动调用内置开发节点 <code>easy codecOPSDRef2VAEncode</code>，使用 <a href="https://github.com/Kiteretsu77/CodecOPSD/blob/main/comfyui/README_H3_Ref2VA.md">CodecOPSD</a> 的尺寸调整和剪枝逻辑，否则使用官方 H3。编码需要支持 libx264 的 FFmpeg，无需安装上游节点包。要加速去噪，需另接 CodecOPSD LoRA。</td>
+      <td>构建 MiniMax H3 文生视频、参考生视频或首尾帧生视频的条件与潜空间输入<br>与 MultiTrack Project 共用 <a href="#编码与采样">Ref2VA 设置</a>。</td>
     </tr>
     <tr>
       <td>easy MiniMaxH3ReferenceToVideoBridge</td>
@@ -591,6 +591,7 @@ bun run build:release
 - [Whisper](https://github.com/openai/whisper)
 - [VoxCPM2](https://github.com/OpenBMB/VoxCPM)
 - [Bernini S2V](https://huggingface.co/rzgar/Bernini-R-S2V)
+- [Kiteretsu77/CodecOPSD](https://github.com/Kiteretsu77/CodecOPSD) — [MiniMax H3 Ref2VA](https://github.com/Kiteretsu77/CodecOPSD/blob/main/comfyui/README_H3_Ref2VA.md) 参考素材尺寸调整与 Token 剪枝
 - [H3 Motion Context](https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context)
 - [Drift Control for H3 motion context](https://github.com/ethanfel/ComfyUI-MiniMaxH3-Context-Loop)
 - [MiniMax H3 Latent Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler)

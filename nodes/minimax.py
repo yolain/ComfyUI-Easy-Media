@@ -3221,7 +3221,7 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                 "length": target_length,
             }
             options = Ref2VAOptions.parse(ref2va_mode)
-            encoder_id = options.encoder_id
+            encoder_id = options.encoder_for(has_video=bool(video_inputs))
             if options.vlm_bf16:
                 node_inputs["vlm_bf16"] = True
             if options.disable_ref_cache:

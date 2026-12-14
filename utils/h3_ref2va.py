@@ -24,7 +24,10 @@ def ref2va_input() -> io.DynamicCombo.Input:
                 io.Boolean.Input("disable_ref_cache", default=False, tooltip="Re-encode references on each run for timing comparisons."),
             ]),
         ],
-        tooltip="Auto detects codecopsd-codec. Native uses standard H3. Custom controls reference encoding only.",
+        tooltip=(
+            "Auto uses CodecOPSD only for segments with reference video when codecopsd-codec is available. "
+            "Native always uses standard H3. Custom lets you choose reference encoding options."
+        ),
     )
 
 
@@ -65,14 +68,19 @@ class Ref2VAOptions:
 
         return cls(mode, flag("enable_codecopsd", True), flag("vlm_bf16", True), flag("disable_ref_cache", False))
 
-    @property
-    def encoder_id(self) -> str:
-        enabled = codec_reader() is not None if self.mode == "auto" else self.enable_codecopsd
+    def encoder_for(self, *, has_video: bool) -> str:
+        enabled = self.enable_codecopsd
+        if self.mode == "auto":
+            enabled = has_video and codec_reader() is not None
         return CODEC_NODE_ID if enabled else REFERENCE_BRIDGE_NODE_ID
 
     @property
     def signature(self) -> str:
-        return self.encoder_id + ("/bf16" if self.vlm_bf16 else "")
+        # All segments share a cache pool. Identify the policy before media is loaded.
+        encoder = self.encoder_for(has_video=True)
+        if self.mode == "auto" and encoder == CODEC_NODE_ID:
+            return encoder + "/video-only"
+        return encoder + ("/bf16" if self.vlm_bf16 else "")
 
     def graph_inputs(self) -> dict[str, str | bool]:
         if self.mode != "custom":

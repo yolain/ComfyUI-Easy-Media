@@ -1543,7 +1543,7 @@
       },
       "ref2va_mode": {
         "name": "参考编码模式",
-        "tooltip": "自动检测 codecopsd-codec。官方模式使用标准 H3 编码。自定义模式可单独设置参考编码加速。",
+        "tooltip": "自动模式仅在当前片段包含参考视频且 codecopsd-codec 可用时启用 CodecOPSD。官方模式始终使用原生 H3。自定义模式可单独设置参考编码选项。",
         "options": {"auto": "自动", "native": "官方", "custom": "自定义"}
       },
       "enable_codecopsd": {
@@ -1797,7 +1797,7 @@
       },
       "ref2va_mode": {
         "name": "参考编码模式",
-        "tooltip": "自动检测 codecopsd-codec。官方模式使用标准 H3 编码。自定义模式可单独设置参考编码加速。",
+        "tooltip": "自动模式仅在当前片段包含参考视频且 codecopsd-codec 可用时启用 CodecOPSD。官方模式始终使用原生 H3。自定义模式可单独设置参考编码选项。",
         "options": {"auto": "自动", "native": "官方", "custom": "自定义"}
       },
       "enable_codecopsd": {

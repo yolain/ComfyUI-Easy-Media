@@ -6409,7 +6409,7 @@ def test_ref2va_native_overrides_reader_and_ignores_hidden_options(monkeypatch):
     monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
     config = [{"ref2va_mode": ["native"], "vlm_bf16": [True], "disable_ref_cache": [True]}]
     graph = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
-        mode=["reference"], images=[_image_values(1)], ref2va_mode=config,
+        mode=["reference"], images=[_image_values(1)], videos=[object()], ref2va_mode=config,
     ))
     child = _graph_node(graph, module.REFERENCE_BRIDGE_NODE_ID)["inputs"]
     assert "vlm_bf16" not in child and "disable_ref_cache" not in child
@@ -6495,9 +6495,44 @@ def test_native_bf16_is_scoped_and_removed_on_error(monkeypatch, capsys):
     assert observed[5:] == [torch.float32] * 5
 
 
+@pytest.mark.parametrize(("images", "audio"), [(1, False), (2, True), (0, True)])
+def test_ref2va_auto_without_video_uses_native_even_with_reader(monkeypatch, images, audio):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
+        mode=["reference"], ref2va_mode=[{"ref2va_mode": ["auto"]}],
+        images=[_image_values(i) for i in range(images)], videos=[[None], []],
+        audios=[{"waveform": torch.ones(1, 1, 4), "sample_rate": 32000}] if audio else [],
+        audio_vae=[_AudioVae()], ref_image_size=["max"],
+    ))
+    child = _graph_node(output, module.REFERENCE_BRIDGE_NODE_ID)["inputs"]
+    assert child["ref_image_size"] == "max"
+    assert ("ref_audio_0" in child) == audio
+    for index in range(images):
+        assert f"ref_image_{index}" in child
+
+
+def test_ref2va_auto_project_cache_scope_is_shared_and_distinct_from_forced_codec(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    inputs = _with_context_windows(_h3_project_inputs(), [120, 120], ["shot", "shot"])
+    for segment in inputs["tracks_info"][0]["tracks"][0]["segments"]:
+        segment["content"]["task_mode"] = "ref"
+    output = module.EasyMultiTrackProject.execute(**inputs)
+    signatures = [
+        node["inputs"]["reference_encoder"] for node in output.expand.values()
+        if node["class_type"] == "easy h3ConditioningCache"
+    ]
+    signature = module.EasyMultiTrackProject.fingerprint_inputs()[0]
+    assert signatures == [signature, signature]
+    assert signature == module.EasyMiniMaxH3ToVideo.fingerprint_inputs()
+    assert signature not in (module.CODEC_NODE_ID, module.REFERENCE_BRIDGE_NODE_ID)
+
+
 @pytest.mark.parametrize("installed", [False, True])
 @pytest.mark.parametrize("upstream_registered", [False, True])
-def test_reference_graph_uses_easy_codec_only_with_reader(monkeypatch, installed, upstream_registered):
+@pytest.mark.parametrize("with_image", [False, True])
+def test_reference_graph_uses_easy_codec_only_with_reader(monkeypatch, installed, upstream_registered, with_image):
     module = _load_minimax_node(monkeypatch)
     if upstream_registered:
         module.comfy_nodes.NODE_CLASS_MAPPINGS["CodecOPSDRef2VAEncode"] = object()
@@ -6506,11 +6541,12 @@ def test_reference_graph_uses_easy_codec_only_with_reader(monkeypatch, installed
 
     output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
         mode=["reference"], videos=[types.SimpleNamespace(easy_media_reference_fps=4)],
-        images=[_image_values(9)], length=[22], locked_video_timing_frames=[22],
+        images=[_image_values(9)] if with_image else [], length=[22], locked_video_timing_frames=[22],
         ref_image_size=["max"],
     ))
-    expected = "easy codecOPSDRef2VAEncode" if installed else module.REFERENCE_BRIDGE_NODE_ID
-    assert module.EasyMiniMaxH3ToVideo.fingerprint_inputs() == expected
+    expected = module.CODEC_NODE_ID if installed else module.REFERENCE_BRIDGE_NODE_ID
+    signature = expected + "/video-only" if installed else expected
+    assert module.EasyMiniMaxH3ToVideo.fingerprint_inputs() == signature
     assert {node["class_type"] for node in output.expand.values()} == {expected, "GetVideoComponents"}
     inputs = _graph_node(output, expected)["inputs"]
     assert inputs.get("ref_image_size") == (None if installed else "max")
@@ -6518,7 +6554,7 @@ def test_reference_graph_uses_easy_codec_only_with_reader(monkeypatch, installed
     assert inputs["ref_video_0"][1] == 0
     assert inputs["ref_video_audio_0"][1] == 1
     assert inputs["ref_video_fps_0"][1] == 2
-    assert "ref_image_0" in inputs
+    assert ("ref_image_0" in inputs) == with_image
 
 
 def test_easy_codec_dev_schema_and_missing_reader(monkeypatch):
