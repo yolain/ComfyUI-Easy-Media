@@ -1,8 +1,10 @@
-# v1.3.0 工作流模板与节点替换
+# v1.4.0 工作流模板与节点替换
 
-模板资产位于 `assets/templates/v1.3.0-blank-workflow.json`。它保留 v1.3.0 的完整节点、连线、分组和布局，用于用户明确要求“新建工作流”或没有可编辑工作流时。
+模板资产位于 `assets/templates/v1.4.0-blank-workflow.json`。它保留 v1.4.0 的完整节点、连线、分组和布局，用于用户明确要求“新建工作流”或没有可编辑工作流时。
 
-模板校验信息：ComfyUI workflow version `0.4`，21 个节点，26 条 links，SHA-256 `6ac8498b5a60689f1919387cec960550bdadb4d9bc9459f4be264cfc3c52a470`。
+模板校验信息：ComfyUI workflow version `0.4`，21 个节点，26 条 links，SHA-256 `d037220508f647a8241875691f13119a79c17b588d38134d20d5258a5d51e3f2`。
+
+编辑器 14 默认使用 16:9、1 MP（1376 × 768）。当前模板的 Project 15 使用 `single`、`upscale_by: 1.4`、`enabled_tiling: "false"` 和 `ref2va_mode: "auto"`。示例目录中的 Project 流程也使用 1.4 倍二采放大。使用二采模型或自定义采样器前先检查相应节点是否被旁路。
 
 ## 从空模板生成
 
@@ -12,7 +14,7 @@
 
 ```bash
 python3 scripts/patch_workflow.py apply \
-  assets/templates/v1.3.0-blank-workflow.json \
+  assets/templates/v1.4.0-blank-workflow.json \
   --plan PLAN.json \
   --output NEW-WORKFLOW.json \
   --write
@@ -25,22 +27,25 @@ python3 scripts/patch_workflow.py apply \
 模板主模型链为：
 
 ```text
-MiniMaxH3HybridLoader (11)
-→ ModelAttentionBackend (13)
-→ LoraLoaderModelOnly (6)
-→ ModelPreviewOverrideKJ (21)
-→ easy modelLoaderPack (16)
+UNETLoader (43)
+→ ModelAttentionBackend (37)
+→ BlockSparseAttention (46)
+→ MiniMaxLowVRAMAttention (41)
+→ MiniMaxChunkFeedForward (34)
+→ LoraLoaderModelOnly (38)
+→ ModelPreviewOverrideKJ (26)
+→ easy modelLoaderPack (30)
 → easy multitrackProject.model_loader (15)
 ```
 
-当用户没有 `MiniMaxH3HybridLoader`、明确不想使用它，或要求使用 ComfyUI 默认加载器时，可以把节点 11 原位替换为 `UNETLoader`。节点 ID、位置和现有 MODEL 输出 links 保持不变。模型文件名必须来自用户明确指定或当前 ComfyUI 可用模型列表；不要盲用模板二阶段节点 19 的模型文件。
+节点 43 加载 B25–49 混合 UNet。节点 37 也通过 LoRA 44 和打包节点 39 连接默认旁路的二采分支。更换共享模型时，使用当前可用或用户指定的 UNet 文件名。
 
 ```bash
 python3 scripts/customize_template.py SOURCE.json \
   --output CUSTOMIZED.json \
   --replace-loader \
-  --loader-node-id 11 \
-  --unet-name minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --loader-node-id 43 \
+  --unet-name minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
   --weight-dtype default
 ```
 
@@ -48,7 +53,7 @@ python3 scripts/customize_template.py SOURCE.json \
 
 ## Attention 后端替换
 
-`PathchSageAttentionKJ` 与 `MiniMaxH3MemoryEfficientSageAttentionPatch` 都接收并输出 MODEL，因此可在节点 13 原位替换，同时保持输入 link 51 和输出 link 56。
+`PathchSageAttentionKJ` 与 `MiniMaxH3MemoryEfficientSageAttentionPatch` 都接收并输出 MODEL，因此可在节点 37 原位替换，同时保持输入 link 82 和输出 links 84、85。
 
 使用通用 Sage Attention：
 
@@ -56,7 +61,7 @@ python3 scripts/customize_template.py SOURCE.json \
 python3 scripts/customize_template.py SOURCE.json \
   --output CUSTOMIZED.json \
   --attention-backend pathch-sage \
-  --attention-node-id 13 \
+  --attention-node-id 37 \
   --sage-attention auto
 ```
 
@@ -66,7 +71,7 @@ python3 scripts/customize_template.py SOURCE.json \
 python3 scripts/customize_template.py SOURCE.json \
   --output CUSTOMIZED.json \
   --attention-backend minimax-memory-efficient \
-  --attention-node-id 13
+  --attention-node-id 37
 ```
 
 两个替换可以在同一次命令中组合。`customize_template.py` 只修改指定节点，拒绝覆盖源文件，并检查顶层 links、节点数量及其他节点内容保持不变。

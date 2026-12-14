@@ -2,6 +2,26 @@
 
 ---
 
+## [1.4.0] - 2026-12-13
+
+### ✨ New Features
+
+- MultiTrack projects support H3 context windows, RefMod and configurable reference video sampling. Ref2VA can use the internal CodecOPSD encoder.
+- Prompt enhancers support local OpenAI-compatible services and custom CLIP models.
+- New project video nodes can save new versions and sync them with the video combine node.
+- Added interactive and static face beauty nodes and batch generation of multiple views from panoramas and Street View.
+
+### ⚡ Workflows and Skills
+
+- The H3 Project example and blank MultiTrack skill template now use the v1.4.0 graph with the B25–49 hybrid UNet. The Project node defaults to 1.4× upscaling. At 16:9 and 1 MP, Dual mode scales 1376 × 768 to 1920 × 1088.
+- The other three H3 examples use the native `UNETLoader` and support optional prompt enhancement with Qwen3.5-9B-W4A8 via `CLIPLoader`. Bernini and LTX each retain one general-purpose example and thumbnail.
+- The MultiTrack skill can edit context windows, SelfLift, tiling and Ref2VA settings while preserving the sampling preview widget.
+
+### 🐛 Bug Fixes
+
+- Fixed redundant H3 Dual first passes, preserved second-pass context sigmas and aligned context timing with window controls.
+- Limited editor resolution settings to the first video track and fixed the project sampling preview layout.
+
 ## [1.3.4] - 2026-09-30
 
 ### ✨ New Features

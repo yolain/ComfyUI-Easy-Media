@@ -56,6 +56,8 @@ custom 示例：
 
 可用 `resize_method` 为 `stretch`、`resize`、`pad`、`pad (white)`、`pad_edge`、`pad_edge_pixel`、`crop`、`pillarbox_blur`。需要保留完整画面时优先 pad/resize，需要铺满画布且允许裁边时选 crop；不要在用户未提出时擅自改变已有 resize method。
 
+编辑器的分辨率只作用于第一条视频轨，后续视频轨保留各自的尺寸。需要按项目尺寸处理的主视频放在第一条视频轨。H3 Project 纯音频输出使用 custom 宽高各 32。
+
 ## 时间语义
 
 - `start_frame` 包含，`end_frame` 不包含；片段帧数为 `end_frame - start_frame`。
@@ -124,8 +126,8 @@ custom 示例：
 }
 ```
 
-- `task_mode`: `default`、`l2v`、`ref`、`edit`。
-- `continuity_mode`: `shot`（独立镜头）、`context`（普通上下文衔接）或 `context_drift`（上下文漂移控制）；旧值 `context_swap` 仍可读取。
+- `task_mode` 支持 `default`、`l2v`、`ref`、`edit` 和 `passthrough`。直通任务使用时间线视频，跳过本段采样。
+- `continuity_mode` 支持 `shot`（独立镜头）、`context`（上下文衔接）、`context_drift`（漂移控制）和 `context_window`（上下文窗口）。旧值 `context_swap` 对应 `context_drift`。
 - `ref_image_size`: `match` 或 `max`。
 - `images` 最多 9 张，顺序决定 Picture 引用顺序。
 - 编辑已有任务时保留未要求改变的 `system_prompt`、prompt variant、连续性和参考图策略。
@@ -145,6 +147,12 @@ custom 示例：
 `source_type` 可为 `input`、`output`、`local`、`url` 或 `slot`。字段必须与来源匹配：input/output 用 `file_path`，local 用 `local_path`，url 用 `url`，slot 用 `slot_name`。不要把本机绝对路径标成 `input`。
 
 上下文分段需要反复使用同一张参考图时，可在图片项上设置 `"shared_reference": true`。该图片会成为公用图片，自动排在每个任务片段的私有图片之前；公用和私有图片合计仍不得超过 9 张。当前前端的 `synchronizeSharedTaskImages` 会在后续任务缺少公用图片元数据时生成新 UUID，因此多次归一化相同稀疏原始数据会得到不同 ID；仅凭此代码不能确认 React maximum update depth 或 widget 卸载的完整触发链。未验证目标前端能稳定加载此类数据时，每个任务显式保存私有图片项（`shared_reference: false`）及固定 ID，指向同一已上传文件即可，无需复制或重新上传文件。切换 continuity 模式本身不能修复这个问题。
+
+## 上下文窗口
+
+使用支持 `MiniMaxH3ContextWindows` 的 ComfyUI 和单采或双采。组首任务使用 `shot` 或 `context`，只有后续成员设为 `context_window`。各任务保留自己的提示词与参考素材，组内不能有直通任务。除末段外各段时长必须相同。首段按 H3 网格就近对齐后至少为 22 帧，整组跨度须大于该窗口。
+
+在组首任务的 `content` 设置 `context_window_continuation`（0–100，默认 70）和 `context_window_overlap`（5、22、39、56… 帧，默认 39）。整组只占一个 Project 片段编号。有任务标记时先按标记划分区间，再分组。
 
 ## 上下文漂移控制模式
 
@@ -188,6 +196,8 @@ custom 示例：
 ```
 
 音频把 `media_type` 改为 `audio`。素材原始时长可用 `ffprobe` 获取；时间线时长按用户目标、裁切和速度决定。若用户要求素材与任务片段对齐，应复用相同的 `[start_frame, end_frame)`，不要仅依靠相近秒数。
+
+保留参考视频片段 `content` 中已有的 `reference_fps`（至少 1）、`reference_interval`（大于 1 的整数抽帧间隔）及 `reference_source_range`（源视频的起止秒数）。调整参考采样时保持时间线帧率不变。
 
 ## 音频锁定决策
 
@@ -234,7 +244,7 @@ custom 示例：
 锁定前还要检查：
 
 - 锁定轨至少包含一个与轨道类型一致的媒体片段：audio track 对应 `media_type: "audio"`，video track 对应 `media_type: "video"`；锁定视频原声时还要确认源视频确实包含音轨。
-- 锁定媒体片段应与本次每个目标 task segment 的 `[start_frame, end_frame)` 相交；不相交时，先调整时间线或询问用户。
+- 锁定媒体通常应与每个选定任务相交。锁定音频连续覆盖全部选定任务时，锁定视频可只覆盖部分区间。
 - 作为主音频使用时通常保持 `muted: false`。不要为了“锁定”而修改无关的 solo、音量或轨道编辑锁状态。
 - 如果上下文明确不需要保留任何原音频，应确保所有 audio/video track 的 `audio_locked` 为 `false`。
 
@@ -274,20 +284,22 @@ custom 示例：
 - 主体或局部视频替换模式在用户未指定片段长度时，固定按 10 秒连续拆分 task segment，最后一段使用剩余时长。
 - “每段 N 秒”意味着连续片段 `[0,N*fps)`、`[N*fps,2N*fps)`……；不要在边界额外加 1 帧。
 - 将提示词放入对应 task segment；参考图放入该 task segment 的 `images`；主视频和音频放入各自 media track。
-- 对主体替换视频、MV 或其他主音频驱动项目，在完成时间线编排后锁定唯一的 audio/video 轨，并复核它覆盖目标任务范围。
+- 分别复核锁定音频与视频的覆盖范围，每种类型最多锁定一条轨道。
 - 默认保留轨道间空隙。只有用户要求紧凑排列时才消除间隙并顺移后续片段。
 - 调整已有片段时尽量保留 segment ID；新建片段、轨道、图片项才生成新 UUID。
 
 ## MultiTrack Project 参数
 
-- `segment_start_number` 为从 1 开始的任务片段编号；执行逻辑使用 `segment_start_number - 1` 转换为内部索引。
+- `segment_start_number` 为分组后从 1 开始的 Project 片段编号。
 - `segment_count = -1` 表示从起始索引处理到末尾；非负数限制本次任务片段数量。
-- `project_save`: `new` 或 `override`。在 `override` 且 count 为 `-1` 时，执行逻辑会删除起始索引之后的已保存片段再生成；修改前向用户清楚说明。
-- `sampling_mode`: `single` 或 `dual`；`sampling_plan` 必须是当前节点可用预设。不要仅凭另一份流程中的值假设当前环境支持。
+- `project_save`: `new` 或 `override`。在 `override` 且 count 为 `-1` 时，执行逻辑会从起始段（含）起删除已保存片段再生成；修改前向用户清楚说明。
+- `sampling_plan` 须使用当前节点可用预设。`sampling_mode` 可选 `single`、`dual`、`selflift` 或 `passthrough`。Project 直通模式逐任务处理，跳过采样和窗口分组。
+- 动态子参数直接写在 plan 的 `project` 下。`selflift` 可设 `transition_ratio`（0.05–0.95）和 `lowres_scale`（0.25–1.0），默认均为 0.6。双采和 SelfLift 共用 `enabled_tiling`（字符串 `"false"` 或 `"true"`），只有 `"true"` 时可传 `tile_count`（2–8，默认 2）。
+- `ref2va_mode` 默认 `auto`，仅当片段有参考视频且 `codecopsd-codec` 可用时选择 CodecOPSD。使用时检查 FFmpeg 是否支持 libx264。`native` 固定使用原生 H3。只有 `custom` 可传布尔值 `enable_codecopsd`（默认 true）、`vlm_bf16`（默认 true）和 `disable_ref_cache`（默认 false）。
 - 编辑器分辨率是一采尺寸；`dual` 不会反算缩小一采。二采宽高分别为 `round(编辑器尺寸 * upscale_by / 32) * 32`，采用 Python `round` 就近对齐，恰好居中时取偶数，不是固定向上对齐。
-- `upscale_by` 是 Project 的独立参数，默认 `1.250`，三位小数，步长 `0.001`；旧工作流保留已保存的值。两条放大路径及合并导出均使用放大并对齐后的尺寸。例如 `1344 × 768`、倍率 `1.250` 的二采为 `1664 × 960`。若用户指定最终输出尺寸，应同时核对编辑器尺寸与倍率，不能将编辑器尺寸直接当作双采样的最终尺寸。
+- `upscale_by` 是 Project 的独立参数，默认 `1.400`，三位小数，步长 `0.001`；旧工作流保留已保存的值。两条放大路径及合并导出均使用放大并对齐后的尺寸。例如 `1344 × 768`、倍率 `1.400` 的二采为 `1888 × 1088`。若用户指定最终输出尺寸，应同时核对编辑器尺寸与倍率，不能将编辑器尺寸直接当作双采样的最终尺寸。
 - 单采样、仅一采预览保持编辑器尺寸；`upscale_by = 1.000` 不放大但可二采；纯音频项目（`32 × 32`）不放大。旧版反算缩小尺寸的一采检查点和上下文潜空间应重新生成后再按新规则续跑。
-- `1st_pass_only` 仅适用于显式的一阶段检查点流程；不要自动开启。
+- 双采开启 `1st_pass_only` 时只保存所选范围首段的一采检查点。关闭后可从兼容的检查点继续二采。
 
 ## 补丁 Plan
 
@@ -309,7 +321,10 @@ Plan 只包含实际变更。`node_id` 可省略并由拓扑定位；`editor.res
     "segment_start_number": 1,
     "segment_count": -1,
     "sampling_plan": "medium",
-    "sampling_mode": "single"
+    "sampling_mode": "dual",
+    "upscale_by": 1.4,
+    "enabled_tiling": "false",
+    "ref2va_mode": "auto"
   }
 }
 ```

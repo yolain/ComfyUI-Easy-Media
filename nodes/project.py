@@ -75,6 +75,7 @@ TYPE_TRACKS_INFO = io.Custom(io_type="TRACKS_INFO")
 TYPE_PROJECT_DATA = io.Custom(io_type="PROJECT_DATA")
 TYPE_H3_PROJECT_STATIC_DATA = io.Custom(io_type="H3_PROJECT_STATIC_DATA")
 H3_CONTEXT_CONTINUITY_MODES = {"context", "context_drift", "context_swap"}
+H3_DEFAULT_UPSCALE_BY = 1.4
 H3_CONTEXT_SOURCE_FRAMES = 22
 H3_CONTEXT_GENERATION_FRAMES = 34
 
@@ -1239,7 +1240,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 io.Boolean.Input("disable_2nd_noise", default=False, tooltip="Disable noise in second-pass for dual-sampling"),
                 io.Float.Input(
                     "upscale_by",
-                    default=1.250,
+                    default=H3_DEFAULT_UPSCALE_BY,
                     min=1.0,
                     max=8.0,
                     step=0.001,
@@ -1428,7 +1429,7 @@ class EasyMultiTrackProject(io.ComfyNode):
         upscale_by = float(
             _first_input(
                 sampling_config.get("upscale_by"),
-                _first_input(kwargs.get("upscale_by"), 1.250),
+                _first_input(kwargs.get("upscale_by"), H3_DEFAULT_UPSCALE_BY),
             )
         )
         if not math.isfinite(upscale_by) or upscale_by < 1:

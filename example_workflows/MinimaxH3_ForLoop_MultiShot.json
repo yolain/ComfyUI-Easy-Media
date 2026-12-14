@@ -2,7 +2,7 @@
   "id": "7768a9bb-116e-4c0a-a8a2-c20202d4ccf5",
   "revision": 0,
   "last_node_id": 96,
-  "last_link_id": 240,
+  "last_link_id": 242,
   "nodes": [
     {
       "id": 1,
@@ -1058,8 +1058,6 @@
           "name": "AUDIO",
           "type": "AUDIO",
           "links": [
-            175,
-            204,
             239
           ]
         }
@@ -1198,92 +1196,22 @@
     },
     {
       "id": 83,
-      "type": "MiniMaxH3HybridLoader",
       "pos": [
         1209.3497314453125,
         521.16552734375
       ],
-      "size": [
-        303.171875,
-        250
-      ],
       "flags": {},
       "order": 5,
       "mode": 0,
-      "inputs": [
-        {
-          "name": "base_model",
-          "type": "COMBO",
-          "widget": {
-            "name": "base_model"
-          }
-        },
-        {
-          "name": "overlay_model",
-          "type": "COMBO",
-          "widget": {
-            "name": "overlay_model"
-          }
-        },
-        {
-          "name": "overlay_preset",
-          "type": "COMBO",
-          "widget": {
-            "name": "overlay_preset"
-          }
-        },
-        {
-          "name": "block_range_start",
-          "shape": 7,
-          "type": "INT",
-          "widget": {
-            "name": "block_range_start"
-          }
-        },
-        {
-          "name": "block_range_end",
-          "shape": 7,
-          "type": "INT",
-          "widget": {
-            "name": "block_range_end"
-          }
-        },
-        {
-          "name": "final_adaln_from_overlay",
-          "shape": 7,
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "final_adaln_from_overlay"
-          }
-        },
-        {
-          "name": "custom_overlays",
-          "shape": 7,
-          "type": "STRING",
-          "widget": {
-            "name": "custom_overlays"
-          }
-        },
-        {
-          "name": "custom_base",
-          "shape": 7,
-          "type": "STRING",
-          "widget": {
-            "name": "custom_base"
-          }
-        },
-        {
-          "name": "weight_dtype",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "weight_dtype"
-          }
-        }
+      "type": "UNETLoader",
+      "size": [
+        303.171875,
+        82
       ],
+      "inputs": [],
       "outputs": [
         {
-          "name": "model",
+          "name": "MODEL",
           "type": "MODEL",
           "links": [
             200
@@ -1291,41 +1219,16 @@
         }
       ],
       "properties": {
-        "aux_id": "scottmudge/ComfyUI_MinimaxH3HybridLoader",
-        "ver": "a44c69b02242e41fbd01e22abe2a492adc853038",
-        "Node name for S&R": "MiniMaxH3HybridLoader",
-        "widget_ue_connectable": {
-          "weight_dtype": true,
-          "base_model": true,
-          "overlay_preset": true,
-          "block_range_end": true,
-          "final_adaln_from_overlay": true,
-          "custom_overlays": true,
-          "custom_base": true,
-          "overlay_model": true,
-          "block_range_start": true
-        }
+        "cnr_id": "comfy-core",
+        "ver": "0.47.0",
+        "Node name for S&R": "UNETLoader"
       },
       "widgets_values": [
-        "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-        "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-        "block_range_adaln",
-        25,
-        49,
-        false,
-        "",
-        "",
+        "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
         "default"
       ],
       "widgets_values_named": {
-        "base_model": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-        "overlay_model": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-        "overlay_preset": "block_range_adaln",
-        "block_range_start": 25,
-        "block_range_end": 49,
-        "final_adaln_from_overlay": false,
-        "custom_overlays": "",
-        "custom_base": "",
+        "unet_name": "minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors",
         "weight_dtype": "default"
       }
     },
@@ -1435,8 +1338,8 @@
       "id": 85,
       "type": "PreviewAny",
       "pos": [
-        2848.1171875,
-        2172.07080078125
+        2864,
+        2165
       ],
       "size": [
         280.9091491699219,
@@ -1472,271 +1375,161 @@
     },
     {
       "id": 88,
-      "type": "llama_cpp_model_loader",
       "pos": [
-        2265.22900390625,
-        2101.006591796875
-      ],
-      "size": [
-        257.33758544921875,
-        226
+        2267,
+        2074
       ],
       "flags": {},
       "order": 8,
       "mode": 0,
-      "inputs": [
-        {
-          "name": "model",
-          "type": "COMBO",
-          "widget": {
-            "name": "model"
-          }
-        },
-        {
-          "name": "mmproj",
-          "type": "COMBO",
-          "widget": {
-            "name": "mmproj"
-          }
-        },
-        {
-          "name": "chat_handler",
-          "type": "COMBO",
-          "widget": {
-            "name": "chat_handler"
-          }
-        },
-        {
-          "name": "n_ctx",
-          "type": "INT",
-          "widget": {
-            "name": "n_ctx"
-          }
-        },
-        {
-          "name": "vram_limit",
-          "type": "INT",
-          "widget": {
-            "name": "vram_limit"
-          }
-        },
-        {
-          "name": "image_min_tokens",
-          "type": "INT",
-          "widget": {
-            "name": "image_min_tokens"
-          }
-        },
-        {
-          "name": "image_max_tokens",
-          "type": "INT",
-          "widget": {
-            "name": "image_max_tokens"
-          }
-        },
-        {
-          "name": "load_mtp",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "load_mtp"
-          }
-        }
+      "type": "CLIPLoader",
+      "size": [
+        260,
+        106
       ],
+      "inputs": [],
       "outputs": [
         {
-          "name": "llama_model",
-          "type": "LLAMACPPMODEL",
+          "name": "CLIP",
+          "type": "CLIP",
           "links": [
             210
           ]
         }
       ],
       "properties": {
-        "cnr_id": "llama-cpp_vllm",
-        "ver": "8b7c18bc437ae414e73d31723629b01f66a4ade4",
-        "Node name for S&R": "llama_cpp_model_loader",
-        "widget_ue_connectable": {
-          "image_min_tokens": true,
-          "load_mtp": true,
-          "vram_limit": true,
-          "mmproj": true,
-          "model": true,
-          "n_ctx": true,
-          "chat_handler": true,
-          "image_max_tokens": true
-        },
-        "aux_id": "yolain/ComfyUI-llama-cpp_vlm"
+        "cnr_id": "comfy-core",
+        "ver": "0.29.0",
+        "Node name for S&R": "CLIPLoader",
+        "widget_ue_connectable": {}
       },
       "widgets_values": [
-        "Qwen3.8-27B-IQ4_XS.gguf",
-        "Qwen3.8-27B-mmproj-BF16.gguf",
-        "None",
-        16384,
-        -1,
-        0,
-        0,
-        false
+        "qwen3.5-9b-w4a8.safetensors",
+        "stable_diffusion",
+        "default"
       ],
       "widgets_values_named": {
-        "model": "Qwen3.8-27B-IQ4_XS.gguf",
-        "mmproj": "Qwen3.8-27B-mmproj-BF16.gguf",
-        "chat_handler": "None",
-        "n_ctx": 16384,
-        "vram_limit": -1,
-        "image_min_tokens": 0,
-        "image_max_tokens": 0,
-        "load_mtp": false
+        "clip_name": "qwen3.5-9b-w4a8.safetensors",
+        "type": "stable_diffusion",
+        "device": "default"
       }
     },
     {
       "id": 86,
-      "type": "llama_cpp_instruct_adv",
       "pos": [
-        2545.2802734375,
-        2191.163818359375
-      ],
-      "size": [
-        268.19586181640625,
-        518.0087280273438
+        2547,
+        2211
       ],
       "flags": {},
       "order": 29,
       "mode": 0,
+      "type": "easy multiTrackPromptEnhancer",
+      "size": [
+        290,
+        485
+      ],
       "inputs": [
-        {
-          "name": "llama_model",
-          "type": "LLAMACPPMODEL",
-          "link": 210
-        },
-        {
-          "name": "parameters",
-          "shape": 7,
-          "type": "LLAMACPPARAMS"
-        },
-        {
-          "name": "images",
-          "shape": 7,
-          "type": "IMAGE",
-          "link": 214
-        },
-        {
-          "name": "queue_handler",
-          "shape": 7,
-          "type": "*"
-        },
-        {
-          "name": "preset_prompt",
-          "type": "COMBO",
-          "widget": {
-            "name": "preset_prompt"
-          }
-        },
-        {
-          "name": "custom_prompt",
-          "type": "STRING",
-          "widget": {
-            "name": "custom_prompt"
-          },
-          "link": 212
-        },
         {
           "name": "system_prompt",
           "type": "STRING",
-          "widget": {
-            "name": "system_prompt"
-          },
           "link": 213
         },
         {
-          "name": "inference_mode",
-          "type": "COMBO",
-          "widget": {
-            "name": "inference_mode"
-          }
+          "name": "user_prompt",
+          "type": "STRING",
+          "link": 212
         },
         {
-          "name": "max_frames",
+          "name": "type",
+          "type": "STRING",
+          "link": 241
+        },
+        {
+          "name": "length",
           "type": "INT",
-          "widget": {
-            "name": "max_frames"
-          }
+          "link": 242
         },
         {
-          "name": "max_size",
-          "type": "INT",
-          "widget": {
-            "name": "max_size"
-          }
+          "name": "images",
+          "type": "IMAGE",
+          "link": 214,
+          "shape": 7
         },
         {
-          "name": "seed",
-          "type": "INT",
-          "widget": {
-            "name": "seed"
-          }
+          "name": "audio",
+          "type": "AUDIO",
+          "link": null,
+          "shape": 7
         },
         {
-          "name": "force_offload",
+          "name": "video",
+          "type": "VIDEO",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "files",
+          "type": "*",
+          "link": null,
+          "shape": 7
+        },
+        {
+          "name": "model.clip",
+          "type": "CLIP",
+          "link": 210,
+          "shape": 7
+        },
+        {
+          "name": "enabled",
           "type": "BOOLEAN",
           "widget": {
-            "name": "force_offload"
-          }
-        },
-        {
-          "name": "save_states",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "save_states"
-          }
+            "name": "enabled"
+          },
+          "link": 216
         }
       ],
       "outputs": [
         {
-          "name": "output",
+          "name": "PROMPT",
           "type": "STRING",
           "links": [
-            208
+            209
           ]
         },
         {
-          "name": "output_list",
-          "shape": 6,
-          "type": "STRING"
+          "name": "TASK_ID",
+          "type": "STRING",
+          "links": []
         },
         {
-          "name": "state_uid",
-          "type": "INT"
+          "name": "FILE_IDS",
+          "type": "STRING",
+          "links": []
         }
       ],
       "properties": {
-        "cnr_id": "llama-cpp_vllm",
-        "ver": "8b7c18bc437ae414e73d31723629b01f66a4ade4",
-        "Node name for S&R": "llama_cpp_instruct_adv",
-        "widget_ue_connectable": {}
+        "cnr_id": "comfyui-easy-media",
+        "Node name for S&R": "easy multiTrackPromptEnhancer"
       },
       "widgets_values": [
-        "Normal - Describe",
-        "",
-        "",
-        "images",
-        24,
+        "custom_clip (local)",
         512,
+        0.7,
+        false,
         42,
         "fixed",
         true,
-        false
+        ""
       ],
       "widgets_values_named": {
-        "preset_prompt": "Normal - Describe",
-        "custom_prompt": "",
-        "system_prompt": "",
-        "inference_mode": "images",
-        "max_frames": 24,
-        "max_size": 512,
+        "model": "custom_clip (local)",
+        "model.max_length": 512,
+        "model.temperature": 0.7,
+        "model.thinking": false,
         "seed": 42,
         "control_after_generate": "fixed",
-        "force_offload": true,
-        "save_states": false
+        "enabled": true,
+        "api_account": ""
       }
     },
     {
@@ -2800,6 +2593,22 @@
           "widget": {
             "name": "ref_image_size"
           }
+        },
+        {
+          "label": "locked_video_timing_frames",
+          "name": "locked_video_timing_frames",
+          "type": "INT",
+          "widget": {
+            "name": "locked_video_timing_frames"
+          }
+        },
+        {
+          "label": "ref2va_mode",
+          "name": "ref2va_mode",
+          "type": "COMFY_DYNAMICCOMBO_V3",
+          "widget": {
+            "name": "ref2va_mode"
+          }
         }
       ],
       "outputs": [
@@ -2838,7 +2647,9 @@
         960,
         544,
         22,
-        "match"
+        "match",
+        0,
+        "auto"
       ],
       "widgets_values_named": {
         "prompt": "",
@@ -2846,7 +2657,9 @@
         "width": 960,
         "height": 544,
         "length": 22,
-        "ref_image_size": "match"
+        "ref_image_size": "match",
+        "locked_video_timing_frames": 0,
+        "ref2va_mode": "auto"
       }
     },
     {
@@ -3162,7 +2975,6 @@
           "name": "FPS",
           "type": "FLOAT",
           "links": [
-            218,
             237
           ]
         },
@@ -3191,7 +3003,7 @@
       ],
       "size": [
         213.087890625,
-        222
+        262
       ],
       "flags": {
         "collapsed": false
@@ -3227,6 +3039,12 @@
           "link": 29
         },
         {
+          "name": "previous",
+          "type": "*",
+          "shape": 7,
+          "link": null
+        },
+        {
           "label": "task_index",
           "name": "task_index",
           "type": "INT",
@@ -3258,22 +3076,24 @@
           "name": "USER_PROMPT",
           "type": "STRING",
           "links": [
-            212,
-            236
+            212
           ]
         },
         {
           "label": "TYPE",
           "name": "TYPE",
           "type": "STRING",
-          "links": []
+          "links": [
+            241
+          ]
         },
         {
           "label": "LENGTH",
           "name": "LENGTH",
           "type": "INT",
           "links": [
-            229
+            229,
+            242
           ]
         },
         {
@@ -3306,6 +3126,16 @@
           "label": "IMAGE_INDEXES",
           "name": "IMAGE_INDEXES",
           "type": "STRING"
+        },
+        {
+          "name": "LOCKED_AUDIO",
+          "type": "AUDIO",
+          "links": []
+        },
+        {
+          "name": "mods",
+          "type": "H3_REF_MODS",
+          "links": []
         }
       ],
       "properties": {
@@ -3425,8 +3255,8 @@
       "id": 87,
       "type": "easy cleanGpuUsed",
       "pos": [
-        2914.7080078125,
-        2070.1572265625
+        2902,
+        2071
       ],
       "size": [
         157.38925170898438,
@@ -3458,65 +3288,6 @@
         "ver": "4de1ab3b66e48da916b6f263bacd001df53a2720",
         "Node name for S&R": "easy cleanGpuUsed",
         "widget_ue_connectable": {}
-      }
-    },
-    {
-      "id": 84,
-      "type": "easy ifElse",
-      "pos": [
-        2572.424560546875,
-        2067.30810546875
-      ],
-      "size": [
-        238.90760803222656,
-        78
-      ],
-      "flags": {},
-      "order": 30,
-      "mode": 0,
-      "inputs": [
-        {
-          "label": "真时",
-          "name": "on_true",
-          "type": "*",
-          "link": 208
-        },
-        {
-          "label": "假时",
-          "name": "on_false",
-          "type": "*",
-          "link": 236
-        },
-        {
-          "label": "布尔",
-          "name": "boolean",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "boolean"
-          },
-          "link": 216
-        }
-      ],
-      "outputs": [
-        {
-          "name": "*",
-          "type": "*",
-          "links": [
-            209
-          ]
-        }
-      ],
-      "properties": {
-        "cnr_id": "comfyui-easy-use",
-        "ver": "4de1ab3b66e48da916b6f263bacd001df53a2720",
-        "Node name for S&R": "easy ifElse",
-        "widget_ue_connectable": {}
-      },
-      "widgets_values": [
-        false
-      ],
-      "widgets_values_named": {
-        "boolean": false
       }
     },
     {
@@ -3567,10 +3338,10 @@
         "widget_ue_connectable": {}
       },
       "widgets_values": [
-        "# 【Custom nodes in this workflow】\n\n## [ComfyUI-Easy-Media](https://github.com/yolain/ComfyUI-Easy-Media) \n\n## [ComfyUI-Easy-Use](https://github.com/yolain/ComfyUI-Easy-Use)\n\n## [ComfyUI-llama-cpp_vlm](https://github.com/lihaoyun6/ComfyUI-llama-cpp_vlm)\n\n## [ComfyUI_MinimaxH3HybridLoader](https://github.com/scottmudge/ComfyUI_MinimaxH3HybridLoader)\n\n## [ComfyUI-Kjnodes](https://github.com/kijai/ComfyUI-Kjnodes)"
+        "# 【Custom nodes in this workflow】\n\n## [ComfyUI-Easy-Media](https://github.com/yolain/ComfyUI-Easy-Media) \n\n## [ComfyUI-Easy-Use](https://github.com/yolain/ComfyUI-Easy-Use)\n\n## [ComfyUI-Kjnodes](https://github.com/kijai/ComfyUI-Kjnodes)"
       ],
       "widgets_values_named": {
-        "text": "# 【Custom nodes in this workflow】\n\n## [ComfyUI-Easy-Media](https://github.com/yolain/ComfyUI-Easy-Media) \n\n## [ComfyUI-Easy-Use](https://github.com/yolain/ComfyUI-Easy-Use)\n\n## [ComfyUI-llama-cpp_vlm](https://github.com/lihaoyun6/ComfyUI-llama-cpp_vlm)\n\n## [ComfyUI_MinimaxH3HybridLoader](https://github.com/scottmudge/ComfyUI_MinimaxH3HybridLoader)\n\n## [ComfyUI-Kjnodes](https://github.com/kijai/ComfyUI-Kjnodes)"
+        "text": "# 【Custom nodes in this workflow】\n\n## [ComfyUI-Easy-Media](https://github.com/yolain/ComfyUI-Easy-Media) \n\n## [ComfyUI-Easy-Use](https://github.com/yolain/ComfyUI-Easy-Use)\n\n## [ComfyUI-Kjnodes](https://github.com/kijai/ComfyUI-Kjnodes)"
       },
       "color": "#c09430",
       "bgcolor": "rgba(24,24,27,.9)"
@@ -3742,7 +3513,7 @@
       41,
       1,
       16,
-      4,
+      5,
       "INT"
     ],
     [
@@ -4050,28 +3821,20 @@
       "MODEL"
     ],
     [
-      208,
-      86,
-      0,
-      84,
-      0,
-      "*"
-    ],
-    [
       209,
-      84,
+      86,
       0,
       85,
       0,
-      "*"
+      "STRING"
     ],
     [
       210,
       88,
       0,
       86,
-      0,
-      "LLAMACPPMODEL"
+      8,
+      "CLIP"
     ],
     [
       211,
@@ -4086,7 +3849,7 @@
       16,
       1,
       86,
-      5,
+      1,
       "STRING"
     ],
     [
@@ -4094,7 +3857,7 @@
       16,
       0,
       86,
-      6,
+      0,
       "STRING"
     ],
     [
@@ -4102,15 +3865,15 @@
       16,
       4,
       86,
-      2,
+      4,
       "IMAGE"
     ],
     [
       216,
       20,
       0,
-      84,
-      2,
+      86,
+      9,
       "BOOLEAN"
     ],
     [
@@ -4194,14 +3957,6 @@
       "INT"
     ],
     [
-      236,
-      16,
-      1,
-      84,
-      1,
-      "*"
-    ],
-    [
       237,
       13,
       3,
@@ -4232,6 +3987,22 @@
       75,
       6,
       "STRING"
+    ],
+    [
+      241,
+      16,
+      2,
+      86,
+      2,
+      "STRING"
+    ],
+    [
+      242,
+      16,
+      3,
+      86,
+      3,
+      "INT"
     ]
   ],
   "groups": [
@@ -4369,7 +4140,7 @@
     },
     {
       "id": 16,
-      "title": "提示词反推 Prompt Regenerate",
+      "title": "提示词增强 Prompt Enhancement",
       "bounding": [
         2252.11181640625,
         1994.04443359375,
