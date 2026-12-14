@@ -17,6 +17,7 @@ import type { ProjectData } from '@/types/project'
 import { DEFAULT_PROJECT_DATA } from '@/types/project'
 import { suppressCompareVideoDefaultPreview } from '@/lib/compare-video-node'
 import { installWorkflowSubmission } from '@/lib/workflow-submission'
+import { installNodeDemo } from '@/lib/project-demo'
 import { installProjectSamplingPreview } from '@/lib/project-sampling-preview-node'
 import { installPromptEnhancerApiImport, migratePromptEnhancerInputs } from '@/lib/prompt-enhancer-account-node'
 
@@ -68,6 +69,7 @@ comfyApp.registerExtension({
     preserveMultiImagesLoaderNodeSize(nodeType, nodeData)
     preserveCompareVideoNodeSize(nodeType, nodeData)
     preserveVideoCombineNodeSize(nodeType, nodeData)
+    if (nodeData.name === 'easy multitrackProjectVideoCombine') installNodeDemo(nodeType)
     installEasyMediaSyncPlay(nodeType, nodeData)
     suppressCompareVideoDefaultPreview(nodeType, nodeData)
     installProjectSamplingPreview(nodeType, nodeData, comfyApp)

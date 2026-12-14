@@ -643,7 +643,7 @@
     "clip": "Demo {n}",
     "addresses": "Demo video addresses",
     "browse": "Browse ComfyUI videos",
-    "addressHint": "Project: {project}. Enter one direct video address per line in playback order. Use /path for this site, input/path or output/path for ComfyUI files, or an HTTP(S) video URL. Clear the list to remove the demo.",
+    "addressHint": "This playlist is saved with the node in your workflow. Enter one direct video address per line in playback order. Use /path for this site, input/path or output/path for ComfyUI files, or an HTTP(S) video URL. Clear the list to remove the demo.",
     "invalidAddress": "Video {n}: enter a supported address.",
     "invalidVideo": "Video {n}: the browser could not read a playable video with a finite duration.",
     "playFailed": "This demo video could not be played.",

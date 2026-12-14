@@ -10,12 +10,13 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useCanvasScale } from '@/hooks/use-canvas-scale'
 import { useElementWidth } from '@/hooks/use-element-width'
 import { usePauseMediaOnPageExit } from '@/hooks/use-pause-media-on-page-exit'
+import { useNodeDemo } from '@/hooks/use-node-demo'
 import { useProjectDemoPlayback } from '@/hooks/use-project-demo-playback'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, translate } from '@/lib/i18n'
 import { addMediaRevision, mediaContentToViewUrl } from '@/lib/media-url'
 import { formatMultiTrackTime } from '@/lib/multitrack-utils'
-import { projectDemoMediaUrl, requestProjectDemo, type ProjectDemoClip } from '@/lib/project-demo'
+import { projectDemoMediaUrl, type ProjectDemoClip } from '@/lib/project-demo'
 import { cn } from '@/lib/utils'
 import { CompareVideo } from '@/components/widgets/compareVideoWidget'
 import { MultiTrackRuler, MULTITRACK_LEFT_GUTTER, MULTITRACK_RIGHT_RESERVE } from './multitrack/MultiTrackRuler'
@@ -244,13 +245,9 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   const [previewFilePaths, setPreviewFilePaths] = useState<Record<string, string[]>>({})
   const [playbackNonce, setPlaybackNonce] = useState(0)
   const [previewPauseNonce, setPreviewPauseNonce] = useState(0)
-  const [demoConfigProject, setDemoConfigProject] = useState<string | null>(null)
-  const [demoConfig, setDemoConfig] = useState<{ project: string; clips: ProjectDemoClip[]; revision?: number } | null>(null)
-  const [demoLoadError, setDemoLoadError] = useState<string | null>(null)
-  const [demoRevision, setDemoRevision] = useState(0)
+  const [demoConfigOpen, setDemoConfigOpen] = useState(false)
   const demoPanelId = useId()
   const demoButtonRef = useRef<HTMLButtonElement>(null)
-  const demoLoadRequestRef = useRef<AbortController | null>(null)
   const videoRefs = useRef(new Map<string, HTMLVideoElement>())
   const currentFrameRef = useRef(0)
   const playbackStartFrameRef = useRef(0)
@@ -275,51 +272,21 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     : undefined
   const nextUrl = nextClip ? projectClipUrl(nextClip) : null
   const projectName = data.project_name || 'default'
-  const demoConfigOpen = demoConfigProject === projectName
-  const demoConfigIsCurrent = demoConfig?.project === projectName
-  const shouldLoadDemo = !isDeleting && ((!isRefreshing && data.clips.length === 0) || demoConfigOpen)
+  const playlist = useNodeDemo(node, app.api, projectName)
   const demo = useProjectDemoPlayback(
-    data.clips.length === 0 && demoConfigIsCurrent ? demoConfig.clips : EMPTY_DEMO,
+    data.clips.length === 0 && playlist.clips ? playlist.clips : EMPTY_DEMO,
     data.frame_rate,
   )
-  const demoSrc = demo.active ? projectDemoMediaUrl(demo.active.url, demoConfig?.revision) : null
+  const demoSrc = demo.active ? projectDemoMediaUrl(demo.active.url, playlist.revision) : null
   const isDemo = demo.total > 0
   const projectOptions = projects.includes(data.project_name) || !data.project_name
     ? projects
     : [...projects, data.project_name]
 
   function closeDemoPanel() {
-    setDemoConfigProject(null)
+    setDemoConfigOpen(false)
     demoButtonRef.current?.focus({ preventScroll: true })
   }
-
-  useEffect(() => {
-    if (!shouldLoadDemo) return
-    const controller = new AbortController()
-    demoLoadRequestRef.current = controller
-    setDemoLoadError(null)
-    void requestProjectDemo(app.api, projectName, undefined, controller.signal).then(
-      (clips) => {
-        if (controller.signal.aborted) return
-        setDemoConfig((current) => {
-          if (current?.project === projectName && current.clips.length === clips.length
-            && current.clips.every((clip, index) => clip.url === clips[index].url && clip.duration === clips[index].duration)) {
-            return current
-          }
-          return { project: projectName, clips }
-        })
-      },
-      (error: unknown) => {
-        if (controller.signal.aborted) return
-        console.error('[ProjectVideoCombineWidget] failed to load demo:', error)
-        setDemoLoadError(projectName)
-      },
-    )
-    return () => {
-      controller.abort()
-      if (demoLoadRequestRef.current === controller) demoLoadRequestRef.current = null
-    }
-  }, [app.api, demoRevision, projectName, shouldLoadDemo])
 
   function selectedFilePaths(clip: ProjectClip): string[] {
     const availablePaths = new Set(projectVideoFiles(clip).map((file) => file.file_path))
@@ -406,7 +373,6 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     setIsRefreshing(true)
     const switchingProject = projectName !== data.project_name
     if (switchingProject) {
-      setDemoConfigProject(null)
       setIsPlaying(false)
       setCurrentFrame(0)
       setSelectedClipId(null)
@@ -588,8 +554,6 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
       setCurrentFrame(0)
       setSelectedClipId(null)
       setPreviewFilePaths({})
-      setDemoConfigProject(null)
-      setDemoConfig(null)
       setProjects((names) => projectName === 'default'
         ? names
         : names.filter((name) => name !== projectName))
@@ -904,8 +868,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                       return
                     }
                     demo.pause()
-                    setDemoConfigProject(projectName)
-                    if (demoLoadError === projectName) setDemoRevision((revision) => revision + 1)
+                    setDemoConfigOpen(true)
                   }}
                 >
                   <Film className="size-3.5" />
@@ -933,7 +896,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
             {isDemo && demoSrc ? (
               <>
                 <video
-                  key={`${projectName}:${demo.index}:${demoSrc}`}
+                  key={`${demo.index}:${demoSrc}`}
                   ref={demo.videoRef}
                   src={demoSrc}
                   preload="metadata"
@@ -1126,18 +1089,13 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
           </div>
           {demoConfigOpen && (
             <ProjectDemoPanel
-              key={projectName}
               id={demoPanelId}
-              project={projectName}
-              clips={demoConfigIsCurrent ? demoConfig.clips : null}
-              loadFailed={!demoConfigIsCurrent && demoLoadError === projectName}
+              clips={playlist.clips}
+              loadFailed={playlist.failed}
               onClose={closeDemoPanel}
-              onRetry={() => setDemoRevision((revision) => revision + 1)}
-              onSave={async (clips, signal, revision) => {
-                const saved = await requestProjectDemo(app.api, projectName, clips, signal)
-                if (signal.aborted) return
-                demoLoadRequestRef.current?.abort()
-                setDemoConfig({ project: projectName, clips: saved, revision })
+              onRetry={playlist.retry}
+              onSave={(clips, revision) => {
+                playlist.save(clips, revision)
                 closeDemoPanel()
               }}
             />
