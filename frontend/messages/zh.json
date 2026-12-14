@@ -643,7 +643,7 @@
     "clip": "演示 {n}",
     "addresses": "演示视频地址",
     "browse": "浏览 ComfyUI 视频",
-    "addressHint": "项目：{project}。按播放顺序每行填写一个视频直链。支持站内 /path、ComfyUI 的 input/path 或 output/path，以及 HTTP(S) 视频地址。清空列表即可移除演示。",
+    "addressHint": "播放列表随节点保存在工作流中。按播放顺序每行填写一个视频直链。支持站内 /path、ComfyUI 的 input/path 或 output/path，以及 HTTP(S) 视频地址。清空列表即可移除演示。",
     "invalidAddress": "第 {n} 个视频的地址格式不受支持。",
     "invalidVideo": "无法在浏览器中读取第 {n} 个视频的画面和时长。",
     "playFailed": "无法播放此演示视频。",

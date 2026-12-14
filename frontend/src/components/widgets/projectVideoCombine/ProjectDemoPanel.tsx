@@ -10,15 +10,14 @@ import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 
 interface ProjectDemoPanelProps {
   id: string
-  project: string
   clips: ProjectDemoClip[] | null
   loadFailed: boolean
   onClose: () => void
   onRetry: () => void
-  onSave: (clips: ProjectDemoClip[], signal: AbortSignal, revision: number) => Promise<void>
+  onSave: (clips: ProjectDemoClip[], revision: number) => void
 }
 
-export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRetry, onSave }: Readonly<ProjectDemoPanelProps>) {
+export function ProjectDemoPanel({ id, clips, loadFailed, onClose, onRetry, onSave }: Readonly<ProjectDemoPanelProps>) {
   const t = useT()
   const titleId = useId()
   const addressesId = useId()
@@ -41,7 +40,7 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
   }, [browsing])
 
   async function save() {
-    if (!clips || request.current) return
+    if (request.current) return
     const controller = new AbortController()
     request.current = controller
     setSaving(true)
@@ -64,7 +63,7 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
           try {
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(12000)])
             const metadata = await loadBrowserVideoMetadata(projectDemoMediaUrl(url, revision), signal)
-            if (!metadata.width || !metadata.height || metadata.duration <= 0) {
+            if (!metadata.width || !metadata.height || !Number.isFinite(metadata.duration) || metadata.duration <= 0) {
               throw new Error('Unsupported video metadata')
             }
             duration = metadata.duration
@@ -77,7 +76,7 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
         playlist.push({ url, duration })
       }
       try {
-        await onSave(playlist, controller.signal, revision)
+        if (!controller.signal.aborted) onSave(playlist, revision)
       } catch (error) {
         throw new Error(t('projectDemo.saveFailed'), { cause: error })
       }
@@ -119,7 +118,7 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
           disabled={saving}
           placeholder={'https://example.com/intro.mp4\ninput/examples/ending.webm'}
         />
-        <p id={hintId} className="text-xs leading-relaxed text-muted-foreground">{t('projectDemo.addressHint', { project })}</p>
+        <p id={hintId} className="text-xs leading-relaxed text-muted-foreground">{t('projectDemo.addressHint')}</p>
         {!clips && (
           <p role={loadFailed ? 'alert' : 'status'} className="text-xs text-muted-foreground">
             {t(loadFailed ? 'projectDemo.loadFailed' : 'projectDemo.loading')}
@@ -138,17 +137,16 @@ export function ProjectDemoPanel({ id, project, clips, loadFailed, onClose, onRe
         )}
       </div>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-border px-3 py-2">
-        <Button type="button" size="sm" variant="outline" disabled={saving || !clips} aria-expanded={browsing} onClick={() => setBrowsing((value) => !value)}>
+        <Button type="button" size="sm" variant="outline" disabled={saving} aria-expanded={browsing} onClick={() => setBrowsing((value) => !value)}>
           <FolderOpen />
           {t('projectDemo.browse')}
         </Button>
         <div className="ml-auto flex items-center gap-1">
           <Button type="button" size="sm" variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-          {loadFailed
-            ? <Button type="button" size="sm" onClick={onRetry}>{t('projectVideoCombine.refresh')}</Button>
-            : <Button type="button" size="sm" onClick={() => void save()} disabled={saving || !clips}>
-                {t(saving ? 'projectDemo.saving' : 'common.save')}
-              </Button>}
+          {loadFailed && <Button type="button" size="sm" variant="outline" onClick={onRetry} disabled={saving}>{t('projectVideoCombine.refresh')}</Button>}
+          <Button type="button" size="sm" onClick={() => void save()} disabled={saving || (!clips && draft === null)}>
+            {t(saving ? 'projectDemo.saving' : 'common.save')}
+          </Button>
         </div>
       </div>
     </section>

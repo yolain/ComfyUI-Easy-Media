@@ -49,6 +49,7 @@ from ..utils.h3_project import (
 )
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
+from ..utils.project_events import notify_multitrack_project_refresh, send_project_event
 from ..utils.project_memory import (
     BOUNDARY_META,
     SEGMENT_META,
@@ -2788,7 +2789,7 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
                 io.String.Input("project_name", force_input=True),
                 TYPE_PROJECT_DATA.Input("project_data"),
             ],
-            hidden=[io.Hidden.unique_id],
+            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
             outputs=[
                 io.Video.Output("VIDEO"),
                 io.String.Output("FILENAME_PREFIX"),
@@ -2810,22 +2811,13 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         safe_name = safe_h3_project_name(project_name)
         if safe_h3_project_name(data.get("project_name")) != safe_name:
             data = {"project_name": safe_name, "clips": []}
-        try:
-            from server import PromptServer
-
-            PromptServer.instance.send_sync(
-                "easy-media.project.selected",
-                {
-                    "node_id": str(
-                        getattr(getattr(cls, "hidden", None), "unique_id", "")
-                    ),
-                    "project_name": safe_name,
-                },
-            )
-        except (AttributeError, ImportError, RuntimeError) as error:
-            print(  # noqa: T201 - rendering must not fail when UI notifications are unavailable
-                f"[Easy Media][Project] Unable to notify the frontend: {error}"
-            )
+        hidden = getattr(cls, "hidden", None)
+        send_project_event(
+            hidden,
+            "easy-media.project.selected",
+            node_id=str(getattr(hidden, "unique_id", "")),
+            project_name=safe_name,
+        )
         if not auto_combine:
             blocker = ExecutionBlocker(None)
             return io.NodeOutput(blocker, blocker)
@@ -2901,6 +2893,7 @@ class EasySaveVideosToProject(io.ComfyNode):
                     tooltip="Save a new version or overwrite the active version of each segment.",
                 ),
             ],
+            hidden=[io.Hidden.extra_pnginfo],
             outputs=[io.String.Output("project_name")],
             is_input_list=True,
             is_output_node=True,
@@ -2922,7 +2915,6 @@ class EasySaveVideosToProject(io.ComfyNode):
         project_save: list[str] | None = None,
     ) -> io.NodeOutput:
         from ..utils.h3_project_video import save_h3_project_videos
-        from .minimax import _notify_multitrack_project_refresh
 
         save_modes = ["new"] if project_save is None else project_save
         if any(len(value) != 1 for value in (project_name, segment_start_number, segment_count, save_modes)):
@@ -2933,5 +2925,7 @@ class EasySaveVideosToProject(io.ComfyNode):
             project_save=save_modes[0], latents=latent,
         )
         # The combine widget reloads the whole project once the batch is published.
-        _notify_multitrack_project_refresh(safe_name, "after_save", index)
+        notify_multitrack_project_refresh(
+            getattr(cls, "hidden", None), safe_name, "after_save", index
+        )
         return io.NodeOutput(safe_name)

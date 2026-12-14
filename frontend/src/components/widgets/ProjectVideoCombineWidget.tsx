@@ -10,12 +10,13 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/comp
 import { useCanvasScale } from '@/hooks/use-canvas-scale'
 import { useElementWidth } from '@/hooks/use-element-width'
 import { usePauseMediaOnPageExit } from '@/hooks/use-pause-media-on-page-exit'
+import { useNodeDemo } from '@/hooks/use-node-demo'
 import { useProjectDemoPlayback } from '@/hooks/use-project-demo-playback'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, translate } from '@/lib/i18n'
 import { addMediaRevision, mediaContentToViewUrl } from '@/lib/media-url'
 import { formatMultiTrackTime } from '@/lib/multitrack-utils'
-import { projectDemoMediaUrl, requestProjectDemo, type ProjectDemoClip } from '@/lib/project-demo'
+import { projectDemoMediaUrl, type ProjectDemoClip } from '@/lib/project-demo'
 import { cn } from '@/lib/utils'
 import { CompareVideo } from '@/components/widgets/compareVideoWidget'
 import { MultiTrackRuler, MULTITRACK_LEFT_GUTTER, MULTITRACK_RIGHT_RESERVE } from './multitrack/MultiTrackRuler'
@@ -34,9 +35,21 @@ interface GraphLink {
 interface ProjectNode {
   id?: number | string
   graph?: {
+    id?: string
+    rootGraph?: { id?: string }
     links?: Record<string, GraphLink> | GraphLink[] | Map<unknown, GraphLink>
     _nodes?: Array<{ id?: number | string }>
   }
+}
+
+function projectWorkflowId(node: ProjectNode) {
+  return node.graph?.rootGraph?.id ?? node.graph?.id
+}
+
+function matchesProjectWorkflow(node: ProjectNode, payload: unknown): payload is Record<string, unknown> {
+  const workflowId = projectWorkflowId(node)
+  return !!workflowId && payload !== null && typeof payload === 'object'
+    && 'workflow_id' in payload && payload.workflow_id === workflowId
 }
 
 const DROP_PROMPT_INPUT = Symbol('drop-prompt-input')
@@ -232,13 +245,9 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   const [previewFilePaths, setPreviewFilePaths] = useState<Record<string, string[]>>({})
   const [playbackNonce, setPlaybackNonce] = useState(0)
   const [previewPauseNonce, setPreviewPauseNonce] = useState(0)
-  const [demoConfigProject, setDemoConfigProject] = useState<string | null>(null)
-  const [demoConfig, setDemoConfig] = useState<{ project: string; clips: ProjectDemoClip[]; revision?: number } | null>(null)
-  const [demoLoadError, setDemoLoadError] = useState<string | null>(null)
-  const [demoRevision, setDemoRevision] = useState(0)
+  const [demoConfigOpen, setDemoConfigOpen] = useState(false)
   const demoPanelId = useId()
   const demoButtonRef = useRef<HTMLButtonElement>(null)
-  const demoLoadRequestRef = useRef<AbortController | null>(null)
   const videoRefs = useRef(new Map<string, HTMLVideoElement>())
   const currentFrameRef = useRef(0)
   const playbackStartFrameRef = useRef(0)
@@ -246,7 +255,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   const playbackUiUpdatedAtRef = useRef(0)
   const playbackRafRef = useRef<number | null>(null)
   const timelineContainerRef = useRef<HTMLDivElement>(null)
-  const pendingRefreshRef = useRef<{ projectName: string } | null>(null)
+  const pendingRefreshRef = useRef<{ projectName: string; workflowId?: string } | null>(null)
   const deletingFileRef = useRef(false)
   const latestDataRef = useRef(data)
   latestDataRef.current = data
@@ -263,51 +272,21 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     : undefined
   const nextUrl = nextClip ? projectClipUrl(nextClip) : null
   const projectName = data.project_name || 'default'
-  const demoConfigOpen = demoConfigProject === projectName
-  const demoConfigIsCurrent = demoConfig?.project === projectName
-  const shouldLoadDemo = !isDeleting && ((!isRefreshing && data.clips.length === 0) || demoConfigOpen)
+  const playlist = useNodeDemo(node, app.api, projectName)
   const demo = useProjectDemoPlayback(
-    data.clips.length === 0 && demoConfigIsCurrent ? demoConfig.clips : EMPTY_DEMO,
+    data.clips.length === 0 && playlist.clips ? playlist.clips : EMPTY_DEMO,
     data.frame_rate,
   )
-  const demoSrc = demo.active ? projectDemoMediaUrl(demo.active.url, demoConfig?.revision) : null
+  const demoSrc = demo.active ? projectDemoMediaUrl(demo.active.url, playlist.revision) : null
   const isDemo = demo.total > 0
   const projectOptions = projects.includes(data.project_name) || !data.project_name
     ? projects
     : [...projects, data.project_name]
 
   function closeDemoPanel() {
-    setDemoConfigProject(null)
+    setDemoConfigOpen(false)
     demoButtonRef.current?.focus({ preventScroll: true })
   }
-
-  useEffect(() => {
-    if (!shouldLoadDemo) return
-    const controller = new AbortController()
-    demoLoadRequestRef.current = controller
-    setDemoLoadError(null)
-    void requestProjectDemo(app.api, projectName, undefined, controller.signal).then(
-      (clips) => {
-        if (controller.signal.aborted) return
-        setDemoConfig((current) => {
-          if (current?.project === projectName && current.clips.length === clips.length
-            && current.clips.every((clip, index) => clip.url === clips[index].url && clip.duration === clips[index].duration)) {
-            return current
-          }
-          return { project: projectName, clips }
-        })
-      },
-      (error: unknown) => {
-        if (controller.signal.aborted) return
-        console.error('[ProjectVideoCombineWidget] failed to load demo:', error)
-        setDemoLoadError(projectName)
-      },
-    )
-    return () => {
-      controller.abort()
-      if (demoLoadRequestRef.current === controller) demoLoadRequestRef.current = null
-    }
-  }, [app.api, demoRevision, projectName, shouldLoadDemo])
 
   function selectedFilePaths(clip: ProjectClip): string[] {
     const availablePaths = new Set(projectVideoFiles(clip).map((file) => file.file_path))
@@ -388,12 +367,12 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
 
   const refreshProject = useCallback(async (projectName: string, showError = true) => {
     if (!projectName || deletingFileRef.current) return
-    const request = { projectName }
+    const request = { projectName, workflowId: projectWorkflowId(node) }
+    const isCurrent = () => pendingRefreshRef.current === request && projectWorkflowId(node) === request.workflowId
     pendingRefreshRef.current = request
     setIsRefreshing(true)
     const switchingProject = projectName !== data.project_name
     if (switchingProject) {
-      setDemoConfigProject(null)
       setIsPlaying(false)
       setCurrentFrame(0)
       setSelectedClipId(null)
@@ -403,16 +382,15 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     try {
       const response = await app.api.fetchApi(`/easy-media/project?project_name=${encodeURIComponent(projectName)}`)
       const payload: unknown = await response.json()
+      if (!isCurrent()) return
       if (!response.ok && response.status === 404 && projectName === 'default') {
-        if (pendingRefreshRef.current !== request) return
         onChange({ ...DEFAULT_PROJECT_DATA, project_name: 'default', auto_combine: data.auto_combine })
         return
       }
       if (!response.ok) throw new Error(errorMessage(payload, t('projectVideoCombine.refreshFailed')))
-      if (pendingRefreshRef.current !== request) return
       onChange({ ...ensureProjectData(payload), auto_combine: data.auto_combine })
     } catch (error) {
-      if (showError && pendingRefreshRef.current === request) {
+      if (showError && isCurrent()) {
         app.extensionManager.toast.add({
           severity: 'error',
           summary: t('projectVideoCombine.refreshFailed'),
@@ -426,7 +404,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
         setIsRefreshing(false)
       }
     }
-  }, [app, data.auto_combine, data.project_name, onChange, t])
+  }, [app, data.auto_combine, data.project_name, node, onChange, t])
 
   const loadProjects = useCallback(async () => {
     try {
@@ -576,8 +554,6 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
       setCurrentFrame(0)
       setSelectedClipId(null)
       setPreviewFilePaths({})
-      setDemoConfigProject(null)
-      setDemoConfig(null)
       setProjects((names) => projectName === 'default'
         ? names
         : names.filter((name) => name !== projectName))
@@ -602,41 +578,37 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
 
   useEffect(() => {
     if (data.clips.length === 0) void refreshProject(data.project_name || 'default', false)
+    return () => { pendingRefreshRef.current = null }
   }, [])
 
   useEffect(() => {
-    const handleSuccess = () => {
-      const projectName = pendingRefreshRef.current?.projectName || latestDataRef.current.project_name || 'default'
+    const handleSuccess = (event: CustomEvent<unknown>) => {
+      if (!matchesProjectWorkflow(node, event.detail)) return
+      const pending = pendingRefreshRef.current
+      const projectName = pending && pending.workflowId === event.detail.workflow_id
+        ? pending.projectName
+        : latestDataRef.current.project_name || 'default'
       void refreshProject(projectName, false)
     }
+    const handleProjectEvent = (event: CustomEvent<unknown>) => {
+      const payload = event.detail
+      if (!matchesProjectWorkflow(node, payload)) return
+      if (event.type === 'easy-media.project.selected') {
+        const nodeId = (node as ProjectNode).id
+        if (nodeId == null || payload.node_id == null || String(payload.node_id) !== String(nodeId)) return
+      }
+      if (typeof payload.project_name === 'string' && payload.project_name) {
+        void refreshProject(payload.project_name, false)
+      }
+    }
     app.api.addEventListener('execution_success', handleSuccess)
-    return () => app.api.removeEventListener('execution_success', handleSuccess)
-  }, [app.api, refreshProject])
-
-  useEffect(() => {
-    const handleProjectRefresh = (event: CustomEvent<unknown>) => {
-      const payload = event.detail
-      const projectName = payload && typeof payload === 'object' && 'project_name' in payload
-        ? String(payload.project_name)
-        : ''
-      const currentProjectName = data.project_name || 'default'
-      void refreshProject(projectName || currentProjectName, false)
+    app.api.addCustomEventListener('easy_multitrack_project_refresh', handleProjectEvent)
+    app.api.addCustomEventListener('easy-media.project.selected', handleProjectEvent)
+    return () => {
+      app.api.removeEventListener('execution_success', handleSuccess)
+      app.api.removeCustomEventListener('easy_multitrack_project_refresh', handleProjectEvent)
+      app.api.removeCustomEventListener('easy-media.project.selected', handleProjectEvent)
     }
-    app.api.addCustomEventListener('easy_multitrack_project_refresh', handleProjectRefresh)
-    return () => app.api.removeCustomEventListener('easy_multitrack_project_refresh', handleProjectRefresh)
-  }, [app.api, data.project_name, refreshProject])
-
-  useEffect(() => {
-    const handleSelected = (event: CustomEvent<unknown>) => {
-      const payload = event.detail
-      if (!payload || typeof payload !== 'object') return
-      const nodeId = 'node_id' in payload ? String(payload.node_id) : ''
-      if (nodeId && nodeId !== String((node as ProjectNode).id ?? '')) return
-      const projectName = 'project_name' in payload ? String(payload.project_name) : ''
-      if (projectName) void refreshProject(projectName, false)
-    }
-    app.api.addCustomEventListener('easy-media.project.selected', handleSelected)
-    return () => app.api.removeCustomEventListener('easy-media.project.selected', handleSelected)
   }, [app.api, node, refreshProject])
 
   useEffect(() => {
@@ -896,8 +868,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                       return
                     }
                     demo.pause()
-                    setDemoConfigProject(projectName)
-                    if (demoLoadError === projectName) setDemoRevision((revision) => revision + 1)
+                    setDemoConfigOpen(true)
                   }}
                 >
                   <Film className="size-3.5" />
@@ -925,7 +896,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
             {isDemo && demoSrc ? (
               <>
                 <video
-                  key={`${projectName}:${demo.index}:${demoSrc}`}
+                  key={`${demo.index}:${demoSrc}`}
                   ref={demo.videoRef}
                   src={demoSrc}
                   preload="metadata"
@@ -1118,18 +1089,13 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
           </div>
           {demoConfigOpen && (
             <ProjectDemoPanel
-              key={projectName}
               id={demoPanelId}
-              project={projectName}
-              clips={demoConfigIsCurrent ? demoConfig.clips : null}
-              loadFailed={!demoConfigIsCurrent && demoLoadError === projectName}
+              clips={playlist.clips}
+              loadFailed={playlist.failed}
               onClose={closeDemoPanel}
-              onRetry={() => setDemoRevision((revision) => revision + 1)}
-              onSave={async (clips, signal, revision) => {
-                const saved = await requestProjectDemo(app.api, projectName, clips, signal)
-                if (signal.aborted) return
-                demoLoadRequestRef.current?.abort()
-                setDemoConfig({ project: projectName, clips: saved, revision })
+              onRetry={playlist.retry}
+              onSave={(clips, revision) => {
+                playlist.save(clips, revision)
                 closeDemoPanel()
               }}
             />

@@ -203,17 +203,19 @@ def test_save_project_videos_refreshes_combine_after_publishing_batch(
     )
     notifications = []
 
-    def send_sync(event, payload):
+    def send_sync(event, payload, sid):
         paths = project_video.load_h3_project_video_paths(payload["project_name"], 1, -1)
-        notifications.append((event, payload, [path.read_text() for path in paths]))
+        notifications.append((event, payload, sid, [path.read_text() for path in paths]))
 
+    _set_project_workflow(nodes.EasySaveVideosToProject)
     monkeypatch.setattr(sys.modules["server"].PromptServer.instance, "send_sync", send_sync)
     nodes.EasySaveVideosToProject.execute(
         ["first replacement", "second replacement"], ["demo"], [1], [-1], project_save=[project_save],
     )
     assert notifications == [(
         "easy_multitrack_project_refresh",
-        {"project_name": "demo", "phase": "after_save", "segment_index": 0},
+        {"project_name": "demo", "phase": "after_save", "segment_index": 0, "workflow_id": "workflow-a"},
+        "client-a",
         ["first replacement", "second replacement"],
     )]
 
@@ -434,6 +436,7 @@ def _load_minimax_node(monkeypatch):
         DynamicCombo=_DynamicCombo,
         Hidden=types.SimpleNamespace(
             prompt="PROMPT", unique_id="UNIQUE_ID", execution_list="EXECUTION_LIST",
+            extra_pnginfo="EXTRA_PNGINFO",
         ),
         Custom=lambda **kwargs: _PortType,
         Float=_PortType,
@@ -525,7 +528,7 @@ def _load_minimax_node(monkeypatch):
     folder_paths.get_temp_directory = lambda: "/tmp"
     server = types.ModuleType("server")
     server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(send_sync=lambda _event, _payload: None)
+        instance=types.SimpleNamespace(client_id="client-a", send_sync=lambda _event, _payload, _sid: None)
     )
 
     package = types.ModuleType("easy_media")
@@ -2556,6 +2559,26 @@ def test_multitrack_h3_project_does_not_log_execution_events_while_expanding(
     ]
 
 
+def _set_project_workflow(node: type, workflow_id: str | None = "workflow-a") -> None:
+    assert "EXTRA_PNGINFO" in node.define_schema().hidden
+    node.hidden = types.SimpleNamespace(
+        unique_id="17", extra_pnginfo={"workflow": {"id": workflow_id}}
+    )
+
+
+@pytest.mark.parametrize("client_id, workflow_id", [(None, "workflow-a"), ("", "workflow-a"), ("client-a", None)])
+def test_project_notifications_never_broadcast_without_a_destination(
+    monkeypatch: pytest.MonkeyPatch, client_id: str | None, workflow_id: str | None
+) -> None:
+    module = _load_minimax_node(monkeypatch)
+    node = module.EasyMultiTrackProjectVideoCombine
+    _set_project_workflow(node, workflow_id)
+    server = sys.modules["server"].PromptServer.instance
+    server.client_id = client_id
+    server.send_sync = lambda *_args: pytest.fail("unscoped project event")
+    node.execute("demo", {"project_name": "demo", "auto_combine": False})
+
+
 def test_h3_segment_execution_markers_log_the_current_segment(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     messages = []
@@ -2565,13 +2588,9 @@ def test_h3_segment_execution_markers_log_the_current_segment(monkeypatch):
         "log_node_info",
         lambda node_name, message: messages.append((node_name, message)),
     )
-    server = types.ModuleType("server")
-    server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(
-            send_sync=lambda event, payload: notifications.append((event, payload))
-        )
-    )
-    monkeypatch.setitem(sys.modules, "server", server)
+    _set_project_workflow(module.EasyH3SegmentSamplingStart)
+    server = sys.modules["server"].PromptServer.instance
+    server.send_sync = lambda *args: notifications.append(args)
 
     latent = {"samples": torch.zeros(1)}
     sampling_output = module.EasyH3SegmentSamplingStart.execute(
@@ -2589,7 +2608,9 @@ def test_h3_segment_execution_markers_log_the_current_segment(monkeypatch):
                 "phase": "before",
                 "segment_index": 3,
                 "sampling_pass": "first",
+                "workflow_id": "workflow-a",
             },
+            "client-a",
         ),
     ]
     assert len(messages) == 1
@@ -2834,7 +2855,7 @@ def test_multitrack_h3_project_render_schema_uses_project_data_widget(monkeypatc
     assert not getattr(schema, "is_output_node", False)
     assert inputs["project_name"].kwargs["force_input"] is True
     assert "project_data" in inputs
-    assert schema.hidden == ["UNIQUE_ID"]
+    assert schema.hidden == ["UNIQUE_ID", "EXTRA_PNGINFO"]
     assert [output.name for output in schema.outputs] == [
         "VIDEO",
         "FILENAME_PREFIX",
@@ -2851,16 +2872,9 @@ def test_multitrack_h3_project_render_returns_video_and_filename_prefix(monkeypa
         lambda project_name, data: compose_calls.append((project_name, data))
         or Path("/temp/demo.mp4"),
     )
-    module.EasyMultiTrackProjectVideoCombine.hidden = types.SimpleNamespace(
-        unique_id="17"
-    )
-    server = types.ModuleType("server")
-    server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(
-            send_sync=lambda event, payload: notifications.append((event, payload))
-        )
-    )
-    monkeypatch.setitem(sys.modules, "server", server)
+    _set_project_workflow(module.EasyMultiTrackProjectVideoCombine)
+    server = sys.modules["server"].PromptServer.instance
+    server.send_sync = lambda *args: notifications.append(args)
 
     output = module.EasyMultiTrackProjectVideoCombine.execute(
         "demo",
@@ -2872,7 +2886,8 @@ def test_multitrack_h3_project_render_returns_video_and_filename_prefix(monkeypa
     assert compose_calls == [("demo", {"project_name": "demo", "clips": []})]
     assert notifications == [(
         "easy-media.project.selected",
-        {"node_id": "17", "project_name": "demo"},
+        {"node_id": "17", "project_name": "demo", "workflow_id": "workflow-a"},
+        "client-a",
     )]
 
 
@@ -5845,7 +5860,7 @@ def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
     staged.write_bytes(b"video")
     notifications = []
 
-    def send_sync(event, payload):
+    def send_sync(event, payload, sid):
         manifest = json.loads((project_dir / "project.json").read_text())
         active_generation = str(
             manifest["segments"]["0"]["active_generation"]
@@ -5853,13 +5868,10 @@ def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
         video_name = manifest["segments"]["0"]["generations"][
             active_generation
         ]["video"]
-        notifications.append((event, payload, (project_dir / video_name).is_file()))
+        notifications.append((event, payload, sid, (project_dir / video_name).is_file()))
 
-    server = types.ModuleType("server")
-    server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(send_sync=send_sync)
-    )
-    monkeypatch.setitem(sys.modules, "server", server)
+    _set_project_workflow(module.EasyH3ProjectArtifact)
+    sys.modules["server"].PromptServer.instance.send_sync = send_sync
 
     module.EasyH3ProjectArtifact.execute(
         project_name="demo",
@@ -5873,7 +5885,8 @@ def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
     assert notifications == [
         (
             "easy_multitrack_project_refresh",
-            {"project_name": "demo", "phase": "after_save", "segment_index": 0},
+            {"project_name": "demo", "phase": "after_save", "segment_index": 0, "workflow_id": "workflow-a"},
+            "client-a",
             True,
         )
     ]
