@@ -779,7 +779,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                     cached_task_info = cached_segment[0]
                     cached_task_info["_easy_media_cache_status"] = {
                         **project_static.get("_cache_status", {}),
-                        "segment_media": "命中恢复缓存",
+                        "segment_media": "restored from cache",
                     }
                     if refmod_context is not None:
                         cached_task_info = {**cached_task_info, "_refmod_context": refmod_context}
@@ -813,7 +813,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                     task_info["_h3_timeline_video"] = True
                 task_info["_easy_media_cache_status"] = {
                     **project_static.get("_cache_status", {}),
-                    "segment_media": "首次加载",
+                    "segment_media": "first load",
                 }
                 if isinstance(segment_cache, dict):
                     segment_cache[segment_cache_key] = (
@@ -844,7 +844,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                     media_data = cached_media
                     locked = cached_media.get("full_locked_audio")
                     media_data["_cache_status"] = {
-                        "project_media": "命中恢复缓存",
+                        "project_media": "restored from cache",
                     }
                 else:
                     info = parse_tracks_info(tracks_info)
@@ -865,7 +865,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                         "full_locked_audio": locked,
                         "_segment_cache": {},
                         "_cache_status": {
-                            "project_media": "首次加载",
+                            "project_media": "first load",
                         },
                     }
                     if isinstance(runtime_cache, dict):
@@ -1841,6 +1841,17 @@ class EasyMultiTrackProject(io.ComfyNode):
                 disable_ref_cache=generation_mode == "reference" and ref2va.disable_ref_cache,
                 tracks_info=task_tracks_info,
                 task_output_ready=prompt,
+                media_signature=task_output.out(9),
+                mode=generation_mode,
+                width=target_width if is_selflift else first_pass_width,
+                height=target_height if is_selflift else first_pass_height,
+                length=length,
+                ref_image_size=ref_image_size,
+                **(
+                    {"locked_video_timing_frames": conditioning_inputs["locked_video_timing_frames"]}
+                    if "locked_video_timing_frames" in conditioning_inputs
+                    else {}
+                ),
                 model=model,
                 clip=clip,
                 vae=vae,

@@ -11,7 +11,7 @@ import folder_paths
 
 
 MAX_TASK_REFMODS = 8
-REFMOD_OUTPUT_INDEX = 9
+REFMOD_OUTPUT_INDEX = 10
 _MODEL_SUFFIX = ".safetensors"
 _PREVIEW_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 _EXCLUDED_DIRS = {"graph_presets", ".git", "__pycache__"}

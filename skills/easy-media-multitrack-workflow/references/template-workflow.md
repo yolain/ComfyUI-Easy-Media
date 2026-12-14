@@ -1,16 +1,14 @@
-# v1.4.0 工作流模板与节点替换
+# v1.4.0 Workflow Template and Node Replacement
 
-模板资产位于 `assets/templates/v1.4.0-blank-workflow.json`。它保留 v1.4.0 的完整节点、连线、分组和布局，用于用户明确要求“新建工作流”或没有可编辑工作流时。
+The template asset is `assets/templates/v1.4.0-blank-workflow.json`. Use its complete node graph, links, groups, and layout only for a new or explicitly blank-template workflow.
 
-模板校验信息：ComfyUI workflow version `0.4`，21 个节点，26 条 links，SHA-256 `d037220508f647a8241875691f13119a79c17b588d38134d20d5258a5d51e3f2`。
+Template validation: workflow version `0.4`, 21 nodes, 26 links, SHA-256 `d037220508f647a8241875691f13119a79c17b588d38134d20d5258a5d51e3f2`. Editor 14 defaults to 16:9 at 1 MP (1376 × 768); Project 15 defaults to `single`, `upscale_by: 1.4`, `enabled_tiling: "false"`, and `ref2va_mode: "auto"`. Check bypass state before using the second-stage model or custom samplers.
 
-编辑器 14 默认使用 16:9、1 MP（1376 × 768）。当前模板的 Project 15 使用 `single`、`upscale_by: 1.4`、`enabled_tiling: "false"` 和 `ref2va_mode: "auto"`。示例目录中的 Project 流程也使用 1.4 倍二采放大。使用二采模型或自定义采样器前先检查相应节点是否被旁路。
+## Generate from the blank template
 
-## 从空模板生成
+The template's task and video tracks are both empty. Use it only when SKILL.md selects the blank-template path; write complete target TRACK_DATA with `patch_workflow.py` rather than modifying the template asset directly. The existing-workflow path must not overwrite the user's file with this template.
 
-模板的任务轨道和视频轨道均为空。仅在 SKILL.md 选择“空模板生成”路径时使用；通过 `patch_workflow.py` 写入完整目标 TRACK_DATA，不直接修改模板资产。已有工作流路径不得使用本模板覆盖用户文件。
-
-如果不需要替换模型节点，直接以模板为输入应用多轨 plan：
+If no model-node replacement is needed, apply the MultiTrack plan directly to the template:
 
 ```bash
 python3 scripts/patch_workflow.py apply \
@@ -20,11 +18,11 @@ python3 scripts/patch_workflow.py apply \
   --write
 ```
 
-根据用户环境替换 loader 或 attention 时，先生成定制模板，再应用多轨 plan。
+When replacing the loader or attention backend for the user's environment, create a customized template first and then apply the MultiTrack plan.
 
-## 模型加载器替换
+## Replace the model loader
 
-模板主模型链为：
+The template's primary model chain is:
 
 ```text
 UNETLoader (43)
@@ -38,7 +36,7 @@ UNETLoader (43)
 → easy multitrackProject.model_loader (15)
 ```
 
-节点 43 加载 B25–49 混合 UNet。节点 37 也通过 LoRA 44 和打包节点 39 连接默认旁路的二采分支。更换共享模型时，使用当前可用或用户指定的 UNet 文件名。
+Node 43 loads the B25–49 hybrid UNet. Node 37 also connects through LoRA 44 and model-loader pack 39 to the second-pass branch, which is bypassed by default. When changing the shared model, use a filename explicitly supplied by the user or verified in the current environment.
 
 ```bash
 python3 scripts/customize_template.py SOURCE.json \
@@ -49,13 +47,13 @@ python3 scripts/customize_template.py SOURCE.json \
   --weight-dtype default
 ```
 
-`UNETLoader` 仍需通过后续 VAE、CLIP 和 `easy modelLoaderPack` 组成 `FAST_MODEL_LOADER`；不要直接把 MODEL 接到 MultiTrack Project 的 `model_loader`。
+`UNETLoader` must still be combined with the subsequent VAE, CLIP, and `easy modelLoaderPack` nodes to form `FAST_MODEL_LOADER`; do not connect MODEL directly to the MultiTrack Project's `model_loader`.
 
-## Attention 后端替换
+## Replace the attention backend
 
-`PathchSageAttentionKJ` 与 `MiniMaxH3MemoryEfficientSageAttentionPatch` 都接收并输出 MODEL，因此可在节点 37 原位替换，同时保持输入 link 82 和输出 links 84、85。
+`PathchSageAttentionKJ` and `MiniMaxH3MemoryEfficientSageAttentionPatch` both accept and output MODEL; either can replace node 37 in place while preserving input link 82 and output links 84 and 85.
 
-使用通用 Sage Attention：
+Use the general Sage Attention backend:
 
 ```bash
 python3 scripts/customize_template.py SOURCE.json \
@@ -65,7 +63,7 @@ python3 scripts/customize_template.py SOURCE.json \
   --sage-attention auto
 ```
 
-使用 MiniMax H3 省显存 patch：
+Use the MiniMax H3 memory-efficient patch:
 
 ```bash
 python3 scripts/customize_template.py SOURCE.json \
@@ -74,12 +72,12 @@ python3 scripts/customize_template.py SOURCE.json \
   --attention-node-id 37
 ```
 
-两个替换可以在同一次命令中组合。`customize_template.py` 只修改指定节点，拒绝覆盖源文件，并检查顶层 links、节点数量及其他节点内容保持不变。
+Both replacements may be combined in one command. `customize_template.py` changes only the specified nodes, refuses to overwrite the source file, and checks that top-level links, node count, and other node contents remain unchanged.
 
-## 选择原则
+## Selection principles
 
-- 用户明确指定节点类型时遵循用户选择。
-- 目标自定义节点缺失时，选择用户环境中已安装且兼容的替代项；无法确认可用节点时先询问。
-- 不因模板提供某个模型、精度或 attention 后端就默认用户环境也有它。
-- 替换后检查 MODEL 链完整，且 `easy modelLoaderPack` 仍收到 model、clip、video VAE 和 audio VAE。
-- 只删除节点会留下断链。若用户要求移除而不是替换，必须重接生产者与消费者，并同步节点 input/output links；优先使用同语义的原位替换。
+- Follow the user's explicit node-type choice.
+- If the target custom node is unavailable, select a compatible replacement installed in the user's environment; ask first when availability cannot be confirmed.
+- Do not assume that the user's environment has a model, precision, or attention backend merely because the template provides one.
+- After replacement, verify that the MODEL chain is complete and that `easy modelLoaderPack` still receives model, CLIP, video VAE, and audio VAE.
+- Deleting a node alone leaves broken links. If the user requests removal rather than replacement, reconnect the producer and consumers and update node input/output links; prefer an in-place replacement with the same semantics.
