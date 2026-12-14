@@ -24,11 +24,10 @@ import {
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
   MULTITRACK_REF_IMAGE_SIZES,
   MULTITRACK_TASK_MODES,
-  parseMultiTrackPreviewResolution,
   segmentDuration,
-  type MultiTrackVideoMetadata,
   type SelectedMultiTrackSegment,
 } from '@/lib/multitrack-utils'
+import { useMultiTrackPreviewResolution } from '@/hooks/use-multitrack-preview-resolution'
 import { useMultiTrackResolutionInput } from '@/hooks/use-multitrack-resolution-input'
 import { useExpandedImagePreview } from '@/hooks/use-expanded-image-preview'
 import { useT } from '@/lib/i18n'
@@ -57,7 +56,6 @@ import {
   appendTaskMods, canShareTaskMod, MAX_TASK_MODS, replaceTaskMod, sharedTaskModUpdates, taskMods,
   type TaskModUpdate,
 } from '@/lib/task-mod-utils'
-import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 import { DEFAULT_SUBTITLE_STYLE } from '@/lib/subtitle-recognition'
 import { invalidateMediaListCache } from '@/stores/media-list-store'
 import type { MultiTrack, MultiTrackContinuityMode, MultiTrackRefImageSize, MultiTrackSegment, MultiTrackSegmentContent, MultiTrackSubtitleStyle, MultiTrackTaskImage, MultiTrackTaskMod, MultiTrackTaskMode, MultiTrackUserPromptVariant, TrackData } from '@/types/multitrack'
@@ -288,7 +286,6 @@ export function PreviewArea({
     text: string
   } | null>(null)
   const [editingSubtitle, setEditingSubtitle] = useState<{ segmentId: string; text: string } | null>(null)
-  const [firstVideoMetadata, setFirstVideoMetadata] = useState<MultiTrackVideoMetadata | null>(null)
   const resolutionInput = useMultiTrackResolutionInput(node)
   const imageSlotItems = useMemo(
     () => computeSlotItems(node, app, 'image'),
@@ -303,17 +300,6 @@ export function PreviewArea({
     () => data.tracks.some((track) => track.segments.length > 0),
     [data.tracks],
   )
-  const firstVideoUrl = useMemo(() => {
-    const firstVideoSegment = videoSegments.find((segment) => segment.content.media_type === 'video')
-    if (!firstVideoSegment) return null
-    return mediaContentToViewUrl({
-      source_type: firstVideoSegment.content.source_type ?? 'input',
-      file_path: firstVideoSegment.content.file_path,
-      local_path: firstVideoSegment.content.local_path,
-      url: firstVideoSegment.content.url,
-      slot_name: firstVideoSegment.content.slot_name,
-    })
-  }, [videoSegments])
   const previewSelectedSegment = selectedSegment?.trackType === 'audio' ? null : selectedSegment
   const activeVideo = previewSelectedSegment?.trackType === 'task'
     ? null
@@ -334,7 +320,7 @@ export function PreviewArea({
     if (selectedIndex < 0) return [...segments, selectedSubtitle]
     return segments.map((segment, index) => index === selectedIndex ? selectedSubtitle : segment)
   }, [currentTime, data, previewSelectedSegment])
-  const resolution = parseMultiTrackPreviewResolution(resolutionInput, firstVideoMetadata)
+  const resolution = useMultiTrackPreviewResolution(data.tracks, activeVideo, resolutionInput)
   const selectedMediaDuration = selectedSegment?.trackType === 'video' || selectedSegment?.trackType === 'audio'
     ? frameToSeconds(segmentDuration(selectedSegment.segment), data.frame_rate)
     : null
@@ -428,27 +414,6 @@ export function PreviewArea({
       setExpandedTaskImageTarget(null)
     }
   }, [expandedTaskImageTarget, activeTaskImages?.segmentId])
-
-  useEffect(() => {
-    if (!firstVideoUrl) {
-      setFirstVideoMetadata(null)
-      return
-    }
-
-    let cancelled = false
-    loadBrowserVideoMetadata(firstVideoUrl)
-      .then((metadata) => {
-        if (!cancelled) setFirstVideoMetadata({ width: metadata.width, height: metadata.height })
-      })
-      .catch((error: unknown) => {
-        console.error('[PreviewArea] failed to read first video metadata:', error)
-        if (!cancelled) setFirstVideoMetadata(null)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [firstVideoUrl])
 
   function handleActiveTaskImageReorderDrop(targetImageId: string) {
     if (!activeTaskImages) return

@@ -39,7 +39,9 @@ from .multitrack import (
     multitrack_is_shared_reference,
     multitrack_is_muted_image,
     multitrack_media_identity,
+    multitrack_primary_video_track,
     multitrack_reference_sampling,
+    multitrack_video_target,
     multitrack_segments_in_window,
     sample_multitrack_shared_reference,
     trim_sampled_multitrack_reference,
@@ -1578,6 +1580,7 @@ def prepare_multitrack_project_media(
     timeline_end = _multitrack_timeline_end(info)
     width = int(info.get("width", 544))
     height = int(info.get("height", 960))
+    primary_video = multitrack_primary_video_track(tracks)
     resize_method = str(info.get("resize_method", "stretch"))
     has_solo_track = any(
         isinstance(track, dict)
@@ -1728,21 +1731,20 @@ def prepare_multitrack_project_media(
                     continue
                 source_video, eager = _project_shared_video(content, video_items)
                 if source_video is not None:
-                    resized_video = _resize_multitrack_video(
-                        source_video,
-                        width,
-                        height,
-                        resize_method,
-                        resize_cache,
-                        lambda _ratio: None,
-                    )
+                    video_target = (width, height, resize_method) if track is primary_video else None
+                    resized_video = source_video
+                    if video_target is not None:
+                        resized_video = _resize_multitrack_video(
+                            source_video, *video_target, resize_cache, lambda _ratio: None,
+                        )
                     if info.get("format") == "MiniMax":
                         sampling = multitrack_reference_sampling(content, frame_rate)
                         if sampling is not None:
                             original = _resolve_multitrack_video(content, info.get("_reference_video_slots")) if eager else source_video
                             if original is not None:
                                 sampled_video = sample_multitrack_shared_reference(
-                                    original, segment, frame_rate, sampling, width, height, resize_method,
+                                    original, segment, frame_rate, sampling,
+                                    *multitrack_video_target(original, video_target),
                                 )
                                 if sampled_video is not None:
                                     sampled_video.easy_media_timeline_video = resized_video

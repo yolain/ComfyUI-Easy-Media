@@ -1222,6 +1222,96 @@ def test_multitrack_editor_uses_first_video_for_auto_and_rebuilds_all_videos():
     assert _ProgressBar.instances[-1].current == _ProgressBar.instances[-1].total
 
 
+def _record_video_resizes(module):
+    resize_calls = []
+
+    def resize(images, width, height, method):
+        resize_calls.append((width, height, method))
+        return torch.zeros(images.shape[0], height, width, 3)
+
+    module._multitrack_module.resize_image = resize
+    return resize_calls
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_only_primary_video_track_uses_configured_resolution(eager):
+    module = _load_basic_module()
+    resize_calls = _record_video_resizes(module)
+    sources = [
+        _FakeVideo(_VideoComponents(torch.ones(4, h, w, 3), None, Fraction(2)))
+        for w, h in [(8, 6), (6, 10), (12, 4)]
+    ]
+    module._resolve_multitrack_video = lambda content, _: sources[int(content["file_path"][0])]
+    tracks = [{"type": "task", "segments": [{"start_frame": 0, "end_frame": 4, "content": {}}]}]
+    for index in range(len(sources)):
+        tracks.append({"type": "video", "segments": [{
+            "start_frame": 0, "end_frame": 4,
+            "content": {"media_type": "video", "source_type": "input", "file_path": f"{index}.mp4"},
+        }]})
+    info, _, _, videos = module._build_tracks_info_and_media_outputs(
+        {"tracks": tracks, "frame_rate": 2}, None, None, None,
+        {"resolution": "4 x 4", "resize_method": "crop"}, "None", materialize_media=eager,
+    )
+    assert (info["width"], info["height"]) == (4, 4)
+    if not eager:
+        videos = module.MultiTrackTaskOutput.execute(info, task_index=0).values[6]
+    assert [video.get_dimensions() for video in videos] == [(4, 4), (6, 10), (12, 4)]
+    assert resize_calls == [(4, 4, "crop")]
+    assert torch.equal(videos[1].get_components().images, sources[1].components.images)
+
+
+def test_secondary_track_pads_mixed_slots_to_its_own_first_clip():
+    module = _load_basic_module()
+    resize_calls = _record_video_resizes(module)
+    sources = [
+        _FakeVideo(_VideoComponents(torch.ones(2, h, w, 3), None, Fraction(2)))
+        for w, h in [(6, 10), (12, 4)]
+    ]
+    data = {"frame_rate": 2, "tracks": [
+        {"type": "video", "segments": []},
+        {"type": "video", "segments": [
+            {"start_frame": 2 * i, "end_frame": 2 * i + 2,
+             "content": {"media_type": "video", "source_type": "slot", "slot_name": f"video{i + 1}"}}
+            for i in range(2)
+        ]},
+    ]}
+    info, _, _, videos = module.MultiTrackEditor.execute(
+        {"resolution": "auto", "resize_method": "crop"}, "MiniMax", data, video=sources,
+    ).values
+    assert (info["width"], info["height"]) == (544, 960)
+    assert videos[0].get_dimensions() == (6, 10)
+    assert resize_calls == [(6, 10, "pad")]
+
+
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_secondary_reference_keeps_source_size_with_empty_primary(shared, sampled):
+    module = _load_basic_module()
+    project = sys.modules["easy_media.utils.h3_project"]
+    source = _FakeVideo(_VideoComponents(torch.ones(8, 6, 10, 3), None, Fraction(4)))
+    project._resolve_multitrack_video = module._resolve_multitrack_video = lambda *_: source
+    content = {
+        "media_type": "video", "source_type": "input", "file_path": "reference.mp4",
+        "shared_reference": shared,
+    }
+    if sampled:
+        content["reference_fps"] = 2
+    data = {"frame_rate": 4, "tracks": [
+        {"type": "task", "segments": [{"start_frame": 0, "end_frame": 8, "content": {}}]},
+        {"type": "video", "segments": []},
+        {"type": "video", "segments": [{"start_frame": 0, "end_frame": 8, "content": content}]},
+    ]}
+    info = module.MultiTrackEditor.execute({"resolution": "auto"}, "MiniMax", data).values[0]
+    assert (info["width"], info["height"]) == (544, 960)
+    reference = module.MultiTrackTaskOutput.execute(info, task_index=0).values[6][0]
+    assert reference.get_dimensions() == (10, 6)
+    assert reference.get_components().frame_rate == (2 if sampled else 4)
+    if shared:
+        shared_video = project.prepare_multitrack_project_media(info)[3][0]
+        assert shared_video.get_dimensions() == (10, 6)
+        assert shared_video.get_components().frame_rate == (2 if sampled else 4)
+
+
 def test_multitrack_editor_scales_shortest_and_longest_from_first_video():
     module = _load_basic_module()
 

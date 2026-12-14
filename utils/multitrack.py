@@ -329,12 +329,28 @@ def _reference_base_range(
     return range(first, stop, stride)
 
 
+def multitrack_primary_video_track(tracks: list) -> dict | None:
+    """Track order defines Video 1, including when that track is empty."""
+    return next((track for track in tracks if isinstance(track, dict) and track.get("type") == "video"), None)
+
+
+def multitrack_video_target(
+    source: object | None,
+    configured: tuple[int, int, str] | None,
+) -> tuple[int, int, str]:
+    """Secondary tracks use the first source as their canvas, padding mixed aspect ratios."""
+    if configured is not None:
+        return configured
+    width, height = source.get_dimensions() if source is not None else (544, 960)
+    return width, height, "pad"
+
+
 def reconcile_multitrack_reference_timing(tracks: list, timeline_fps: float, format_name: str) -> list:
     "Migrate original trims and convert reference playback lengths to timeline frames."
     if not math.isfinite(timeline_fps) or timeline_fps <= 0:
         return tracks
     timeline_rate = Fraction(str(timeline_fps))
-    primary_video = next((track for track in tracks if isinstance(track, dict) and track.get("type") == "video"), None)
+    primary_video = multitrack_primary_video_track(tracks)
     task_ranges = {}
     updated_tracks = []
     for track in tracks:
