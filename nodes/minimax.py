@@ -62,6 +62,7 @@ from ..utils.minimax import (
     remove_output_files_by_prefix,
     save_refmod_thumbnail,
 )
+from ..utils.project_events import notify_multitrack_project_refresh
 from ..utils.prompt_override import build_minimax_prompt_override_json
 from ..utils.video import stage_passthrough_video_media
 
@@ -82,7 +83,6 @@ MAX_REF_AUDIOS = 3
 TYPE_TRACKS_INFO = io.Custom(io_type="TRACKS_INFO")
 TYPE_H3_REF_LIST = io.Custom(io_type="H3_REF_LIST")
 TYPE_H3_REF_MODS = io.Custom(io_type="H3_REF_MODS")
-MULTITRACK_PROJECT_REFRESH_EVENT = "easy_multitrack_project_refresh"
 
 
 class EasyMiniMaxH3MediaToRefs(io.ComfyNode):
@@ -329,35 +329,6 @@ def _minimax_prompt_slot_index(name: str) -> int:
         return int(str(name).rsplit("_", 1)[1])
     except (IndexError, ValueError):
         return 0
-
-
-def _notify_multitrack_project_refresh(
-    project_name: str,
-    phase: str,
-    segment_index: int,
-    sampling_pass: str | None = None,
-) -> None:
-    """Ask project widgets to reload at an H3 project lifecycle boundary."""
-    try:
-        from server import PromptServer
-
-        payload: dict[str, Any] = {
-            "project_name": safe_h3_project_name(project_name),
-            "phase": phase,
-            "segment_index": int(segment_index),
-        }
-        if sampling_pass is not None:
-            payload["sampling_pass"] = sampling_pass
-        PromptServer.instance.send_sync(
-            MULTITRACK_PROJECT_REFRESH_EVENT,
-            payload,
-        )
-    except (AttributeError, ImportError, RuntimeError) as error:
-        print(  # noqa: T201 - sampling must continue when UI notifications are unavailable
-            f"[Easy Media][Project] Unable to notify the frontend: {error}"
-        )
-
-
 
 
 def _h3_project_source_path(video_path: str, output_dir: Path) -> Path:
@@ -1847,6 +1818,7 @@ class EasyH3SegmentSamplingStart(io.ComfyNode):
                 io.String.Input("sampling_pass"),
                 io.AnyType.Input("previous", optional=True),
             ],
+            hidden=[io.Hidden.extra_pnginfo],
             outputs=[
                 io.Noise.Output("noise"),
                 io.Guider.Output("guider"),
@@ -1872,7 +1844,8 @@ class EasyH3SegmentSamplingStart(io.ComfyNode):
         previous: Any | None = None,
     ) -> io.NodeOutput:
         del previous
-        _notify_multitrack_project_refresh(
+        notify_multitrack_project_refresh(
+            getattr(cls, "hidden", None),
             project_name,
             "before",
             segment_index,
@@ -2814,6 +2787,7 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 io.Boolean.Input("geiru_drop", default=False, optional=True),
                 io.Int.Input("geiru_context_frames", default=0, min=0, optional=True),
             ],
+            hidden=[io.Hidden.extra_pnginfo],
             outputs=[io.String.Output("project_name")],
             is_output_node=True,
             not_idempotent=True,
@@ -3024,7 +2998,9 @@ class EasyH3ProjectArtifact(io.ComfyNode):
         # Refresh only after both the media move and the atomic manifest update
         # have completed.  Refreshing from H3SegmentSaveEnd races this artifact
         # writer and makes a new/empty project appear to contain no videos.
-        _notify_multitrack_project_refresh(safe_name, "after_save", segment_index)
+        notify_multitrack_project_refresh(
+            getattr(cls, "hidden", None), safe_name, "after_save", segment_index
+        )
         return io.NodeOutput(safe_name)
 
 

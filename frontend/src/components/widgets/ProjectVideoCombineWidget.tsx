@@ -34,9 +34,21 @@ interface GraphLink {
 interface ProjectNode {
   id?: number | string
   graph?: {
+    id?: string
+    rootGraph?: { id?: string }
     links?: Record<string, GraphLink> | GraphLink[] | Map<unknown, GraphLink>
     _nodes?: Array<{ id?: number | string }>
   }
+}
+
+function projectWorkflowId(node: ProjectNode) {
+  return node.graph?.rootGraph?.id ?? node.graph?.id
+}
+
+function matchesProjectWorkflow(node: ProjectNode, payload: unknown): payload is Record<string, unknown> {
+  const workflowId = projectWorkflowId(node)
+  return !!workflowId && payload !== null && typeof payload === 'object'
+    && 'workflow_id' in payload && payload.workflow_id === workflowId
 }
 
 const DROP_PROMPT_INPUT = Symbol('drop-prompt-input')
@@ -246,7 +258,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   const playbackUiUpdatedAtRef = useRef(0)
   const playbackRafRef = useRef<number | null>(null)
   const timelineContainerRef = useRef<HTMLDivElement>(null)
-  const pendingRefreshRef = useRef<{ projectName: string } | null>(null)
+  const pendingRefreshRef = useRef<{ projectName: string; workflowId?: string } | null>(null)
   const deletingFileRef = useRef(false)
   const latestDataRef = useRef(data)
   latestDataRef.current = data
@@ -388,7 +400,8 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
 
   const refreshProject = useCallback(async (projectName: string, showError = true) => {
     if (!projectName || deletingFileRef.current) return
-    const request = { projectName }
+    const request = { projectName, workflowId: projectWorkflowId(node) }
+    const isCurrent = () => pendingRefreshRef.current === request && projectWorkflowId(node) === request.workflowId
     pendingRefreshRef.current = request
     setIsRefreshing(true)
     const switchingProject = projectName !== data.project_name
@@ -403,16 +416,15 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     try {
       const response = await app.api.fetchApi(`/easy-media/project?project_name=${encodeURIComponent(projectName)}`)
       const payload: unknown = await response.json()
+      if (!isCurrent()) return
       if (!response.ok && response.status === 404 && projectName === 'default') {
-        if (pendingRefreshRef.current !== request) return
         onChange({ ...DEFAULT_PROJECT_DATA, project_name: 'default', auto_combine: data.auto_combine })
         return
       }
       if (!response.ok) throw new Error(errorMessage(payload, t('projectVideoCombine.refreshFailed')))
-      if (pendingRefreshRef.current !== request) return
       onChange({ ...ensureProjectData(payload), auto_combine: data.auto_combine })
     } catch (error) {
-      if (showError && pendingRefreshRef.current === request) {
+      if (showError && isCurrent()) {
         app.extensionManager.toast.add({
           severity: 'error',
           summary: t('projectVideoCombine.refreshFailed'),
@@ -426,7 +438,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
         setIsRefreshing(false)
       }
     }
-  }, [app, data.auto_combine, data.project_name, onChange, t])
+  }, [app, data.auto_combine, data.project_name, node, onChange, t])
 
   const loadProjects = useCallback(async () => {
     try {
@@ -602,41 +614,37 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
 
   useEffect(() => {
     if (data.clips.length === 0) void refreshProject(data.project_name || 'default', false)
+    return () => { pendingRefreshRef.current = null }
   }, [])
 
   useEffect(() => {
-    const handleSuccess = () => {
-      const projectName = pendingRefreshRef.current?.projectName || latestDataRef.current.project_name || 'default'
+    const handleSuccess = (event: CustomEvent<unknown>) => {
+      if (!matchesProjectWorkflow(node, event.detail)) return
+      const pending = pendingRefreshRef.current
+      const projectName = pending && pending.workflowId === event.detail.workflow_id
+        ? pending.projectName
+        : latestDataRef.current.project_name || 'default'
       void refreshProject(projectName, false)
     }
+    const handleProjectEvent = (event: CustomEvent<unknown>) => {
+      const payload = event.detail
+      if (!matchesProjectWorkflow(node, payload)) return
+      if (event.type === 'easy-media.project.selected') {
+        const nodeId = (node as ProjectNode).id
+        if (nodeId == null || payload.node_id == null || String(payload.node_id) !== String(nodeId)) return
+      }
+      if (typeof payload.project_name === 'string' && payload.project_name) {
+        void refreshProject(payload.project_name, false)
+      }
+    }
     app.api.addEventListener('execution_success', handleSuccess)
-    return () => app.api.removeEventListener('execution_success', handleSuccess)
-  }, [app.api, refreshProject])
-
-  useEffect(() => {
-    const handleProjectRefresh = (event: CustomEvent<unknown>) => {
-      const payload = event.detail
-      const projectName = payload && typeof payload === 'object' && 'project_name' in payload
-        ? String(payload.project_name)
-        : ''
-      const currentProjectName = data.project_name || 'default'
-      void refreshProject(projectName || currentProjectName, false)
+    app.api.addCustomEventListener('easy_multitrack_project_refresh', handleProjectEvent)
+    app.api.addCustomEventListener('easy-media.project.selected', handleProjectEvent)
+    return () => {
+      app.api.removeEventListener('execution_success', handleSuccess)
+      app.api.removeCustomEventListener('easy_multitrack_project_refresh', handleProjectEvent)
+      app.api.removeCustomEventListener('easy-media.project.selected', handleProjectEvent)
     }
-    app.api.addCustomEventListener('easy_multitrack_project_refresh', handleProjectRefresh)
-    return () => app.api.removeCustomEventListener('easy_multitrack_project_refresh', handleProjectRefresh)
-  }, [app.api, data.project_name, refreshProject])
-
-  useEffect(() => {
-    const handleSelected = (event: CustomEvent<unknown>) => {
-      const payload = event.detail
-      if (!payload || typeof payload !== 'object') return
-      const nodeId = 'node_id' in payload ? String(payload.node_id) : ''
-      if (nodeId && nodeId !== String((node as ProjectNode).id ?? '')) return
-      const projectName = 'project_name' in payload ? String(payload.project_name) : ''
-      if (projectName) void refreshProject(projectName, false)
-    }
-    app.api.addCustomEventListener('easy-media.project.selected', handleSelected)
-    return () => app.api.removeCustomEventListener('easy-media.project.selected', handleSelected)
   }, [app.api, node, refreshProject])
 
   useEffect(() => {

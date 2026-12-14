@@ -38,18 +38,19 @@ function widgetProps(overrides: Partial<ReactWidgetProps<ProjectData>> = {}) {
     activeWorkflow: { key: 'workflow-a' },
     $subscribe: vi.fn().mockReturnValue(vi.fn()),
   }
+  const events = new EventTarget()
   const api = {
     fetchApi: vi.fn(),
     getQueue: vi.fn().mockResolvedValue({ Running: [], Pending: [] }),
     queuePrompt: vi.fn().mockResolvedValue(undefined),
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-    addCustomEventListener: vi.fn(),
-    removeCustomEventListener: vi.fn(),
+    addEventListener: events.addEventListener.bind(events),
+    removeEventListener: events.removeEventListener.bind(events),
+    addCustomEventListener: events.addEventListener.bind(events),
+    removeCustomEventListener: events.removeEventListener.bind(events),
   }
   const node = {
     id: 8,
-    graph: { links: { 7: { origin_id: 3, target_id: 8 }, 9: { origin_id: 8, target_id: 10 } } },
+    graph: { id: 'workflow-a', links: { 7: { origin_id: 3, target_id: 8 }, 9: { origin_id: 8, target_id: 10 } } },
   }
   const graphToPrompt = vi.fn().mockResolvedValue({
     workflow: { nodes: [] },
@@ -79,7 +80,7 @@ function widgetProps(overrides: Partial<ReactWidgetProps<ProjectData>> = {}) {
     },
     ...overrides,
   } as unknown as ReactWidgetProps<ProjectData>
-  return { props, api, toast, dialog, workflow, graphToPrompt }
+  return { props, api, events, toast, dialog, workflow, graphToPrompt }
 }
 
 beforeEach(() => {
@@ -487,44 +488,75 @@ describe('ProjectVideoCombineWidget', () => {
     ))
   })
 
+  it.each(['workflow-b', undefined])('ignores project events with workflow ID %s even for matching node IDs and project names', async (workflowId) => {
+    const { props, api, events } = widgetProps()
+    api.fetchApi.mockResolvedValue({ ok: true, json: async () => projectData })
+
+    render(<ProjectVideoCombineWidget {...props} />)
+    await act(async () => {
+      const detail = { workflow_id: workflowId, project_name: 'demo', node_id: '8' }
+      for (const phase of ['before', 'after_save']) {
+        events.dispatchEvent(new CustomEvent('easy_multitrack_project_refresh', { detail: { ...detail, phase } }))
+      }
+      events.dispatchEvent(new CustomEvent('easy-media.project.selected', { detail }))
+      events.dispatchEvent(new CustomEvent('execution_success', { detail }))
+    })
+
+    expect(api.fetchApi).not.toHaveBeenCalled()
+    expect(props.onChange).not.toHaveBeenCalled()
+  })
+
+  it('only selects a project for the addressed node of the root workflow', async () => {
+    const { props, api, events } = widgetProps()
+    props.node.graph = { id: 'subgraph', rootGraph: { id: 'workflow-a' } }
+    api.fetchApi.mockResolvedValue({ ok: true, json: async () => projectData })
+
+    render(<ProjectVideoCombineWidget {...props} />)
+    await act(async () => {
+      for (const nodeId of [undefined, '9', '8']) {
+        events.dispatchEvent(new CustomEvent('easy-media.project.selected', {
+          detail: { workflow_id: 'workflow-a', node_id: nodeId, project_name: 'demo' },
+        }))
+      }
+    })
+    expect(api.fetchApi).toHaveBeenCalledTimes(1)
+    expect(props.onChange).toHaveBeenCalledWith(projectData)
+  })
+
   it('keeps the current preview during same-project refresh and updates its revision', async () => {
-    let successHandler: (() => void) | undefined
     const refreshedData: ProjectData = {
       ...projectData,
       clips: [{ ...projectData.clips[0], media_revision: '1000000002' }],
     }
-    const { props, api } = widgetProps()
-    api.addEventListener.mockImplementation((name: string, handler: () => void) => {
-      if (name === 'execution_success') successHandler = handler
-    })
+    const { props, api, events } = widgetProps()
     api.fetchApi.mockResolvedValue({ ok: true, json: async () => refreshedData })
 
     const { container } = render(<ProjectVideoCombineWidget {...props} />)
     expect(container.querySelector('video')?.getAttribute('src')).toContain('v=1000000001')
 
-    await act(async () => successHandler?.())
+    await act(async () => {
+      events.dispatchEvent(new CustomEvent('execution_success', { detail: { workflow_id: 'workflow-a' } }))
+    })
 
     expect(props.onChange).not.toHaveBeenCalledWith(expect.objectContaining({ clips: [] }))
     await waitFor(() => expect(props.onChange).toHaveBeenCalledWith(refreshedData))
   })
 
   it('switches to the project from a sampling refresh event', async () => {
-    let refreshHandler: ((event: CustomEvent<unknown>) => void) | undefined
     const refreshedData: ProjectData = {
       ...projectData,
       project_name: 'next-project',
       clips: [{ ...projectData.clips[0], media_revision: '1000000002' }],
     }
-    const { props, api } = widgetProps()
-    api.addCustomEventListener.mockImplementation((name: string, handler: () => void) => {
-      if (name === 'easy_multitrack_project_refresh') refreshHandler = handler
-    })
+    const { props, api, events } = widgetProps()
     api.fetchApi.mockResolvedValue({ ok: true, json: async () => refreshedData })
 
     render(<ProjectVideoCombineWidget {...props} />)
-    await act(async () => refreshHandler?.(new CustomEvent('easy_multitrack_project_refresh', {
-      detail: { project_name: 'next-project', phase: 'before', segment_index: 0 },
-    })))
+    await act(async () => {
+      events.dispatchEvent(new CustomEvent('easy_multitrack_project_refresh', {
+        detail: { workflow_id: 'workflow-a', project_name: 'next-project', phase: 'before', segment_index: 0 },
+      }))
+    })
 
     expect(api.fetchApi).toHaveBeenCalledWith('/easy-media/project?project_name=next-project')
     expect(props.onChange).toHaveBeenCalledWith(expect.objectContaining({
@@ -535,8 +567,6 @@ describe('ProjectVideoCombineWidget', () => {
   })
 
   it('keeps refreshing the saved project when execution completes during the save refresh', async () => {
-    let refreshHandler: ((event: CustomEvent<unknown>) => void) | undefined
-    let successHandler: (() => void) | undefined
     const refreshedData: ProjectData = {
       ...projectData,
       project_name: 'saved-project',
@@ -547,13 +577,7 @@ describe('ProjectVideoCombineWidget', () => {
         media_revision: '1000000002',
       }],
     }
-    const { props, api } = widgetProps()
-    api.addCustomEventListener.mockImplementation((name: string, handler: (event: CustomEvent<unknown>) => void) => {
-      if (name === 'easy_multitrack_project_refresh') refreshHandler = handler
-    })
-    api.addEventListener.mockImplementation((name: string, handler: () => void) => {
-      if (name === 'execution_success') successHandler = handler
-    })
+    const { props, api, events } = widgetProps()
     api.fetchApi.mockImplementation(async (url: string) => ({
       ok: true,
       json: async () => url.endsWith('saved-project') ? refreshedData : projectData,
@@ -561,15 +585,32 @@ describe('ProjectVideoCombineWidget', () => {
 
     render(<ProjectVideoCombineWidget {...props} />)
     await act(async () => {
-      refreshHandler?.(new CustomEvent('easy_multitrack_project_refresh', {
-        detail: { project_name: 'saved-project', phase: 'after_save', segment_index: 0 },
+      events.dispatchEvent(new CustomEvent('easy_multitrack_project_refresh', {
+        detail: { workflow_id: 'workflow-a', project_name: 'saved-project', phase: 'after_save', segment_index: 0 },
       }))
-      successHandler?.()
+      events.dispatchEvent(new CustomEvent('execution_success', { detail: { workflow_id: 'workflow-a' } }))
     })
 
     expect(api.fetchApi).toHaveBeenCalledWith('/easy-media/project?project_name=saved-project')
     expect(api.fetchApi).not.toHaveBeenCalledWith('/easy-media/project?project_name=demo')
     expect(props.onChange).toHaveBeenLastCalledWith(refreshedData)
+  })
+
+  it('discards a delayed save refresh when the graph has switched workflows', async () => {
+    const { props, api, events } = widgetProps()
+    let finish!: (response: Response) => void
+    api.fetchApi.mockReturnValue(new Promise<Response>((resolve) => { finish = resolve }))
+    render(<ProjectVideoCombineWidget {...props} />)
+    act(() => {
+      events.dispatchEvent(new CustomEvent('easy_multitrack_project_refresh', {
+        detail: { workflow_id: 'workflow-a', project_name: 'demo', phase: 'after_save' },
+      }))
+    })
+    expect(api.fetchApi).toHaveBeenCalledTimes(1)
+
+    props.node.graph.id = 'workflow-b'
+    await act(async () => { finish(Response.json(projectData)) })
+    expect(props.onChange).not.toHaveBeenCalled()
   })
 
   it('does not queue manual combine while ComfyUI has queued work', async () => {

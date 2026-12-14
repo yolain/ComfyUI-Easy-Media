@@ -128,6 +128,7 @@ comfyApp.registerExtension({
       }),
       PROJECT_DATA: createReactWidget<ProjectData>(ProjectVideoCombineWidget, {
         defaultValue: JSON.stringify(DEFAULT_PROJECT_DATA),
+        disposeOnNodeRemoved: true,
         keepResponsiveWidthInLiteGraph: true,
         domWidgetOptions: {
           getMinHeight: () => 520,
