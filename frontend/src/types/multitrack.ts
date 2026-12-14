@@ -2,7 +2,7 @@ export type MultiTrackType = 'task' | 'video' | 'audio' | 'subtitle'
 
 export type MultiTrackTaskMode = 'default' | 'l2v' | 'ref' | 'edit' | 'passthrough'
 
-export type MultiTrackContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap'
+export type MultiTrackContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap' | 'context_window'
 
 export type MultiTrackRefImageSize = 'match' | 'max'
 
@@ -58,10 +58,15 @@ export interface MultiTrackSegmentContent {
   system_prompt?: string
   task_mode?: MultiTrackTaskMode
   continuity_mode?: MultiTrackContinuityMode
+  context_window_continuation?: number
+  context_window_overlap?: number
   ref_image_size?: MultiTrackRefImageSize
   images?: MultiTrackTaskImage[]
   mods?: MultiTrackTaskMod[]
   duration?: number
+  reference_fps?: number
+  reference_interval?: number
+  reference_source_range?: { start: number; end: number }
   volume_db?: number
   muted?: boolean
   speed?: number

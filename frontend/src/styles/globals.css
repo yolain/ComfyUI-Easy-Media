@@ -1,6 +1,7 @@
 @config "../../tailwind.config.ts";
 @import "tailwindcss/theme";
 @import "tailwindcss/utilities";
+@import "maplibre-gl/dist/maplibre-gl.css";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 /*---break---

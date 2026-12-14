@@ -113,3 +113,38 @@ def test_complete_audio_does_not_allow_empty_locked_video(patch_workflow_module,
     track_data["tracks"][2]["segments"] = []
     with pytest.raises(patch_workflow_module.WorkflowError, match="contains no video segments"):
         patch_workflow_module.validate_track_data(track_data, recalculate=False)
+
+
+def test_context_window_counts_as_one_project_segment(patch_workflow_module, track_data):
+    tasks, _, video = track_data["tracks"]
+    track_data["tracks"].pop(1)
+    tasks["segments"][1]["content"]["continuity_mode"] = "context_window"
+    tasks["segments"].append(_segment("end", 2040, 2160, "none"))
+    video["segments"] = [_segment("video", 2040, 2160, "video")]
+    patch_workflow_module.validate_track_data(
+        track_data, recalculate=True, segment_start_index=1, segment_count=1,
+    )
+    with pytest.raises(patch_workflow_module.WorkflowError, match="does not overlap"):
+        patch_workflow_module.validate_track_data(
+            track_data, recalculate=False, segment_start_index=1, segment_count=1,
+            sampling_mode="passthrough",
+        )
+
+
+def test_context_window_checks_all_selected_members(patch_workflow_module, track_data):
+    tasks, _, video = track_data["tracks"]
+    track_data["tracks"].pop(1)
+    tasks["segments"][1]["content"]["continuity_mode"] = "context_window"
+    video["segments"] = [_segment("video", 0, 485, "video")]
+    with pytest.raises(patch_workflow_module.WorkflowError, match="does not overlap"):
+        patch_workflow_module.validate_track_data(track_data, recalculate=False, segment_count=1)
+
+
+def test_context_window_requires_compatible_sampling_and_root(patch_workflow_module, track_data):
+    first, second = track_data["tracks"][0]["segments"]
+    second["content"]["continuity_mode"] = "context_window"
+    with pytest.raises(patch_workflow_module.WorkflowError, match="single or dual"):
+        patch_workflow_module.validate_track_data(track_data, recalculate=False, sampling_mode="selflift")
+    first["content"]["continuity_mode"] = "context_window"
+    with pytest.raises(patch_workflow_module.WorkflowError, match="preceding"):
+        patch_workflow_module.validate_track_data(track_data, recalculate=False)

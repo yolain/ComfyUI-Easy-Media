@@ -1,4 +1,4 @@
-export type ProjectContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap'
+export type ProjectContinuityMode = 'shot' | 'context' | 'context_drift' | 'context_swap' | 'context_window'
 
 export interface ProjectVideoFile {
   file_path: string

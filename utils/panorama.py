@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterator
 from typing import Any
 
+import numpy as np
+import psutil
 import torch
 import torch.nn.functional as F
 
@@ -77,59 +80,93 @@ def equirectangular_to_perspective(
         raise ValueError("panorama image dimensions must be positive")
 
     normalized = normalize_panorama_view(view)
-    dtype = image.dtype
-    device = image.device
-    output_aspect = width / height
-    half_hfov = math.radians(float(normalized["hfov"])) / 2.0
-    horizontal_scale = math.tan(half_hfov)
-    vertical_scale = horizontal_scale / output_aspect
+    return next(_perspective_frames(
+        image, width, height, float(normalized["pitch"]), float(normalized["hfov"]),
+        iter([float(normalized["yaw"])]), "equirectangular",
+    ))
 
-    output_x = ((torch.arange(width, device=device, dtype=dtype) + 0.5) / width * 2.0 - 1.0)
-    output_y = (1.0 - (torch.arange(height, device=device, dtype=dtype) + 0.5) / height * 2.0)
-    plane_y, plane_x = torch.meshgrid(output_y * vertical_scale, output_x * horizontal_scale, indexing="ij")
 
-    yaw = math.radians(float(normalized["yaw"]))
-    pitch = math.radians(float(normalized["pitch"]))
-    sin_yaw, cos_yaw = math.sin(yaw), math.cos(yaw)
-    sin_pitch, cos_pitch = math.sin(pitch), math.cos(pitch)
-
-    forward = torch.tensor(
-        [cos_pitch * cos_yaw, sin_pitch, cos_pitch * sin_yaw],
-        device=device,
-        dtype=dtype,
-    )
-    right = torch.tensor([-sin_yaw, 0.0, cos_yaw], device=device, dtype=dtype)
-    up = torch.tensor(
-        [-sin_pitch * cos_yaw, cos_pitch, -sin_pitch * sin_yaw],
-        device=device,
-        dtype=dtype,
-    )
-    rays = (
-        forward.view(1, 1, 3)
-        + plane_x.unsqueeze(-1) * right.view(1, 1, 3)
-        + plane_y.unsqueeze(-1) * up.view(1, 1, 3)
-    )
-    rays = F.normalize(rays, dim=-1)
-
-    longitude = torch.atan2(rays[..., 2], rays[..., 0])
-    latitude = torch.asin(rays[..., 1].clamp(-1.0, 1.0))
-    source_u = torch.remainder(longitude / (2.0 * math.pi) + 0.5, 1.0)
-    source_v = (0.5 - latitude / math.pi).clamp(
-        0.5 / image.shape[1],
-        1.0 - 0.5 / image.shape[1],
-    )
+def _perspective_frames(
+    image: torch.Tensor, width: int, height: int, pitch: float, hfov: float,
+    headings: Iterator[float], projection: str,
+) -> Iterator[torch.Tensor]:
+    """Yaw only shifts longitude. Compute the camera rays once for the entire turn."""
+    dtype, device = image.dtype, image.device
+    scale = 2 * math.tan(math.radians(hfov) / 2) / width
+    right = (torch.arange(width, device=device, dtype=dtype) + 0.5 - width / 2) * scale
+    up = (height / 2 - 0.5 - torch.arange(height, device=device, dtype=dtype))[:, None] * scale
+    angle = math.radians(pitch)
+    forward = math.cos(angle) - up * math.sin(angle)
+    vertical = math.sin(angle) + up * math.cos(angle)
+    longitude = torch.atan2(right, forward)
+    radius = torch.hypot(right, forward)
+    if projection == "cylindrical":
+        # A cylinder unrolled at constant scale has radius W / (2*pi) pixels.
+        grid_y = -vertical / radius.clamp_min(1e-8) * (image.shape[2] / (math.pi * image.shape[1]))
+        if grid_y.abs().max() > 1:
+            raise ValueError("View exceeds cylindrical coverage. Reduce pitch or field of view.")
+    elif projection == "equirectangular":
+        grid_y = torch.atan2(vertical, radius) * (-2 / math.pi)
+    else:
+        raise ValueError(f"Unknown panorama projection: {projection}")
 
     source = image.permute(0, 3, 1, 2)
-    source = torch.cat((source, source[..., :1]), dim=-1)
-    grid_x = source_u * (2.0 * image.shape[2] / (image.shape[2] + 1.0)) - 1.0
-    grid_y = source_v * 2.0 - 1.0
-    grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(0).expand(image.shape[0], -1, -1, -1)
+    source = torch.cat((source[..., -1:], source, source[..., :1]), dim=-1)
+    grid = image.new_empty((height, width, 2))
+    grid[..., 1] = grid_y
+    base = longitude / math.pi
+    for yaw in headings:
+        grid[..., 0] = ((base + (yaw / 180 + 1)) % 2 - 1) * (image.shape[2] / source.shape[-1])
+        sampled = F.grid_sample(
+            source, grid.expand(image.shape[0], -1, -1, -1),
+            mode="bilinear", padding_mode="border", align_corners=False,
+        )
+        yield sampled.permute(0, 2, 3, 1)
 
-    sampled = F.grid_sample(
-        source,
-        grid,
-        mode="bilinear",
-        padding_mode="border",
-        align_corners=False,
+
+def render_panorama_frames(
+    image: torch.Tensor, *, width: int, height: int, fps: int,
+    seconds: int, start_yaw: float, pitch: float, hfov: float, direction: str,
+    projection: str, progress: Callable[[int], None],
+) -> torch.Tensor:
+    """Sample one turn directly into a ComfyUI image batch."""
+    if image.ndim != 4 or image.shape[0] != 1 or image.shape[-1] not in (3, 4):
+        raise ValueError("Expected a single RGB or RGBA panorama")
+    if image.shape[1] < 1 or image.shape[2] != 2 * image.shape[1]:
+        raise ValueError("Expected a 2:1 panorama (width = 2 × height)")
+    if min(width, height, fps, seconds) <= 0 or width % 2 or height % 2:
+        raise ValueError("Use positive fps, duration and even output dimensions")
+    if direction not in ("clockwise", "counterclockwise"):
+        raise ValueError("Unknown turn direction")
+    count = fps * seconds
+    step = (360 if direction == "clockwise" else -360) / count
+    frames = _perspective_frames(
+        image[..., :3].float(), width, height, pitch, hfov,
+        (start_yaw + step * i for i in range(count)), projection,
     )
-    return sampled.permute(0, 2, 3, 1)
+
+    return collect_frames((pixels[0] for pixels in frames), count, width, height, progress)
+
+
+def collect_frames(
+    frames: Iterator[np.ndarray | torch.Tensor], count: int, width: int, height: int,
+    progress: Callable[[int], None],
+) -> torch.Tensor:
+    """Preallocate a single CPU batch. Only browser screenshots use the 0–255 scale."""
+    required = count * width * height * 3 * 4
+    if required > psutil.virtual_memory().available:
+        raise ValueError(f"Image batch needs {required / 2**30:.2f} GiB. Reduce duration, FPS or resolution.")
+    batch = torch.empty((count, height, width, 3), dtype=torch.float32, device="cpu")
+    written = 0
+    for written, frame in enumerate(frames, 1):
+        if written > count or frame.shape != (height, width, 3):
+            raise ValueError(f"Unexpected panorama frame {written} with shape {frame.shape}")
+        dest = batch[written - 1]
+        if isinstance(frame, np.ndarray):
+            dest.copy_(torch.from_numpy(frame)).div_(255)
+        else:
+            dest.copy_(frame.detach()).clamp_(0, 1)
+        progress(written)
+    if written != count:
+        raise ValueError(f"Expected {count} panorama frames, received {written}")
+    return batch

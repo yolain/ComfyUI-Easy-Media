@@ -1,8 +1,8 @@
-# v1.3.0 Workflow Template and Node Replacement
+# v1.4.0 Workflow Template and Node Replacement
 
-The template asset is `assets/templates/v1.3.0-blank-workflow.json`. It preserves the complete v1.3.0 node graph, links, groups, and layout, and is used when the user explicitly requests a new workflow or has no editable workflow.
+The template asset is `assets/templates/v1.4.0-blank-workflow.json`. Use its complete node graph, links, groups, and layout only for a new or explicitly blank-template workflow.
 
-Template validation information: ComfyUI workflow version `0.4`, 21 nodes, 26 links, SHA-256 `6ac8498b5a60689f1919387cec960550bdadb4d9bc9459f4be264cfc3c52a470`.
+Template validation: workflow version `0.4`, 21 nodes, 26 links, SHA-256 `d037220508f647a8241875691f13119a79c17b588d38134d20d5258a5d51e3f2`. Editor 14 defaults to 16:9 at 1 MP (1376 × 768); Project 15 defaults to `single`, `upscale_by: 1.4`, `enabled_tiling: "false"`, and `ref2va_mode: "auto"`. Check bypass state before using the second-stage model or custom samplers.
 
 ## Generate from the blank template
 
@@ -12,7 +12,7 @@ If no model-node replacement is needed, apply the MultiTrack plan directly to th
 
 ```bash
 python3 scripts/patch_workflow.py apply \
-  assets/templates/v1.3.0-blank-workflow.json \
+  assets/templates/v1.4.0-blank-workflow.json \
   --plan PLAN.json \
   --output NEW-WORKFLOW.json \
   --write
@@ -25,22 +25,25 @@ When replacing the loader or attention backend for the user's environment, creat
 The template's primary model chain is:
 
 ```text
-MiniMaxH3HybridLoader (11)
-→ ModelAttentionBackend (13)
-→ LoraLoaderModelOnly (6)
-→ ModelPreviewOverrideKJ (21)
-→ easy modelLoaderPack (16)
+UNETLoader (43)
+→ ModelAttentionBackend (37)
+→ BlockSparseAttention (46)
+→ MiniMaxLowVRAMAttention (41)
+→ MiniMaxChunkFeedForward (34)
+→ LoraLoaderModelOnly (38)
+→ ModelPreviewOverrideKJ (26)
+→ easy modelLoaderPack (30)
 → easy multitrackProject.model_loader (15)
 ```
 
-When `MiniMaxH3HybridLoader` is unavailable, the user explicitly does not want it, or the user requests ComfyUI's default loader, replace node 11 in place with `UNETLoader`. Preserve the node ID, position, and existing MODEL output links. The model filename must come from the user's explicit instruction or the models available in the current ComfyUI environment; do not blindly use the filename from the template's second-stage node 19.
+Node 43 loads the B25–49 hybrid UNet. Node 37 also connects through LoRA 44 and model-loader pack 39 to the second-pass branch, which is bypassed by default. When changing the shared model, use a filename explicitly supplied by the user or verified in the current environment.
 
 ```bash
 python3 scripts/customize_template.py SOURCE.json \
   --output CUSTOMIZED.json \
   --replace-loader \
-  --loader-node-id 11 \
-  --unet-name minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --loader-node-id 43 \
+  --unet-name minimax_h3_hybrid_fl2va_ref2va_b25-49-int8.safetensors \
   --weight-dtype default
 ```
 
@@ -48,7 +51,7 @@ python3 scripts/customize_template.py SOURCE.json \
 
 ## Replace the attention backend
 
-`PathchSageAttentionKJ` and `MiniMaxH3MemoryEfficientSageAttentionPatch` both accept and output MODEL, so either can replace node 13 in place while preserving input link 51 and output link 56.
+`PathchSageAttentionKJ` and `MiniMaxH3MemoryEfficientSageAttentionPatch` both accept and output MODEL; either can replace node 37 in place while preserving input link 82 and output links 84 and 85.
 
 Use the general Sage Attention backend:
 
@@ -56,7 +59,7 @@ Use the general Sage Attention backend:
 python3 scripts/customize_template.py SOURCE.json \
   --output CUSTOMIZED.json \
   --attention-backend pathch-sage \
-  --attention-node-id 13 \
+  --attention-node-id 37 \
   --sage-attention auto
 ```
 
@@ -66,7 +69,7 @@ Use the MiniMax H3 memory-efficient patch:
 python3 scripts/customize_template.py SOURCE.json \
   --output CUSTOMIZED.json \
   --attention-backend minimax-memory-efficient \
-  --attention-node-id 13
+  --attention-node-id 37
 ```
 
 Both replacements may be combined in one command. `customize_template.py` changes only the specified nodes, refuses to overwrite the source file, and checks that top-level links, node count, and other node contents remain unchanged.

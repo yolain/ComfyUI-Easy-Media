@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { NumberInput } from '@/components/ui/number-input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import {
@@ -33,6 +34,7 @@ import {
   getSelectedTaskUserPromptPatch,
   getMultiTrackTaskType,
   MULTITRACK_CONTINUITY_MODES,
+  type getContextWindowTasks,
   MULTITRACK_DEFAULT_CONTINUITY_MODE,
   MULTITRACK_DEFAULT_FRAME_RATE,
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
@@ -107,6 +109,8 @@ interface TrackSegmentContentUpdate {
 
 interface TaskSegmentEditorProps {
   segment: MultiTrackSegment
+  windowTasks?: ReturnType<typeof getContextWindowTasks>
+  windowSelectionUpdates?: TrackSegmentContentUpdate[]
   node?: unknown
   app?: unknown
   trackSegments?: MultiTrackSegment[]
@@ -210,6 +214,8 @@ async function loadSystemPromptOptions(): Promise<SystemPromptOption[]> {
 
 export function TaskSegmentEditor({
   segment,
+  windowTasks = [],
+  windowSelectionUpdates,
   node,
   app,
   trackSegments,
@@ -264,6 +270,22 @@ export function TaskSegmentEditor({
     item.start_frame < first.start_frame ? item : first
   )).id
   const hasSelectedContinuityTargets = selectedSegments?.some((item) => item.id !== firstTaskSegmentId) === true
+  const isBulkEdit = selectedSegments != null && selectedSegments.length > 1 && onTrackSegmentsContentChange != null
+  const singleWindowEntries = windowTasks.filter((task) => task.id === segment.id)
+  const windowGroupNumber = singleWindowEntries[0]?.segmentNumber
+  const windowGroup = windowTasks.filter((task) => task.segmentNumber === windowGroupNumber)
+  const windowRoot = windowGroup.length > 1
+    && singleWindowEntries.every((task) => task.segmentNumber === windowGroupNumber)
+    ? editableSegments.find((item) => item.id === windowGroup[0].id)
+    : undefined
+  const canJoinWindow = isBulkEdit
+    ? windowSelectionUpdates != null
+    : singleWindowEntries.length > 0 && singleWindowEntries.every((task) => task.canJoin)
+  const hasMixedContinuity = isBulkEdit && selectedSegments.some((item) => (
+    (item.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE) !== continuityMode
+  ))
+  const windowLabel = windowTasks.some((task) => task.isChild)
+    ? windowTasks.find((task) => task.id === segment.id)?.label : undefined
   const promptVariant: MultiTrackUserPromptVariant = segment.content.user_prompt_variant === 'b' ? 'b' : 'a'
   const promptValue = editMode === 'combined'
     ? combinedPromptInput
@@ -558,6 +580,11 @@ export function TaskSegmentEditor({
       return
     }
 
+    if (patch.continuity_mode === 'context_window') {
+      if (windowSelectionUpdates) onTrackSegmentsContentChange(windowSelectionUpdates)
+      return
+    }
+
     onTrackSegmentsContentChange(selectedSegments.map((item) => ({
       segmentId: item.id,
       patch: patch.continuity_mode !== undefined && item.id === firstTaskSegmentId
@@ -782,6 +809,7 @@ export function TaskSegmentEditor({
             <div
               ref={imageDropZoneRef}
               data-testid="task-image-drop-zone"
+              data-multitrack-guide-target="image-area"
               aria-label={t('multitrack.taskImageDropZone')}
               className={cn(
                 'task-image-drop-zone flex h-full min-h-0 w-full items-center justify-center rounded-md border border-dashed transition-colors',
@@ -1031,6 +1059,7 @@ export function TaskSegmentEditor({
                     promptTab === 'user' ? 'bg-background text-primary hover:bg-background/90 hover:text-primary' : 'text-muted-foreground',
                   )}
                   onClick={() => setPromptTab('user')}
+                  data-multitrack-guide-target="user-prompt"
                 >
                   {t('multitrack.userPrompt')}
                 </Button>
@@ -1100,7 +1129,7 @@ export function TaskSegmentEditor({
           )}
           {editMode === 'combined' ? (
             <div className="flex min-h-0 flex-1 flex-col gap-1 p-2">
-              <div className="relative h-full min-h-0 flex-1 overflow-hidden rounded-md bg-card">
+              <div data-multitrack-guide-target="user-prompt" className="relative h-full min-h-0 flex-1 overflow-hidden rounded-md bg-card">
                 <PromptContentEditor
                   ariaLabel={t('multitrack.prompt')}
                   placeholder={promptPlaceholder}
@@ -1146,6 +1175,43 @@ export function TaskSegmentEditor({
               </div>
             </div>
           )}
+          {windowRoot && (windowRoot.id === segment.id || onTrackSegmentsContentChange) && (
+            <div className="flex shrink-0 flex-nowrap items-center gap-4 overflow-x-auto border-t border-border px-3 py-2">
+              {([
+                {
+                  field: 'context_window_continuation',
+                  label: t('multitrack.contextWindowContinuation'),
+                  value: windowRoot.content.context_window_continuation ?? 70,
+                  min: 0, max: 100, step: 1,
+                },
+                {
+                  field: 'context_window_overlap',
+                  label: t('multitrack.contextWindowOverlap'),
+                  value: windowRoot.content.context_window_overlap ?? 39,
+                  min: 5, step: 17,
+                },
+              ] as const).map(({ field, label, value, min, step, ...limits }) => (
+                <div key={field} className="flex shrink-0 items-center gap-2 whitespace-nowrap">
+                  <span className="text-xs text-muted-foreground">{label}</span>
+                  <NumberInput
+                    key={windowRoot.id}
+                    aria-label={label}
+                    className="w-24"
+                    value={value}
+                    min={min}
+                    step={step}
+                    {...limits}
+                    commitOnBlur
+                    onChange={(next) => {
+                      const patch = { [field]: min + Math.round((next - min) / step) * step }
+                      if (windowRoot.id === segment.id) onContentChange(patch)
+                      else onTrackSegmentsContentChange?.([{ segmentId: windowRoot.id, patch }])
+                    }}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
           </div>
         </ResizablePanel>
         </ResizablePanelGroup>
@@ -1154,7 +1220,7 @@ export function TaskSegmentEditor({
       <div className="relative flex shrink-0 items-center justify-between border-t border-dashed border-border p-2">
         <Tabs value={editMode} onValueChange={(value) => setEditMode(value as EditMode)} className={showEditModeToggle ? undefined : 'hidden'}>
           <TabsList className="h-8 bg-card">
-            <TabsTrigger value="individual" className="text-[10px]">{t('multitrack.individualEdit')}</TabsTrigger>
+            <TabsTrigger value="individual" className="text-[10px]" data-multitrack-guide-target={editMode === 'combined' ? 'individual-mode' : undefined}>{t('multitrack.individualEdit')}</TabsTrigger>
             <TabsTrigger value="combined" className="text-[10px]">{t('multitrack.combinedEdit')}</TabsTrigger>
           </TabsList>
         </Tabs>
@@ -1183,7 +1249,7 @@ export function TaskSegmentEditor({
           ) : (
             <div className="flex items-center gap-1 text-muted-foreground">
               <div className="flex flex-col items-center">
-                <span className="text-[10px] text-primary">{t('multitrack.taskNumber', { n: taskIndex + 1 })}</span>
+                <span className="text-[10px] text-primary">{t('multitrack.taskNumber', { n: windowLabel ?? taskIndex + 1 })}</span>
                 <span className="text-[10px] mt-0.5 tabular-nums">{formattedDuration}</span>
               </div>
               {onDurationChange && (
@@ -1205,7 +1271,7 @@ export function TaskSegmentEditor({
         <div className="flex items-center gap-2">
           {format === 'MiniMax' && mode !== 'passthrough' && (taskIndex > 0 || hasSelectedContinuityTargets) && (
             <Select
-              value={continuityMode}
+              value={hasMixedContinuity || (isBulkEdit && continuityMode === 'context_window') ? '' : continuityMode}
               onValueChange={(value) => handleDropdownContentChange({
                 continuity_mode: value as MultiTrackContinuityMode,
               })}
@@ -1213,18 +1279,19 @@ export function TaskSegmentEditor({
               <TooltipProvider delayDuration={300}>
                 <Tooltip>
                   <TooltipTrigger asChild>
-                    <SelectTrigger aria-label={t('multitrack.continuityMode')} className="h-8 w-28 bg-card text-[10px]">
-                      <SelectValue />
+                    <SelectTrigger data-multitrack-guide-target="continuity-mode" aria-label={t('multitrack.continuityMode')} className="h-8 w-28 bg-card text-[10px]">
+                      <SelectValue placeholder={t('multitrack.continuityMode')} />
                     </SelectTrigger>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom" className="max-w-72">
+                  <TooltipContent side="bottom" className="max-w-80 whitespace-pre-line">
                     {t('multitrack.continuityModeTooltip')}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
               <SelectContent>
                 {MULTITRACK_CONTINUITY_MODES.map((continuityOption) => (
-                  <SelectItem key={continuityOption} value={continuityOption}>
+                  <SelectItem key={continuityOption} value={continuityOption}
+                    disabled={continuityOption === 'context_window' && !canJoinWindow}>
                     <span className="text-[10px]">{t(`multitrackContinuityModes.${continuityOption}`)}</span>
                   </SelectItem>
                 ))}
@@ -1261,7 +1328,7 @@ export function TaskSegmentEditor({
             <TooltipProvider delayDuration={300}>
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <SelectTrigger aria-label={t('multitrack.taskMode')} className="h-8 w-24 bg-card text-[10px]">
+                  <SelectTrigger data-multitrack-guide-target="generation-type" aria-label={t('multitrack.taskMode')} className="h-8 w-24 bg-card text-[10px]">
                     <SelectValue />
                   </SelectTrigger>
                 </TooltipTrigger>

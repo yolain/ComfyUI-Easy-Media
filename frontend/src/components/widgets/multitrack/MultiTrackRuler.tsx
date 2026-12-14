@@ -15,6 +15,7 @@ interface MultiTrackRulerProps {
   canvasScale: number
   currentTime: number
   taskMarkers: MultiTrackTaskMarker[]
+  taskMarkerLabels?: ReadonlyMap<number, string>
   selectedTaskMarkerId: string | null
   onSeek: (time: number) => void
   onScrubStart?: () => void
@@ -77,6 +78,7 @@ export function MultiTrackRuler({
   canvasScale,
   currentTime,
   taskMarkers,
+  taskMarkerLabels,
   selectedTaskMarkerId,
   onSeek,
   onScrubStart,
@@ -189,7 +191,7 @@ export function MultiTrackRuler({
           <TaskMarker
             key={displayMarker.id}
             marker={displayMarker}
-            markerNumber={index + 1}
+            markerNumber={taskMarkerLabels?.get(marker.frame) ?? index + 1}
             frameRate={frameRate}
             left={MULTITRACK_LEFT_GUTTER + (displayMarker.frame / safeLength) * playableWidth}
             selected={displayMarker.id === selectedTaskMarkerId}

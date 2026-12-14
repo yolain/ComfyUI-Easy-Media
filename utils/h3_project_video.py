@@ -20,6 +20,8 @@ from .h3_project import (
     _project_child_path,
     choose_h3_generation,
     h3_project_directory,
+    h3_project_task_layout,
+    h3_window_layout_matches,
     load_h3_latent,
     save_h3_latent,
 )
@@ -41,6 +43,7 @@ def _active_video_generations(
     segments = manifest.get("segments", {})
     if not isinstance(segments, dict):
         raise ValueError("H3 project manifest segments must be an object")
+    task_layout, has_windows = h3_project_task_layout(manifest)
     start = segment_start_number - 1
     stop = start + segment_count if segment_count > 0 else None
     active = []
@@ -50,10 +53,15 @@ def _active_video_generations(
         index = int(key)
         if index < start or (stop is not None and index >= stop):
             continue
+        if has_windows and index not in task_layout:
+            continue
         generation_key = str(segment.get("active_generation", ""))
         generations = segment.get("generations")
         generation = generations.get(generation_key) if isinstance(generations, dict) else None
-        if generation_key.isdecimal() and isinstance(generation, dict) and generation.get("video"):
+        if (
+            generation_key.isdecimal() and isinstance(generation, dict) and generation.get("video")
+            and h3_window_layout_matches(task_layout.get(index, {}), generation, index)
+        ):
             active.append((index, generation_key, segment, generation))
     if not active:
         raise ValueError("The selected H3 project segment range contains no active videos")
@@ -233,7 +241,7 @@ def save_h3_project_videos(
                 ))
                 generation = {
                     field: source_generation[field]
-                    for field in ("continuity_mode", "task_mode", "sampling_pass", "seed")
+                    for field in ("continuity_mode", "task_mode", "sampling_pass", "seed", "source_task_index", "window_members")
                     if field in source_generation
                 }
                 versions[key] = generation
@@ -274,6 +282,7 @@ def save_h3_project_videos(
                 # The trimmed replacement context cannot resume an old sampling pass.
                 if generation.get("sampling_pass") == "first":
                     generation["sampling_pass"] = "single"
+                    generation.pop("first_pass_full_span", None)
             elif create_generation:
                 for field in ("context_latent", "context_latent_low"):
                     previous_filename = source_generation.get(field)

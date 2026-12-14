@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PreviewArea } from '@/components/widgets/multitrack/PreviewArea'
 import type { SelectedMultiTrackSegment } from '@/lib/multitrack-utils'
+import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 import type { TrackData } from '@/types/multitrack'
 
 vi.mock('@/lib/video-utils', () => ({
@@ -115,6 +116,44 @@ function addActiveTaskTrack(data: TrackData): void {
 }
 
 describe('PreviewArea', () => {
+  it('lets unlocked MiniMax clip FPS follow output or override it down to 1', () => {
+    const { data, selectedSegment } = trackData()
+    const onSelectedSegmentContentChange = vi.fn()
+    const props = {
+      selectedSegment, currentTime: 0, isPlaying: false,
+      node: { widgets: [{ name: 'format', value: 'MiniMax' }] },
+      onGlobalSettingsChange: vi.fn(), onSelectedSegmentContentChange,
+      onSelectedSegmentDurationChange: vi.fn(),
+    }
+    const { rerender } = render(<PreviewArea {...props} data={data} />)
+    fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
+    expect(screen.getByRole('slider', { name: 'Output FPS' })).toBeTruthy()
+    const reference = screen.getByRole('spinbutton', { name: 'Clip FPS' }) as HTMLInputElement
+    expect(reference.value).toBe('24')
+    const interval = screen.getByRole('spinbutton', { name: 'Select every Nth frame' }) as HTMLInputElement
+    expect(interval.value).toBe('1')
+    fireEvent.blur(reference)
+    expect(onSelectedSegmentContentChange).not.toHaveBeenCalled()
+    rerender(<PreviewArea {...props} data={{ ...data, frame_rate: 30 }} />)
+    expect(reference.value).toBe('30')
+    fireEvent.change(reference, { target: { value: '1' } })
+    fireEvent.blur(reference)
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: 1 })
+    fireEvent.change(interval, { target: { value: '3' } })
+    fireEvent.blur(interval)
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_interval: 3 })
+    const segment = { ...selectedSegment.segment, content: { ...selectedSegment.segment.content, reference_fps: 1 } }
+    const overrideProps = { ...props, selectedSegment: { ...selectedSegment, segment } }
+    const track = { ...data.tracks[0], segments: [segment] }
+    rerender(<PreviewArea {...overrideProps} data={{ ...data, frame_rate: 25, tracks: [track] }} />)
+    expect(reference.value).toBe('1')
+    fireEvent.click(screen.getByRole('button', { name: 'Follow output FPS' }))
+    expect(onSelectedSegmentContentChange).toHaveBeenLastCalledWith({ reference_fps: undefined })
+    rerender(<PreviewArea {...overrideProps} data={{ ...data, tracks: [{ ...track, audio_locked: true }] }} />)
+    expect(screen.queryByRole('spinbutton', { name: 'Clip FPS' })).toBeNull()
+    expect(screen.queryByRole('spinbutton', { name: 'Select every Nth frame' })).toBeNull()
+  })
+
   it('routes floating audio lock changes to the selected track', () => {
     const { data, selectedSegment } = trackData()
     data.tracks[0].audio_locked = true
@@ -478,6 +517,41 @@ describe('PreviewArea', () => {
     })
 
     expect(previewFrame.style.aspectRatio).toBe('576 / 1024')
+  })
+
+  it('keeps secondary video previews at source aspect when resolution and selection change', async () => {
+    const { data, selectedSegment } = trackData()
+    const second = {
+      ...selectedSegment.segment,
+      id: 'second-clip',
+      content: { ...selectedSegment.segment.content, file_path: 'clips/portrait.mp4' },
+    }
+    data.tracks.push({ ...data.tracks[0], id: 'second', name: 'Video 2', segments: [second] })
+    const width = { name: 'resolution.width', value: 960 }
+    const props = {
+      data, currentTime: 0, isPlaying: false,
+      node: { widgets: [
+        { name: 'resolution', value: 'width x height (custom)' },
+        { name: 'resolution.resize_method', value: 'crop' },
+        width, { name: 'resolution.height', value: 544 },
+      ] },
+      onGlobalSettingsChange: vi.fn(), onSelectedSegmentContentChange: vi.fn(),
+      onSelectedSegmentDurationChange: vi.fn(),
+    }
+    vi.mocked(loadBrowserVideoMetadata).mockResolvedValueOnce({ width: 720, height: 1280, duration: 2 })
+    const { rerender } = render(<PreviewArea {...props}
+      selectedSegment={{ trackId: 'second', trackType: 'video', segment: second }} />)
+    await act(async () => {})
+    expect(loadBrowserVideoMetadata).toHaveBeenLastCalledWith(expect.stringContaining('portrait.mp4'))
+    const stage = screen.getByTestId('multitrack-video-stage')
+    expect(stage.style.aspectRatio).toBe('720 / 1280')
+    expect(screen.getByTestId('multitrack-video-preview').style.objectFit).toBe('contain')
+    width.value = 1280
+    act(() => { vi.advanceTimersByTime(300) })
+    expect(stage.style.aspectRatio).toBe('720 / 1280')
+    rerender(<PreviewArea {...props} selectedSegment={selectedSegment} />)
+    expect(stage.style.aspectRatio).toBe('1280 / 544')
+    expect(screen.getByTestId('multitrack-video-preview').style.objectFit).toBe('cover')
   })
 
   it('shows the megapixel resolution badge only when no segment is selected', () => {

@@ -4,19 +4,42 @@ export interface BrowserVideoMetadata {
   height: number
 }
 
-export function loadBrowserVideoMetadata(src: string): Promise<BrowserVideoMetadata> {
+export function loadBrowserVideoMetadata(src: string, signal?: AbortSignal): Promise<BrowserVideoMetadata> {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video')
+    function cleanup() {
+      signal?.removeEventListener('abort', abort)
+      video.onloadedmetadata = null
+      video.onerror = null
+      if (signal) {
+        video.removeAttribute('src')
+        video.load()
+      }
+    }
+    function abort() {
+      cleanup()
+      reject(signal?.reason)
+    }
+    if (signal?.aborted) {
+      abort()
+      return
+    }
+    signal?.addEventListener('abort', abort, { once: true })
     video.preload = 'metadata'
     video.muted = true
     video.onloadedmetadata = () => {
-      resolve({
+      const metadata = {
         duration: Number.isFinite(video.duration) ? video.duration : 0,
         width: video.videoWidth,
         height: video.videoHeight,
-      })
+      }
+      cleanup()
+      resolve(metadata)
     }
-    video.onerror = () => reject(new Error(`Unable to load video metadata: ${src}`))
+    video.onerror = () => {
+      cleanup()
+      reject(new Error(`Unable to load video metadata: ${src}`))
+    }
     video.src = src
   })
 }

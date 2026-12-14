@@ -10,6 +10,8 @@ import {
   PROMPT_ENHANCER_MODELS,
 } from '@/lib/prompt-enhancer-account'
 import {
+  installPromptEnhancerApiImport,
+  migratePromptEnhancerInputs,
   readPromptEnhancerAccountSelection,
 } from '@/lib/prompt-enhancer-account-node'
 
@@ -17,6 +19,81 @@ const runningHubResponse = {
   amount: 25.5,
   currency: 'CNY',
 }
+
+it('migrates saved llama.cpp sockets in both enhancers while preserving their link IDs', () => {
+  const enhancer = {
+    type: 'easy multiTrackPromptEnhancer',
+    inputs: [{ name: 'user_prompt', link: 1 }, { name: 'llama_model', link: 2 }],
+  }
+  const project = {
+    type: 'easy multitrackPromptEnhanceToProject',
+    inputs: [{ name: 'tracks_info', link: 3 }, { name: 'llama_model', link: 4 }],
+  }
+  const instruct = { type: 'llama_cpp_instruct_adv', inputs: [{ name: 'llama_model', link: 5 }] }
+  const graph = { nodes: [enhancer, instruct], definitions: { subgraphs: [{ nodes: [project] }] } }
+
+  migratePromptEnhancerInputs(graph)
+  migratePromptEnhancerInputs(graph)
+
+  expect(enhancer.inputs).toEqual([{ name: 'user_prompt', link: 1 }, { name: 'model.llama_model', link: 2 }])
+  expect(project.inputs).toEqual([{ name: 'tracks_info', link: 3 }, { name: 'model.llama_model', link: 4 }])
+  expect(instruct.inputs).toEqual([{ name: 'llama_model', link: 5 }])
+})
+
+it('restores the renamed CLIP option in saved model widgets', () => {
+  const legacyModel = 'Custom CLIP (自定义)'
+  const enhancer = {
+    type: 'easy multiTrackPromptEnhancer',
+    widgets_values: [legacyModel, 1024, 0.4, true],
+    widgets_values_named: { model: legacyModel },
+  }
+  const project = {
+    type: 'easy multitrackPromptEnhanceToProject',
+    widgets_values: { model: legacyModel, 'model.max_length': 512 },
+  }
+  migratePromptEnhancerInputs({ nodes: [enhancer, project] })
+
+  expect(enhancer.widgets_values).toEqual(['custom_clip (local)', 1024, 0.4, true])
+  expect(enhancer.widgets_values_named.model).toBe('custom_clip (local)')
+  expect(project.widgets_values).toEqual({ model: 'custom_clip (local)', 'model.max_length': 512 })
+})
+
+it('updates legacy names before the editor connects API workflow inputs', async () => {
+  const legacyLink = ['loader', 0]
+  const currentLink = ['other-loader', 0]
+  const prompt = {
+    a: {
+      class_type: 'easy multiTrackPromptEnhancer',
+      inputs: { model: PROMPT_ENHANCER_MODELS.local, llama_model: legacyLink },
+    },
+    b: {
+      class_type: 'easy multitrackPromptEnhanceToProject',
+      inputs: { model: 'Custom CLIP (自定义)', 'model.clip': currentLink, llama_model: legacyLink },
+    },
+    c: {
+      class_type: 'easy multitrackPromptEnhanceToProject',
+      inputs: { model: PROMPT_ENHANCER_MODELS.local, 'model.llama_model': currentLink, llama_model: legacyLink },
+    },
+    other: {
+      class_type: 'llama_cpp_instruct_adv',
+      inputs: { llama_model: legacyLink },
+    },
+  }
+  const nativeImport = vi.fn(async (_data: typeof prompt, _name: string, _opts?: object) => {
+    expect(prompt.a.inputs).toEqual({ model: PROMPT_ENHANCER_MODELS.local, 'model.llama_model': legacyLink })
+    expect(prompt.b.inputs).toEqual({ model: PROMPT_ENHANCER_MODELS.customClip, 'model.clip': currentLink })
+    expect(prompt.c.inputs).toEqual({ model: PROMPT_ENHANCER_MODELS.local, 'model.llama_model': currentLink })
+    expect(prompt.other.inputs).toEqual({ llama_model: legacyLink })
+    return 'loaded'
+  })
+  const app = { loadApiJson: nativeImport }
+  installPromptEnhancerApiImport(app)
+
+  const options = { deferWarnings: true }
+  await expect(app.loadApiJson(prompt, 'workflow.json', options)).resolves.toBe('loaded')
+  expect(nativeImport).toHaveBeenCalledWith(prompt, 'workflow.json', options)
+  expect(nativeImport.mock.contexts[0]).toBe(app)
+})
 
 describe('prompt enhancer API account management', () => {
   beforeEach(() => {
@@ -40,7 +117,11 @@ describe('prompt enhancer API account management', () => {
     expect(minimax.apiKeyPageUrl).toBeTruthy()
   })
 
-  it.each([PROMPT_ENHANCER_MODELS.compatibleLocal, PROMPT_ENHANCER_MODELS.strata])('shows %s without cloud account controls or balance requests', (modelName) => {
+  it.each([
+    PROMPT_ENHANCER_MODELS.compatibleLocal,
+    PROMPT_ENHANCER_MODELS.strata,
+    PROMPT_ENHANCER_MODELS.customClip,
+  ])('shows %s without cloud account controls or balance requests', (modelName) => {
     const fetchMock = vi.spyOn(globalThis, 'fetch')
     expect(getPromptEnhancerAccountProvider(modelName).id).toBe('local')
     render(

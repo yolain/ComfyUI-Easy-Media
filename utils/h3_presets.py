@@ -39,8 +39,8 @@ DEFAULT_H3_PRESETS: dict[str, dict[str, dict[str, dict[str, Any]]]] = {
     "light": {
         "single": {
             "is_turbo": {
-                "sampler": "euler",
-                "sigmas": "1.0000, 0.9730, 0.9231, 0.8000, 0.4737, 0.1579, 0.0000"
+                "sampler": "er_sde",
+                "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"
             },
             "non_turbo": {
                 "sampler": "euler",
@@ -49,8 +49,8 @@ DEFAULT_H3_PRESETS: dict[str, dict[str, dict[str, dict[str, Any]]]] = {
         },
         "dual": {
             "is_turbo": {
-                "sampler": "euler",
-                "sigmas": "1.0000, 0.9730, 0.9231, 0.8000, 0.4737, 0.1579, 0.0000",
+                "sampler": "er_sde",
+                "sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0",
                 "sampler_2nd": "sa_solver",
                 "sigmas_2nd": "0.6316, 0.4877, 0.2857, 0.0837, 0.0000",
                 "sigmas_2nd_context": "0.50, 0.30, 0.14, 0.06, 0.0"

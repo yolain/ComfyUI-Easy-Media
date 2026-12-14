@@ -19,7 +19,7 @@ export const MULTITRACK_DEFAULT_TOTAL_LENGTH = 120
 export const MULTITRACK_MIN_DURATION_SECONDS = 5
 export const MULTITRACK_TASK_MODES = ['default', 'ref', 'edit', 'l2v', 'passthrough'] as const
 export const MULTITRACK_DEFAULT_TASK_MODE: MultiTrackTaskMode = 'default'
-export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift'] as const
+export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift', 'context_window'] as const
 export const MULTITRACK_DEFAULT_CONTINUITY_MODE: MultiTrackContinuityMode = 'shot'
 export const MULTITRACK_REF_IMAGE_SIZES = ['match', 'max'] as const
 export const MULTITRACK_DEFAULT_REF_IMAGE_SIZE: MultiTrackRefImageSize = 'match'
@@ -406,6 +406,91 @@ function normalizeContinuityMode(value: unknown): MultiTrackContinuityMode {
     : MULTITRACK_DEFAULT_CONTINUITY_MODE
 }
 
+export function getContextWindowTasks(
+  data: TrackData,
+  continuityModes?: ReadonlyMap<string, MultiTrackContinuityMode>,
+) {
+  const tasks = data.tracks.filter((track) => track.type === 'task').flatMap((track) => track.segments)
+    .sort((a, b) => a.start_frame - b.start_frame)
+  const timelineEnd = data.tracks.reduce((end, track) => (
+    track.segments.reduce((trackEnd, segment) => Math.max(trackEnd, segment.end_frame), end)
+  ), 0) || data.total_length
+  const markerFrames = [...new Set((data.task_markers ?? []).map((marker) => marker.frame))]
+    .filter((frame) => frame > 0 && frame <= timelineEnd).sort((a, b) => a - b)
+  const boundaries = [0, ...markerFrames]
+  if ((boundaries.at(-1) ?? 0) < timelineEnd) boundaries.push(timelineEnd)
+  const entries = markerFrames.length > 0 && tasks.length > 0
+    ? boundaries.slice(1).map((end, index) => {
+        const start = boundaries[index]
+        const overlap = (task: MultiTrackSegment) => Math.max(0,
+          Math.min(end, task.end_frame) - Math.max(start, task.start_frame))
+        const task = tasks.reduce((best, candidate) => overlap(candidate) > overlap(best) ? candidate : best)
+        return { task, start, end }
+      })
+    : tasks.map((task) => ({ task, start: task.start_frame, end: task.end_frame }))
+  const continuityMode = ({ task }: typeof entries[number]) => (
+    continuityModes?.get(task.id) ?? task.content.continuity_mode
+  )
+
+  let segmentNumber = 0
+  let childNumber = 1
+  let windowStart = entries[0]
+  return entries.map((entry, index) => {
+    const previous = entries[index - 1]
+    const earlier = entries[index - 2]
+    const previousChild = earlier != null && continuityMode(previous) === 'context_window'
+    const duration = (item: typeof entry) => item.end - item.start
+    const root = previousChild ? windowStart : previous
+    const windowLength = root ? 5 + Math.max(0, Math.round((duration(root) - 5) / 17)) * 17 : 0
+    const rootMode = root && continuityMode(root)
+    const canJoin = root != null && previous != null && windowLength >= 22
+      && entry.end - root.start > windowLength
+      && entry.task.content.task_mode !== 'passthrough' && previous.task.content.task_mode !== 'passthrough'
+      && (root === entries[0] || (rootMode !== 'context_drift' && rootMode !== 'context_swap'))
+      && (!previousChild || duration(previous) === duration(earlier))
+    const isChild = index > 0 && continuityMode(entry) === 'context_window'
+    if (isChild) childNumber += 1
+    else {
+      segmentNumber += 1
+      childNumber = 1
+      windowStart = entry
+    }
+    return {
+      id: entry.task.id, end: entry.end, segmentNumber, isChild, canJoin,
+      label: isChild ? `${segmentNumber}-${childNumber}` : String(segmentNumber),
+    }
+  })
+}
+
+export function getContextWindowSelectionUpdates(data: TrackData, selected: MultiTrackSegment[]) {
+  if (selected.length < 2) return undefined
+
+  const selectedById = new Map(selected.map((task) => [task.id, task]))
+  const tasks = getContextWindowTasks(data)
+  const start = tasks.findIndex((task) => selectedById.has(task.id))
+  if (start < 0) return undefined
+  const selectedTasks = tasks.filter((task) => selectedById.has(task.id))
+  if (new Set(selectedTasks.map((task) => task.id)).size !== selected.length
+    || !selectedTasks.every((task, index) => task === tasks[start + index])) return undefined
+
+  const rootId = tasks[start].id
+  const rootMode = selectedById.get(rootId)?.content.continuity_mode
+  const modes = new Map<string, MultiTrackContinuityMode>()
+  if (rootMode === 'context_window' || (start > 0 && (rootMode === 'context_drift' || rootMode === 'context_swap'))) {
+    modes.set(rootId, MULTITRACK_DEFAULT_CONTINUITY_MODE)
+  }
+  for (const task of selectedTasks) {
+    if (task.id !== rootId) modes.set(task.id, 'context_window')
+  }
+
+  const planned = getContextWindowTasks(data, modes)
+  const group = planned[start].segmentNumber
+  if (selectedTasks.some((_, index) => planned[start + index].segmentNumber !== group)
+    || planned.some((task) => task.segmentNumber === group && task.isChild && !task.canJoin)) return undefined
+
+  return Array.from(modes, ([segmentId, continuity_mode]) => ({ segmentId, patch: { continuity_mode } }))
+}
+
 function normalizeRefImageSize(value: unknown): MultiTrackRefImageSize {
   return typeof value === 'string' && (MULTITRACK_REF_IMAGE_SIZES as readonly string[]).includes(value)
     ? value as MultiTrackRefImageSize
@@ -421,10 +506,13 @@ export function getInheritedTaskSegmentContent(
     .filter((segment) => segment.start_frame < startFrame)
     .sort((left, right) => right.start_frame - left.start_frame)[0]
   const systemPrompt = previousSegment?.content.system_prompt
+  const previousContinuity = previousSegment?.content.continuity_mode
 
   return {
     task_mode: previousSegment?.content.task_mode ?? fallbackTaskMode,
-    continuity_mode: previousSegment?.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE,
+    continuity_mode: previousContinuity === 'context_window'
+      ? MULTITRACK_DEFAULT_CONTINUITY_MODE
+      : previousContinuity ?? MULTITRACK_DEFAULT_CONTINUITY_MODE,
     ref_image_size: previousSegment?.content.ref_image_size ?? MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
   }
@@ -1054,6 +1142,7 @@ export interface ActivePreviewVideoSegment {
   trackId: string
   segment: MultiTrackSegment
   localTime: number
+  referenceSample?: { fps: number; frame: number; baseFps: number; baseFrame: number; sourceTime: number }
 }
 
 function segmentContainsTime(segment: MultiTrackSegment, time: number): boolean {
@@ -1071,35 +1160,122 @@ function segmentSourceFrame(segment: MultiTrackSegment, currentFrame: number): n
   return Math.max(0, currentFrame - (segment.origin_start_frame ?? segment.start_frame))
 }
 
+export function getReferenceSampleRate(content: MultiTrackSegmentContent, outputFps: number): number | undefined {
+  if (content.reference_fps === undefined && content.reference_interval === undefined) return
+  return content.reference_fps ?? outputFps
+}
+
+function referenceSourceRange(segment: MultiTrackSegment, outputFps: number) {
+  return segment.content.reference_source_range ?? {
+    start: segmentSourceFrame(segment, segment.start_frame) / outputFps,
+    end: segmentSourceFrame(segment, segment.end_frame) / outputFps,
+  }
+}
+
+function referenceCeil(value: number): number {
+  return Math.ceil(value - Number.EPSILON * Math.max(1, Math.abs(value)) * 4)
+}
+
+function referenceVideoTiming(segment: MultiTrackSegment, outputFps: number) {
+  const fps = getReferenceSampleRate(segment.content, outputFps)
+  if (fps === undefined) return
+  const range = referenceSourceRange(segment, outputFps)
+  const stride = segment.content.reference_interval ?? 1
+  const first = referenceCeil(range.start * fps)
+  const count = Math.max(0, Math.ceil((referenceCeil(range.end * fps) - first) / stride))
+  return { fps, stride, range, first, count }
+}
+
+export function getReferenceVideoSample(segment: MultiTrackSegment, currentFrame: number, outputFps: number) {
+  const timing = referenceVideoTiming(segment, outputFps)
+  if (!timing?.count) return
+  const { fps, stride, first, count } = timing
+  const frame = Math.min(count - 1, Math.max(0, Math.floor((currentFrame - segment.start_frame) * fps / outputFps)))
+  const baseFrame = first + frame * stride
+  return { fps, frame, baseFps: fps, baseFrame, sourceTime: baseFrame / fps }
+}
+
+/** Translate a presentation boundary to a source trim boundary. */
+export function getReferenceSourceBoundary(segment: MultiTrackSegment, frame: number, outputFps: number): number {
+  const timing = referenceVideoTiming(segment, outputFps)
+  if (!timing?.count) return referenceSourceRange(segment, outputFps).start
+  const { fps, stride, first, count, range } = timing
+  const index = referenceCeil((frame - segment.start_frame) * fps / outputFps)
+  if (index === 0) return range.start
+  if (index === count) return range.end
+  return Math.max(0, Math.min(segment.content.duration ?? Infinity, (first + index * stride) / fps))
+}
+
+export function reconcileReferenceVideoTiming(data: TrackData, format?: string): TrackData {
+  if (!format) return data
+  let changed = false
+  const tracks = data.tracks.map((track) => {
+    if (track.type !== 'video') return track
+    let cursor = 0
+    let resized = false
+    const segments = track.segments.map((segment) => {
+      const { content } = segment
+      const timing = format === 'MiniMax' && track.audio_locked !== true
+        ? referenceVideoTiming(segment, data.frame_rate)
+        : undefined
+      const sourceRange = timing?.range ?? content.reference_source_range
+      if (sourceRange) {
+        const duration = timing
+          ? timing.count / timing.fps
+          : sourceRange.end - sourceRange.start
+        const end = segment.start_frame + Math.max(1, Math.round(duration * data.frame_rate))
+        const origin = segment.start_frame - Math.round(sourceRange.start * data.frame_rate)
+        if (end !== segment.end_frame || sourceRange !== content.reference_source_range
+          || (segment.origin_start_frame ?? segment.start_frame) !== origin) {
+          resized ||= end !== segment.end_frame
+          changed = true
+          segment = {
+            ...segment,
+            end_frame: end,
+            origin_start_frame: origin,
+            content: { ...content, reference_source_range: sourceRange },
+          }
+        }
+      }
+      if (resized && segment.start_frame < cursor) {
+        changed = true
+        segment = repositionSegment(segment, cursor, cursor + segmentDuration(segment))
+      }
+      cursor = Math.max(cursor, segment.end_frame)
+      return segment
+    })
+    return { ...track, segments }
+  })
+  if (!changed) return data
+  const syncedTracks = syncMatchingTasksToPrimaryVideoTrack(data.tracks, tracks)
+  return { ...data, tracks: syncedTracks, total_length: calculateTotalLength(syncedTracks, data.frame_rate) }
+}
+
 export function getActivePreviewVideoSegment(
   data: TrackData,
   currentTime: number,
   selectedSegmentId: string | null,
+  format?: string,
 ): ActivePreviewVideoSegment | null {
   const currentFrame = getMultiTrackPreviewFrame(data, currentTime)
-  const videoTracks = data.tracks.filter((track) => track.type === 'video')
-  if (selectedSegmentId) {
-    for (const track of videoTracks) {
-      const segment = track.segments.find((item) => item.id === selectedSegmentId)
-      if (!segment || segment.content.media_type !== 'video' || !segmentContainsTime(segment, currentFrame)) continue
-      return {
-        trackId: track.id,
-        segment,
-        localTime: frameToSeconds(segmentSourceFrame(segment, currentFrame), data.frame_rate),
-      }
-    }
-    return null
-  }
-
-  for (const track of videoTracks) {
+  for (const track of data.tracks) {
+    if (track.type !== 'video') continue
     const segment = track.segments.find((item) => (
-      item.content.media_type === 'video' && segmentContainsTime(item, currentFrame)
+      (!selectedSegmentId || selectedSegmentId === item.id)
+      && item.content.media_type === 'video' && segmentContainsTime(item, currentFrame)
     ))
     if (!segment) continue
+    const sourceFrame = segmentSourceFrame(segment, currentFrame)
+    const referenceSample = format === 'MiniMax' && track.audio_locked !== true
+      ? getReferenceVideoSample(segment, currentFrame, data.frame_rate)
+      : undefined
+    if (referenceSample) {
+      return { trackId: track.id, segment, localTime: referenceSample.baseFrame / referenceSample.baseFps, referenceSample }
+    }
     return {
       trackId: track.id,
       segment,
-      localTime: frameToSeconds(segmentSourceFrame(segment, currentFrame), data.frame_rate),
+      localTime: frameToSeconds(sourceFrame, data.frame_rate),
     }
   }
   return null
@@ -1644,6 +1820,19 @@ function normalizeLegacySegment(segment: LegacyMultiTrackSegment): MultiTrackSeg
     volume_db: normalizedVolumeDb(segment.content.volume_db),
   } as MultiTrackSegment['content'] & { audio_locked?: unknown }
   delete content.audio_locked
+  if (content.media_type !== 'video' || typeof content.reference_fps !== 'number'
+    || !Number.isFinite(content.reference_fps) || content.reference_fps < 1) {
+    delete content.reference_fps
+  }
+  if (content.media_type !== 'video' || !Number.isSafeInteger(content.reference_interval)
+    || (content.reference_interval ?? 1) <= 1) {
+    delete content.reference_interval
+  }
+  const range = content.reference_source_range
+  if (content.media_type !== 'video' || !range || !Number.isFinite(range.start)
+    || !Number.isFinite(range.end) || range.start < 0 || range.end <= range.start) {
+    delete content.reference_source_range
+  }
   if (content.media_type === 'audio' || content.media_type === 'video') {
     content.shared_reference = content.shared_reference === true || content.speaker_reference === true
   }

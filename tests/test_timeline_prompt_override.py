@@ -155,6 +155,7 @@ def _load_basic_module(monkeypatch):
     for name in prompt_override.__all__:
         setattr(utils, name, getattr(prompt_override, name))
 
+    monkeypatch.setitem(sys.modules, "nodes", types.ModuleType("nodes"))
     monkeypatch.setitem(sys.modules, "comfy_api", comfy_api)
     monkeypatch.setitem(sys.modules, "comfy_api.latest", latest)
     comfy = types.ModuleType("comfy")

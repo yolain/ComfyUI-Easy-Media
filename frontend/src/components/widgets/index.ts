@@ -9,3 +9,4 @@ export { ProjectVideoCombineWidget } from './ProjectVideoCombineWidget'
 export { SamplingPreviewWidget } from './SamplingPreviewWidget'
 
 export { FaceBeautyWidget } from './FaceBeautyWidget'
+export { StreetViewWidget } from './StreetViewWidget'

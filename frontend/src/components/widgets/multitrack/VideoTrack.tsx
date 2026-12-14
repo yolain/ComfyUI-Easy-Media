@@ -192,6 +192,7 @@ export function VideoTrack({
                 totalLength={totalLength}
                 width={width}
                 ariaLabel={t('multitrack.addVideo')}
+                data-multitrack-guide-target="add-video"
               />
             </PopoverTrigger>
             <PopoverContent className="w-auto p-0" align="center">
@@ -220,6 +221,7 @@ export function VideoTrack({
                 size="icon"
                 className="h-5 w-5 cursor-pointer"
                 aria-label={t('multitrack.addVideo')}
+                data-multitrack-guide-target="add-video"
               >
                 <Plus className="h-2.5 w-2.5" />
               </Button>

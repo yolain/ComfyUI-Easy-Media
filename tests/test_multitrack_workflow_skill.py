@@ -12,7 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SKILL_ROOT = ROOT / "skills" / "easy-media-multitrack-workflow"
 SCRIPTS = SKILL_ROOT / "scripts"
-TEMPLATE = SKILL_ROOT / "assets" / "templates" / "v1.3.0-blank-workflow.json"
+TEMPLATE = SKILL_ROOT / "assets" / "templates" / "v1.4.0-blank-workflow.json"
 
 
 def _load_module(name: str, path: Path):
@@ -98,12 +98,12 @@ def test_loader_replacement_updates_named_widget_values(customize_template_modul
 
     customize_template_module.replace_hybrid_with_unet(
         workflow,
-        node_id=11,
+        node_id=43,
         unet_name="replacement.safetensors",
         weight_dtype="fp8_e4m3fn",
     )
 
-    loader = _node(workflow, 11)
+    loader = _node(workflow, 43)
     assert loader["widgets_values"] == ["replacement.safetensors", "fp8_e4m3fn"]
     assert loader["widgets_values_named"] == {
         "unet_name": "replacement.safetensors",
@@ -117,12 +117,12 @@ def test_attention_replacement_updates_or_removes_named_widget_values(
     pathch_workflow = _template_workflow()
     customize_template_module.replace_attention_backend(
         pathch_workflow,
-        node_id=13,
+        node_id=37,
         backend="pathch-sage",
         sage_attention="sageattn_qk_int8_pv_fp16_cuda",
         allow_compile=True,
     )
-    assert _node(pathch_workflow, 13)["widgets_values_named"] == {
+    assert _node(pathch_workflow, 37)["widgets_values_named"] == {
         "sage_attention": "sageattn_qk_int8_pv_fp16_cuda",
         "allow_compile": True,
     }
@@ -130,12 +130,14 @@ def test_attention_replacement_updates_or_removes_named_widget_values(
     memory_workflow = _template_workflow()
     customize_template_module.replace_attention_backend(
         memory_workflow,
-        node_id=13,
+        node_id=37,
         backend="minimax-memory-efficient",
         sage_attention="auto",
         allow_compile=False,
     )
-    assert "widgets_values_named" not in _node(memory_workflow, 13)
+    assert "widgets_values_named" not in _node(memory_workflow, 37)
+    for workflow in (memory_workflow, pathch_workflow):
+        assert set(_node(workflow, 37)["outputs"][0]["links"]) == {84, 85}
 
 
 def test_locked_audio_must_overlap_every_task_segment(patch_workflow_module):
@@ -296,7 +298,7 @@ def test_rejects_unknown_task_continuity_mode(patch_workflow_module):
 
     with pytest.raises(
         patch_workflow_module.WorkflowError,
-        match="continuity_mode must be 'shot', 'context', 'context_drift', or 'context_swap'",
+        match="continuity_mode must be 'shot', 'context', 'context_drift', 'context_window', or 'context_swap'",
     ):
         patch_workflow_module.validate_track_data(track_data, recalculate=False)
 
@@ -400,11 +402,19 @@ def test_template_metadata_matches_documented_asset():
     assert workflow["version"] == 0.4
     assert len(workflow["nodes"]) == 21
     assert len(workflow["links"]) == 26
-    assert hashlib.sha256(TEMPLATE.read_bytes()).hexdigest() == (
-        "c1faea576b21694efad55c0488aa9bb6a6e99ad09a5634ea086e54b87980becc"
-    )
-    assert [51, 11, 0, 13, 0, "MODEL"] in workflow["links"]
-    assert [56, 13, 0, 26, 0, "MODEL"] in workflow["links"]
+    digest = hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()
+    assert digest == "d037220508f647a8241875691f13119a79c17b588d38134d20d5258a5d51e3f2"
+    for directory in (SKILL_ROOT, SKILL_ROOT.with_suffix(".en")):
+        assert digest in (directory / "references/template-workflow.md").read_text(encoding="utf-8")
+    editor = _node(workflow, 14)
+    assert editor["widgets_values"][2] == 1
+    assert editor["widgets_values"][4] == editor["widgets_values_named"]["track_data"]
+    timeline = json.loads(editor["widgets_values"][4])
+    assert [track["type"] for track in timeline["tracks"]] == ["task", "video"]
+    assert all(not track["segments"] for track in timeline["tracks"])
+    assert _node(workflow, 15)["widgets_values"][12:] == ["false", "auto", ""]
+    assert [82, 43, 0, 37, 0, "MODEL"] in workflow["links"]
+    assert [85, 37, 0, 46, 0, "MODEL"] in workflow["links"]
 
 
 def test_project_start_number_updates_positional_and_named_widgets(
@@ -418,3 +428,138 @@ def test_project_start_number_updates_positional_and_named_widgets(
     project = _node(result, report["project_node_id"])
     assert project["widgets_values"][2] == 2
     assert project["widgets_values_named"]["segment_start_number"] == 2
+
+
+def test_project_dynamic_widgets_round_trip(patch_workflow_module):
+    original = _template_workflow()
+    patch = {
+        "sampling_mode": "selflift", "transition_ratio": 0.45,
+        "enabled_tiling": "true", "tile_count": 4,
+        "ref2va_mode": "custom", "vlm_bf16": False,
+        "control_after_generate": "fixed",
+    }
+    result, _ = patch_workflow_module.apply_plan(original, {"project": patch})
+    node = _node(result, 15)
+    assert node["widgets_values"][7:] == [
+        "selflift", 0.45, 0.6, False, False, 1.4, _node(original, 15)["widgets_values"][11],
+        "true", 4, "custom", True, False, False, "",
+    ]
+    named = node["widgets_values_named"]
+    assert named["control_after_generate"] == "fixed"
+    assert named["sampling_mode.transition_ratio"] == 0.45
+    assert named["enabled_tiling.tile_count"] == 4
+    assert named["ref2va_mode.vlm_bf16"] is False
+    summary = patch_workflow_module.inspect_workflow(result)["projects"][0]
+    assert all(summary[key] == value for key, value in patch.items())
+    updated, _ = patch_workflow_module.apply_plan(result, {"project": {"upscale_by": 1.75}})
+    assert _node(updated, 15)["widgets_values"][12] == 1.75
+    restored, _ = patch_workflow_module.apply_plan(updated, {"project": {
+        "sampling_mode": "single", "enabled_tiling": "false", "ref2va_mode": "auto",
+        "control_after_generate": "randomize", "upscale_by": 1.4,
+    }})
+    assert restored == original
+
+
+def test_legacy_project_patch_preserves_layout_until_extended(patch_workflow_module):
+    workflow = _template_workflow()
+    node = _node(workflow, 15)
+    del node["widgets_values"][12:]
+    del node["widgets_values_named"]
+    result, _ = patch_workflow_module.apply_plan(workflow, {"project": {"sampling_mode": "dual"}})
+    assert len(_node(result, 15)["widgets_values"]) == 12
+    updated, _ = patch_workflow_module.apply_plan(result, {"project": {"ref2va_mode": "native"}})
+    assert _node(updated, 15)["widgets_values"][-2:] == ["false", "native"]
+    assert "widgets_values_named" not in _node(updated, 15)
+
+
+@pytest.mark.parametrize("patch", [
+    {"tile_count": 4}, {"enabled_tiling": "true", "tile_count": 9},
+    {"lowres_scale": 0.5}, {"sampling_mode": "selflift", "transition_ratio": 1},
+    {"ref2va_mode": "native", "enable_codecopsd": True},
+    {"ref2va_mode": "custom", "disable_ref_cache": "false"}, {"ref2va_mode": "unknown"},
+])
+def test_reject_invalid_dynamic_options(patch_workflow_module, patch):
+    with pytest.raises(patch_workflow_module.WorkflowError):
+        patch_workflow_module.apply_plan(_template_workflow(), {"project": patch})
+
+
+EXAMPLES = sorted((ROOT / "example_workflows").glob("*.json"))
+
+
+@pytest.mark.parametrize("path", [TEMPLATE, *EXAMPLES], ids=lambda p: p.stem)
+def test_example_workflow_connections(path):
+    workflow = json.loads(path.read_text(encoding="utf-8"))
+    if path != TEMPLATE:
+        assert path.with_suffix(".jpg").is_file()
+    links = {link[0]: link for link in workflow["links"]}
+    assert len(links) == len(workflow["links"])
+    for link_id, source, out_slot, target, in_slot, _ in links.values():
+        assert link_id in _node(workflow, source)["outputs"][out_slot]["links"]
+        assert _node(workflow, target)["inputs"][in_slot]["link"] == link_id
+    for node in workflow["nodes"]:
+        for index, output in enumerate(node.get("outputs", [])):
+            for link_id in output.get("links") or []:
+                assert links[link_id][1:3] == [node["id"], index]
+        for index, item in enumerate(node.get("inputs", [])):
+            if item.get("link") is not None:
+                assert links[item["link"]][3:5] == [node["id"], index]
+
+
+@pytest.mark.parametrize("path", [p for p in EXAMPLES if "H3" in p.stem], ids=lambda p: p.stem)
+def test_h3_examples_support_editor_patches(patch_workflow_module, path):
+    workflow = json.loads(path.read_text(encoding="utf-8"))
+    for node in workflow["nodes"]:
+        if node["type"] == "easy minimaxH3ToVideo":
+            assert node["widgets_values_named"]["ref2va_mode"] == node["widgets_values"][-1] == "auto"
+        if node["type"] == "easy multitrackProject":
+            assert node["widgets_values_named"]["upscale_by"] == node["widgets_values"][10] == 1.4
+            assert node["widgets_values_named"]["ref2va_mode"] == node["widgets_values"][13] == "auto"
+        if node["type"] == "easy multiTrackTaskOutput":
+            assert [item["name"] for item in node["outputs"][-2:]] == ["LOCKED_AUDIO", "mods"]
+            for item in node["inputs"]:
+                if item.get("link") is not None and item["name"] == "task_index":
+                    assert next(link[-1] for link in workflow["links"] if link[0] == item["link"]) == "INT"
+    result, report = patch_workflow_module.apply_plan(workflow, {"editor": {
+        "resolution": {"resolution": "width x height (custom)", "width": 32, "height": 32},
+    }})
+    assert report["changed_node_ids"] == [report["editor_node_id"]]
+    assert result["links"] == workflow["links"]
+    if report["project_node_id"] is None:
+        with pytest.raises(patch_workflow_module.WorkflowError):
+            patch_workflow_module.apply_plan(workflow, {"project": {"sampling_mode": "dual"}})
+
+
+def test_project_preview_survives_dynamic_widget_changes(patch_workflow_module):
+    source = _template_workflow()
+    project = _node(source, 15)
+    assert project["widgets_values_named"]["easy-media-sampling-preview"] == ""
+    changed, _ = patch_workflow_module.apply_plan(source, {"project": {"ref2va_mode": "custom"}})
+    assert _node(changed, 15)["widgets_values"][-5:] == ["custom", True, True, False, ""]
+    assert patch_workflow_module.inspect_workflow(changed)["projects"][0]["ref2va_mode"] == "custom"
+    restored, _ = patch_workflow_module.apply_plan(changed, {"project": {"ref2va_mode": "auto"}})
+    assert restored == source
+
+
+@pytest.mark.parametrize("path", [
+    p for p in EXAMPLES if "H3" in p.stem and "Easy_Project" not in p.stem
+], ids=lambda p: p.stem)
+def test_h3_prompt_enhancement_uses_direct_enable_input(path):
+    workflow = json.loads(path.read_text(encoding="utf-8"))
+    nodes = workflow["nodes"]
+    links = {link[0]: link for link in workflow["links"]}
+    enhancer = next(n for n in nodes if n["type"] == "easy multiTrackPromptEnhancer")
+    inputs = {port["name"]: port["link"] for port in enhancer["inputs"]}
+    toggle = _node(workflow, links[inputs["enabled"]][1])
+    assert toggle["type"] == "PrimitiveBoolean"
+    assert toggle["widgets_values"] == [False]
+    clip = _node(workflow, links[inputs["model.clip"]][1])
+    assert clip["type"] == "CLIPLoader"
+    assert clip["widgets_values"][0] == "qwen3.5-9b-w4a8.safetensors"
+    assert enhancer["widgets_values_named"]["model"] == "custom_clip (local)"
+    prompt_link, = enhancer["outputs"][0]["links"]
+    assert _node(workflow, links[prompt_link][3])["type"] == "PreviewAny"
+    assert not any(n["type"] == "MiniMaxH3HybridLoader" for n in nodes)
+    assert any(
+        n["type"] == "UNETLoader" and "b25-49" in n["widgets_values"][0]
+        for n in nodes
+    )

@@ -103,6 +103,41 @@ describe('VideoPreview', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/easy-media/video/source-fps')
   })
 
+  it('keeps the timeline clock during reference playback and requests the selected base frame', async () => {
+    const fetchMock = vi.fn((url: string, _options?: RequestInit) => Promise.resolve(url.endsWith('/source-fps')
+      ? { ok: true, json: async () => ({ fps: 24 }) }
+      : { ok: true, blob: async () => new Blob(['reference frame'], { type: 'image/jpeg' }) }))
+    vi.stubGlobal('fetch', fetchMock)
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:reference') })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() })
+
+    const preview = (frame: number, baseFrame: number) => (
+      <VideoPreview
+        frameRate={24}
+        activeVideo={{
+          ...activeVideo(baseFrame / 4),
+          referenceSample: { fps: 4, frame, baseFps: 4, baseFrame, sourceTime: baseFrame / 4 },
+        }}
+        resolution={resolution}
+        isPlaying
+        muted
+        volume={1}
+      />
+    )
+    const { rerender } = render(preview(1, 5))
+
+    expect((screen.getByTestId('multitrack-video-preview') as HTMLVideoElement).currentTime).toBe(1.25)
+    expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.getByTestId('multitrack-timeline-frame').getAttribute('src')).toBe('blob:reference'))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      fps: 4, frame: 1, reference_base_fps: 4, reference_base_frame: 5,
+    })
+
+    rerender(preview(2, 7))
+    expect(screen.queryByTestId('multitrack-timeline-frame')).toBeNull()
+    expect((screen.getByTestId('multitrack-video-preview') as HTMLVideoElement).currentTime).toBe(1.75)
+  })
+
   it('uses the native video for URL sources without probing or requesting a frame', () => {
     const urlVideo = activeVideo(8.5)
     urlVideo.segment.content = {

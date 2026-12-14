@@ -2,6 +2,7 @@ import importlib.util
 from importlib import import_module
 from io import BytesIO
 import json
+import math
 import os
 import sys
 import types
@@ -417,6 +418,9 @@ class _MiniMaxH3Model:
 
 
 def _load_minimax_node(monkeypatch):
+    # Collection of multi-track tests can leave a partial prompt builder stub.
+    monkeypatch.delitem(sys.modules, "easy_media.utils.prompt_builder", raising=False)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", None)
     io = types.SimpleNamespace(
         Audio=_PortType,
         AnyType=_PortType,
@@ -428,7 +432,9 @@ def _load_minimax_node(monkeypatch):
         Conditioning=_PortType,
         ControlAfterGenerate=types.SimpleNamespace(fixed="fixed"),
         DynamicCombo=_DynamicCombo,
-        Hidden=types.SimpleNamespace(prompt="PROMPT", unique_id="UNIQUE_ID"),
+        Hidden=types.SimpleNamespace(
+            prompt="PROMPT", unique_id="UNIQUE_ID", execution_list="EXECUTION_LIST",
+        ),
         Custom=lambda **kwargs: _PortType,
         Float=_PortType,
         Guider=_PortType,
@@ -538,7 +544,7 @@ def _load_minimax_node(monkeypatch):
 
     basic_module.prepare_multitrack_project_media = prepare_multitrack_project_media
     basic_module.crop_multitrack_project_media = (
-        lambda shared_audio, shared_video, locked_audio, *_args: (
+        lambda shared_audio, shared_video, locked_audio, *_args, **_kwargs: (
             shared_audio,
             shared_video,
             locked_audio,
@@ -648,12 +654,13 @@ def _load_minimax_node(monkeypatch):
         lambda info: basic_module.prepare_multitrack_project_media(info)
     )
     h3_project_module.crop_multitrack_project_media = (
-        lambda shared_audio, shared_video, locked_audio, *args: (
+        lambda shared_audio, shared_video, locked_audio, *args, **kwargs: (
             basic_module.crop_multitrack_project_media(
                 shared_audio,
                 shared_video,
                 locked_audio,
                 *args,
+                **kwargs,
             )
         )
     )
@@ -807,6 +814,141 @@ def _graph_node(output, class_type):
     return next(
         node for node in output.expand.values() if node["class_type"] == class_type
     )
+
+
+@pytest.mark.parametrize(("length", "steps", "settings", "overlap", "sequential"), [
+    (90, 6, {}, 39, 4),
+    (141, 10, {}, 39, 7),
+    (90, 9, {"continuation_percent": 0, "context_overlap": 5}, 5, 0),
+    (90, 9, {"continuation_percent": 50, "context_overlap": 22}, 22, 5),
+])
+def test_h3_project_context_windows_use_the_effective_sigma_schedule(
+    monkeypatch, length, steps, settings, overlap, sequential,
+):
+    module = _load_minimax_node(monkeypatch)
+    model = _MiniMaxH3Model()
+    result = module._project_module.EasyH3ProjectContextWindows.execute(
+        model, torch.linspace(1, 0, steps + 1), length, **settings,
+    )
+    assert _graph_node(result, "MiniMaxH3ContextWindows")["inputs"] == {
+        "model": model, "context_length": length, "context_overlap": overlap,
+        "fuse_method": "pyramid", "freenoise": False, "split_conds_to_windows": True,
+        "sequential_steps": sequential, "carry_frames": 5,
+    }
+
+
+def _with_context_windows(inputs, durations, modes):
+    segments = inputs["tracks_info"][0]["tracks"][0]["segments"]
+    root = segments[0]
+    start = 0
+    updated = []
+    for index, (duration, mode) in enumerate(zip(durations, modes)):
+        updated.append({
+            **root, "id": f"task-{index}", "start_frame": start, "end_frame": start + duration,
+            "content": {**root["content"], "continuity_mode": mode, "user_prompt": f"Prompt {index + 1}"},
+        })
+        start += duration
+    segments[:] = updated
+    return inputs
+
+
+def test_h3_project_context_window_groups_use_one_batch_and_both_passes(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules["nodes"].NODE_CLASS_MAPPINGS, "MiniMaxH3ContextWindows", object())
+    inputs = _with_context_windows(
+        _h3_project_inputs(
+            model_loader=[["loader", 0]], sampling_mode=_h3_sampling_mode("dual"), segment_count=[1], upscale_by=[1.0],
+        ),
+        [124, 124, 124, 124], ["shot", "context_window", "context_window", "shot"],
+    )
+    segments = inputs["tracks_info"][0]["tracks"][0]["segments"]
+    segments[0]["content"].update(context_window_continuation=0, context_window_overlap=22)
+    segments[1]["content"].update(context_window_continuation=100, context_window_overlap=5)
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    nodes = list(result.expand.values())
+    patches = [node["inputs"] for node in nodes if node["class_type"] == "easy h3ProjectContextWindows"]
+    assert len(patches) == 2
+    assert {patch["context_length"] for patch in patches} == {124}
+    assert {patch["sigmas"][1] for patch in patches} == {10, 12}
+    assert {patch["continuation_percent"] for patch in patches} == {0}
+    assert {patch["context_overlap"] for patch in patches} == {22}
+    assert [node["inputs"]["task_index"] for node in nodes if node["class_type"] == "easy multiTrackTaskOutput"] == [0, 1, 2]
+    assert len([node for node in nodes if node["class_type"] == "ConditioningCombine"]) == 4
+    assert len([node for node in nodes if node["class_type"] in {"SamplerCustomAdvanced", "easy h3SamplingPreviewSampler"}]) == 2
+    assert _graph_node(result, "EmptyMiniMaxH3LatentAV")["inputs"]["length"] >= 372
+    artifact = _graph_node(result, "easy h3ProjectArtifact")["inputs"]
+    assert artifact["segment_index"] == 0
+    assert artifact["continuity_mode"] == "context_window"
+    assert len([node for node in nodes if node["class_type"] == "easy h3ProjectArtifact"]) == 1
+
+
+def test_h3_project_context_window_rejects_mismatched_predecessor_lengths(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _with_context_windows(_h3_project_inputs(), [124, 141, 124], ["shot", "context_window", "context_window"])
+    with pytest.raises(ValueError, match="segment 1.*same duration and frame count"):
+        module.EasyMultiTrackProject.execute(**inputs)
+
+
+def test_h3_project_context_window_split_requires_restarting_the_saved_root(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _with_context_windows(
+        _h3_project_inputs(project_name=["windows"], segment_start_number=[2], segment_count=[1]),
+        [124, 124, 124], ["shot", "context_window", "shot"],
+    )
+    info = inputs["tracks_info"][0]
+    project = module._project_module
+    saved_layout = project.compact_h3_task_segments(info)
+    path = project.initialize_h3_project("windows", info, tmp_path) / "project.json"
+    manifest = json.loads(path.read_text())
+    manifest["segments"]["0"] = {"active_generation": 0, "generations": {"0": saved_layout[0]}}
+    path.write_text(json.dumps(manifest))
+    info["tracks"][0]["segments"][1]["content"]["continuity_mode"] = "shot"
+    with pytest.raises(ValueError, match="Generate from segment 1 again"):
+        module.EasyMultiTrackProject.execute(**inputs)
+    assert json.loads(path.read_text()) == manifest
+
+    inputs["segment_start_number"] = [1]
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    assert _graph_node(result, "easy h3ProjectArtifact")["inputs"]["segment_index"] == 0
+
+
+@pytest.mark.parametrize(("generated_channels", "locked_channels"), [(1, 2), (2, 6), (6, 2)])
+def test_h3_window_audio_lock_overlays_only_the_locked_members(monkeypatch, generated_channels, locked_channels):
+    module = _load_minimax_node(monkeypatch)
+    generated = {"waveform": torch.full((1, generated_channels, 48), 0.5), "sample_rate": 24}
+    locked = {
+        "waveform": torch.ones(1, locked_channels, 48), "sample_rate": 24,
+        "_h3_lock_ranges": [(24, 48)], "_h3_lock_fps": 24,
+    }
+    output = module.EasyH3LockedAudioSelect.execute(generated, locked).values[0]["waveform"]
+    channels = max(generated_channels, locked_channels)
+    assert output.shape == (1, channels, 48)
+    left_channels = channels if generated_channels == 1 else generated_channels
+    torch.testing.assert_close(output[:, :left_channels, :24], torch.full((1, left_channels, 24), 0.5))
+    torch.testing.assert_close(output[:, left_channels:, :24], torch.zeros(1, channels - left_channels, 24))
+    torch.testing.assert_close(output[:, :locked_channels, 24:], torch.ones(1, locked_channels, 24))
+    torch.testing.assert_close(output[:, locked_channels:, 24:], torch.zeros(1, channels - locked_channels, 24))
+
+
+def test_h3_window_audio_uses_the_selected_lock_source_at_each_timeline_offset(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    multitrack = sys.modules["easy_media.utils.multitrack"]
+    monkeypatch.setattr(multitrack, "audio_volume_db", lambda _: 0.0)
+    monkeypatch.setattr(multitrack, "audio_db_to_gain", lambda _: 1.0)
+    waveform = torch.arange(120, dtype=torch.float32).reshape(1, 1, -1)
+    task_info = {"_h3_window_audio_sources": {
+        "audio": {"waveform": waveform.expand(-1, 2, -1), "sample_rate": 24},
+        "video": {"waveform": -waveform.expand(-1, 6, -1), "sample_rate": 24},
+    }}
+    locked = module._project_module.crop_h3_window_locked_audio(
+        task_info, 24, 72, 24, [(0, 24, "audio"), (48, 72, "video")],
+    )
+    assert locked["_h3_lock_ranges"] == [(0, 24), (48, 72)]
+    samples = locked["waveform"]
+    torch.testing.assert_close(samples[:, :2, :24], waveform[..., 24:48].expand(-1, 2, -1))
+    torch.testing.assert_close(samples[:, 2:, :24], torch.zeros(1, 4, 24))
+    torch.testing.assert_close(samples[..., 24:48], torch.zeros(1, 6, 24))
+    torch.testing.assert_close(samples[..., 48:], -waveform[..., 72:96].expand(-1, 6, -1))
 
 
 def test_module_loads_without_native_minimax_nodes(monkeypatch):
@@ -1092,6 +1234,17 @@ def test_h3_conditioning_cache_round_trips_and_skips_lazy_inputs(
         clip=clip,
         vae=vae,
         audio_vae=audio_vae,
+    ) == ["conditioning", "latent"]
+    assert module.EasyH3ConditioningCache.check_lazy_status(
+        project_name="demo",
+        segment_index=0,
+        tracks_info=hit_status,
+        task_output_ready="prompt",
+        model=model,
+        clip=clip,
+        vae=vae,
+        audio_vae=audio_vae,
+        generation_frames=141,
     ) == ["conditioning", "latent"]
     assert len(load_calls) == 1
 
@@ -1622,6 +1775,7 @@ def test_schema_exposes_list_media_inputs_without_image_position(monkeypatch):
         "length",
         "locked_video_timing_frames",
         "ref_image_size",
+        "ref2va_mode",
     ]
     assert inputs["audio_vae"].kwargs["optional"] is True
     assert inputs["mode"].kwargs["options"] == [
@@ -1665,6 +1819,7 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
         "upscale_by",
         "upscale_model",
         "enabled_tiling",
+        "ref2va_mode",
     ]
     for name in (
         "sampler",
@@ -1688,6 +1843,11 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
     ]
     assert json.loads(json.dumps(sampling_plan_options)) == sampling_plan_options
     assert inputs["sampling_plan"].kwargs["default"] == "light"
+    modes = inputs["ref2va_mode"].kwargs["options"]
+    assert [mode for mode, _ in modes] == ["auto", "native", "custom"]
+    assert {child.name: child.kwargs["default"] for child in modes[2][1]} == {
+        "enable_codecopsd": True, "vlm_bf16": True, "disable_ref_cache": False,
+    }
     sampling_mode_options = inputs["sampling_mode"].kwargs["options"]
     assert [name for name, _ in sampling_mode_options] == [
         "single",
@@ -1711,7 +1871,7 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
         assert inputs[name].kwargs["lazy"] is True
     assert inputs["1st_pass_only"].kwargs["default"] is False
     assert inputs["disable_2nd_noise"].kwargs["default"] is False
-    assert inputs["upscale_by"].kwargs["default"] == 1.250
+    assert inputs["upscale_by"].kwargs["default"] == 1.4
     assert inputs["upscale_by"].kwargs["step"] == 0.001
     assert inputs["upscale_by"].kwargs["round"] == 0.001
     assert inputs["upscale_by"].kwargs["extra_dict"] == {"precision": 3}
@@ -1867,6 +2027,38 @@ def test_h3_project_static_prepare_exposes_media_cache_boundary(monkeypatch):
 
     assert static_schema.node_id == "easy h3ProjectStaticPrepare"
     assert static_schema.enable_expand is True
+
+
+@pytest.mark.parametrize("sampling_plan", ["custom", "medium", "legacy"])
+def test_h3_project_static_prepare_falls_back_to_second_pass_sigmas(
+    monkeypatch, sampling_plan,
+):
+    module = _load_minimax_node(monkeypatch)
+    project_module = module._project_module
+    loader = _h3_project_inputs()["model_loader"][0]
+    custom_sampling = {}
+    if sampling_plan == "legacy":
+        presets = project_module.load_h3_presets()
+        legacy = presets["medium"]
+        for variant in legacy["dual"].values():
+            variant.pop("sigmas_2nd_context")
+        monkeypatch.setattr(project_module, "load_h3_presets", lambda: {"legacy": legacy})
+    else:
+        custom_sampling.update(sampler_2nd=["sampler", 0], sigmas_2nd=["sigmas", 0])
+        if sampling_plan == "custom":
+            custom_sampling.update(sampler=["first_sampler", 0], sigmas=["first_sigmas", 0])
+
+    result = project_module.EasyH3ProjectStaticPrepare.execute(
+        model_loader=loader,
+        sampling_mode="dual",
+        sampling_plan=sampling_plan,
+        run_second_pass=True,
+        has_context_second_pass=True,
+        **custom_sampling,
+    )
+
+    assert result.values[12] is not None
+    assert result.values[13] == result.values[12]
 
 
 def test_multitrack_h3_project_keeps_model_and_media_as_prepare_links(monkeypatch):
@@ -2087,6 +2279,14 @@ def test_project_memory_boundaries_follow_artifact_saves(monkeypatch, sampling_m
     assert boundaries[0]["class_type"] == "easy h3ProjectArtifact"
     assert "video_path" in boundaries[0]["inputs"]
     assert "context_latent" in boundaries[0]["inputs"]
+    checkpoints = [node for node in tagged if node["class_type"] == "easy h3FirstPassCheckpoint"]
+    if sampling_mode == "dual" and not first_only:
+        checkpoint, = checkpoints
+        sample, socket = checkpoint["inputs"]["latent"]
+        assert result.expand[sample]["class_type"] == "SamplerCustomAdvanced"
+        assert socket == 1
+    else:
+        assert not checkpoints
     assert all(
         "easy_media_segment" not in node.get("_meta", {})
         for node in result.expand.values()
@@ -2099,6 +2299,125 @@ def test_project_memory_boundaries_follow_artifact_saves(monkeypatch, sampling_m
     )
     conditioning = _graph_node(result, "easy minimaxH3ToVideo")
     assert conditioning["_meta"]["easy_media_segment"] == 0
+
+
+def test_dual_context_retry_keeps_first_pass_inputs_when_upscale_changes(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(module._project_module, "has_h3_context_latent", lambda *args, **kwargs: True)
+    inputs = _h3_project_inputs(model_loader=[["loader", 0]], segment_start_number=[2], segment_count=[1])
+    inputs["tracks_info"][0]["tracks"][0]["segments"].append({
+        "start_frame": 120,
+        "end_frame": 240,
+        "content": {"task_mode": "l2v", "continuity_mode": "context"},
+    })
+
+    def expand(scale, upscaler):
+        module.GraphBuilder.set_default_prefix("project", 0, 0)
+        return module.EasyMultiTrackProject.execute(
+            **inputs, sampling_mode=_h3_sampling_mode(
+                "dual", upscale_by=[scale], upscale_model=[upscaler],
+            ),
+        ).expand
+
+    def branch(graph, output):
+        pending = [output]
+        nodes = {}
+        while pending:
+            node_id = pending.pop()
+            if node_id in graph and node_id not in nodes:
+                node = graph[node_id]
+                nodes[node_id] = node["inputs"]
+                pending.extend(
+                    value[0] for value in node["inputs"].values()
+                    if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                )
+        return nodes
+
+    before = expand(1.0, "None")
+    after = expand(1.5, "h3.safetensors")
+    first_pass = next(node_id for node_id in before if node_id.endswith("first_pass_checkpoint_1"))
+    second_pass = next(node_id for node_id in before if node_id.endswith("second_pass_sample_1"))
+    assert branch(before, first_pass) == branch(after, first_pass)
+    assert branch(before, second_pass) != branch(after, second_pass)
+    cue = next(node_id for node_id in after if node_id.endswith("context_prompt_1"))
+    for suffix, key in (
+        (".conditioning_1", "prompt"),
+        (".second_pass_conditioning_1", "prompt"),
+        (".conditioning_cache_1", "task_output_ready"),
+    ):
+        node = next(node for node_id, node in after.items() if node_id.endswith(suffix))
+        assert node["inputs"][key] == [cue, 0]
+
+
+@pytest.mark.parametrize(("video_steps", "expected"), [(7, "01:00.817"), (2, "01:00.108")])
+def test_h3_context_prompt_offsets_shot_headers_using_the_actual_prefix(monkeypatch, video_steps, expected):
+    module = _load_minimax_node(monkeypatch)
+    prompt = (
+        "[Shot 1] Hold the incoming frame. Use <Video 1> at 00:02.000. "
+        "[Shot 2] At 00:59.900, the speaker says <d>[Shot 3] At 00:01.000</d>."
+    )
+    result = module._project_module.EasyH3ContextPrompt.execute(
+        prompt, _h3_context_latent(video_steps=video_steps), 22,
+    )
+    assert result.values == (prompt.replace("00:59.900", expected),)
+
+
+def test_h3_context_prompt_offsets_chinese_shots_and_dialogue_ranges(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    prompt = (
+        "[Shot 1] 反打特寫。參考 <Video 1> 的 00:05.000。\n"
+        "[Shot 2] 在 00:01.000 至 00:01.500 期間說：<d>好。</d>\n"
+        "在 00:00.600 至 00:02.300 期間說：<d>[Chinese] 是她。</d>\n"
+        "[Shot 7] 在 00:07.500 時切到兩人擁抱。\n"
+        "在 00:08.300 至 00:10.900 期間說：<d>[Chinese] 熏，我想起来了。</d>"
+        "整句對白必須在 00:11.000 之前結束。"
+    )
+    result = module._project_module.EasyH3ContextPrompt.execute(prompt, _h3_context_latent(), 22)
+    expected = (
+        "[Shot 1] 反打特寫。參考 <Video 1> 的 00:05.000。\n"
+        "[Shot 2] 在 00:01.917 至 00:02.417 期間說：<d>好。</d>\n"
+        "在 00:01.517 至 00:03.217 期間說：<d>[Chinese] 是她。</d>\n"
+        "[Shot 7] 在 00:08.417 時切到兩人擁抱。\n"
+        "在 00:09.217 至 00:11.817 期間說：<d>[Chinese] 熏，我想起来了。</d>"
+        "整句對白必須在 00:11.917 之前結束。"
+    )
+    assert result.values == (expected,)
+
+
+def test_dual_first_pass_disk_checkpoint_is_lazy_and_replaces_previous_sample(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    project = module._project_module
+    checkpoint = project.EasyH3FirstPassCheckpoint
+    monkeypatch.setattr(module.folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    execution = types.SimpleNamespace()
+    checkpoint.hidden = types.SimpleNamespace(execution_list=execution, unique_id="sample0")
+    monkeypatch.setattr(project, "h3_first_pass_cache_key", lambda _, node_id: node_id)
+
+    sample = _h3_context_latent()
+    sample["noise_mask"] = _NestedTensor(tuple(
+        torch.ones_like(stream[:, :1]) for stream in sample["samples"].unbind()
+    ))
+    sample.update(batch_index=[0], downscale_ratio_spacial=16)
+    assert checkpoint.check_lazy_status() == ["latent"]
+    assert checkpoint.execute(sample).values[0] is sample
+    assert not vars(execution)
+
+    assert checkpoint.check_lazy_status() == []
+    restored, = checkpoint.execute().values
+    assert restored["batch_index"] == [0]
+    assert restored["downscale_ratio_spacial"] == 16
+    for name in ("samples", "noise_mask"):
+        assert all(torch.equal(actual, original) for actual, original in zip(
+            restored[name].unbind(), sample[name].unbind(), strict=True,
+        ))
+    assert not vars(execution)
+
+    checkpoint.hidden.unique_id = "sample1"
+    assert checkpoint.check_lazy_status() == ["latent"]
+    checkpoint.execute(sample)
+    assert len(list(tmp_path.rglob("*.safetensors"))) == 1
+    checkpoint.hidden.unique_id = "sample0"
+    assert checkpoint.check_lazy_status() == ["latent"]
 
 
 def test_multitrack_h3_project_prepends_shared_media_before_h3_conditioning(
@@ -2549,6 +2868,8 @@ def test_h3_project_artifact_schema(monkeypatch):
         "seed",
         "previous",
         "audio",
+        "geiru_drop",
+        "geiru_context_frames",
     ]
     assert artifact_inputs["context_latent_low"].kwargs["optional"] is True
     assert artifact_inputs["seed"].kwargs["optional"] is True
@@ -2635,6 +2956,7 @@ def test_easy_h3_hard_and_hires_context_schemas_and_wrappers(monkeypatch):
     hard_inputs = {port.name: port for port in hard_schema.inputs}
     assert hard_schema.node_id == "easy MiniMaxH3MotionContextHard"
     assert hard_inputs["context_length"].kwargs["default"] == "22"
+    assert hard_inputs["masked_hold"].kwargs["default"] is False
     assert "audio_context_length" not in hard_inputs
     assert [output.name for output in hard_schema.outputs] == [
         "conditioning",
@@ -2665,6 +2987,15 @@ def test_easy_h3_hard_and_hires_context_schemas_and_wrappers(monkeypatch):
             "anchor_length": "5",
         }
     ]
+    monkeypatch.setattr(
+        module,
+        "apply_masked_motion_context",
+        lambda **_kwargs: ("masked-conditioning", 22, "masked-latent"),
+    )
+    masked_output = module.EasyMiniMaxH3MotionContextHard.execute(
+        "conditioning", "vae", {"samples": "target"}, {"samples": "context"}, masked_hold=True
+    )
+    assert masked_output.values == ("masked-conditioning", 22, "masked-latent")
 
     hires_schema = module.EasyMiniMaxH3HiResContinuity.define_schema()
     assert hires_schema.node_id == "easy MiniMaxH3HiResContinuity"
@@ -2712,6 +3043,8 @@ def test_easy_h3_hard_and_hires_context_have_chinese_localization():
         "video_transition_steps",
         "audio_transition_steps",
         "video_anchor_only",
+        "masked_hold",
+        "geiru_drop",
     }
     assert "easy MiniMaxH3HiResContinuity" in node_defs
     assert "easy MiniMaxH3MotionContextAnchor" not in node_defs
@@ -2738,6 +3071,7 @@ def test_multitrack_h3_project_has_matching_chinese_localization():
         "lowres_scale",
         "enabled_tiling",
         "tile_count",
+        "ref2va_mode", "enable_codecopsd", "vlm_bf16", "disable_ref_cache",
         "model_loader_2nd",
         "1st_pass_only",
         "disable_2nd_noise",
@@ -3105,7 +3439,7 @@ def test_multitrack_h3_fast_dual_non_turbo_uses_preset_sigmas_and_pixel_upscale(
         768,
     )
     assert resize["inputs"]["upscale_method"] == "nvidia_rtx_vsr"
-    assert (resize["inputs"]["width"], resize["inputs"]["height"]) == (1664, 960)
+    assert (resize["inputs"]["width"], resize["inputs"]["height"]) == (1888, 1088)
     separate_id = next(
         node_id for node_id, node in result.expand.items() if node is separate
     )
@@ -3620,7 +3954,10 @@ def test_selflift_sampler_keeps_audio_only_mask_on_selflift(monkeypatch):
 @pytest.mark.parametrize("upscale_model", ["None", "h3_upscale.safetensors"])
 @pytest.mark.parametrize(
     ("upscale_by", "expected_size"),
-    [(None, (1664, 960)), ([1.0], (1344, 768)), ([1.234], (1664, 960)), (2.0, (2688, 1536))],
+    [
+        (None, (1888, 1088)), ([1.0], (1344, 768)), ([1.234], (1664, 960)),
+        ([1.25], (1664, 960)), (2.0, (2688, 1536)),
+    ],
 )
 def test_multitrack_project_uses_flat_upscale_by(
     monkeypatch, tmp_path, upscale_model, upscale_by, expected_size
@@ -3784,8 +4121,8 @@ def test_multitrack_h3_medium_dual_uses_selected_latent_upscale_model(
         upscale["inputs"]["mode.width"],
         upscale["inputs"]["mode.height"],
     ) == (
-        1664,
-        960,
+        1888,
+        1088,
     )
     separate_id = next(
         node_id for node_id, node in result.expand.items() if node is separate
@@ -4090,7 +4427,8 @@ def test_multitrack_h3_first_pass_preview_only_builds_first_selected_task(monkey
         if node["class_type"] == "SamplerCustomAdvanced"
     )
     assert artifact["inputs"]["context_latent"] == [first_pass_sample_id, 1]
-    assert artifact["inputs"]["context_latent_low"] == [first_pass_sample_id, 1]
+    low_context = artifact["inputs"]["context_latent_low"]
+    assert result.expand[low_context[0]]["class_type"] == "easy h3MotionContextLatentTrim"
 
 
 def test_multitrack_h3_dual_resumes_saved_first_pass_checkpoint(
@@ -4151,6 +4489,7 @@ def test_multitrack_h3_dual_resumes_saved_first_pass_checkpoint(
     assert checkpoint_load["inputs"] == {
         "project_name": "demo",
         "segment_index": 0,
+        "resolution": "checkpoint",
     }
     artifact = next(
         node for node in nodes if node["class_type"] == "easy h3ProjectArtifact"
@@ -4160,6 +4499,198 @@ def test_multitrack_h3_dual_resumes_saved_first_pass_checkpoint(
         (project_dir / "project.json").read_text(encoding="utf-8")
     )
     assert "0" in retained_manifest["segments"]
+
+
+@pytest.mark.parametrize(
+    ("sampling_mode", "fps", "expected"),
+    [
+        ("single", 24, True),
+        ("dual", 24, True),
+        ("single", 30, False),
+        ("selflift", 24, False),
+    ],
+)
+def test_multitrack_h3_applies_masked_hold_to_supported_first_passes(
+    monkeypatch, sampling_mode, fps, expected
+):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _h3_project_inputs(
+        sampling_mode=_h3_sampling_mode(sampling_mode),
+        upscale_by=[1],
+    )
+    info = inputs["tracks_info"][0]
+    info["frame_rate"] = fps
+    info["tracks"][0]["segments"].append({
+        "start_frame": 120,
+        "end_frame": 240,
+        "content": {"task_mode": "default", "continuity_mode": "context", "user_prompt": "continue"},
+    })
+
+    expanded = module.EasyMultiTrackProject.execute(**inputs).expand
+    motion_id, motion = next(
+        (node_id, node) for node_id, node in expanded.items()
+        if node["class_type"] == "easy MiniMaxH3MotionContextHard"
+    )
+    assert motion["inputs"].get("masked_hold", False) is expected
+    assert motion["inputs"].get("geiru_drop", False) is expected
+    if expected:
+        assert any(
+            node["class_type"] == "BasicGuider" and node["inputs"]["conditioning"] == [motion_id, 0]
+            for node in expanded.values()
+        )
+        assert any(
+            node["class_type"] == "easy h3SegmentSamplingStart"
+            and node["inputs"]["latent_image"] == [motion_id, 2]
+            for node in expanded.values()
+        )
+    if sampling_mode == "dual":
+        hires = next(node for node in expanded.values() if node["class_type"] == "easy MiniMaxH3HiResContinuity")
+        assert hires["inputs"]["video_anchor_only"] is True
+
+
+@pytest.mark.parametrize("fps", [24, 30])
+def test_multitrack_h3_context_checkpoints_the_full_sample(monkeypatch, fps):
+    module = _load_minimax_node(monkeypatch)
+    project_module = sys.modules[module.EasyMultiTrackProject.__module__]
+    monkeypatch.setattr(project_module, "has_h3_context_latent", lambda *_args, **_kwargs: True)
+    inputs = _h3_project_inputs(
+        sampling_mode=_h3_sampling_mode("dual"), segment_start_number=[2],
+        **{"1st_pass_only": [True]},
+    )
+    inputs["tracks_info"][0]["frame_rate"] = fps
+    inputs["tracks_info"][0]["tracks"][0]["segments"].append({
+        "start_frame": 120,
+        "end_frame": 240,
+        "content": {"task_mode": "default", "continuity_mode": "context"},
+    })
+
+    output = module.EasyMultiTrackProject.execute(**inputs)
+
+    sample_id = next(
+        node_id for node_id, node in output.expand.items()
+        if node["class_type"] == "SamplerCustomAdvanced"
+    )
+    artifact = _graph_node(output, "easy h3ProjectArtifact")
+    assert artifact["inputs"]["sampling_pass"] == "first"
+    assert artifact["inputs"]["context_latent"] == [sample_id, 1]
+    low_context = artifact["inputs"]["context_latent_low"]
+    assert output.expand[low_context[0]]["class_type"] == "easy h3MotionContextLatentTrim"
+    assert artifact["inputs"].get("geiru_drop", False) is (fps == 24)
+
+
+@pytest.mark.parametrize("fps", [24, 30])
+def test_multitrack_h3_resumes_context_checkpoint_at_second_pass(monkeypatch, fps):
+    geiru_drop = fps == 24
+    module = _load_minimax_node(monkeypatch)
+    project_module = sys.modules[module.EasyMultiTrackProject.__module__]
+    monkeypatch.setattr(project_module, "has_h3_context_latent", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(
+        project_module, "has_h3_first_pass_checkpoint",
+        lambda *_args, **kwargs: (
+            kwargs["geiru_drop"] is geiru_drop
+            and kwargs["geiru_context_frames"] == (22 if geiru_drop else 0)
+            and kwargs["require_full_span"]
+        ),
+    )
+    inputs = _h3_project_inputs(
+        sampling_mode=_h3_sampling_mode("dual"), upscale_by=[1],
+        project_save=["new"], segment_start_number=[2],
+    )
+    inputs["tracks_info"][0]["frame_rate"] = fps
+    inputs["tracks_info"][0]["tracks"][0]["segments"].append({
+        "start_frame": 120,
+        "end_frame": 240,
+        "content": {"task_mode": "default", "continuity_mode": "context", "user_prompt": "continue"},
+    })
+
+    output = module.EasyMultiTrackProject.execute(**inputs)
+    motion = _graph_node(output, "easy MiniMaxH3MotionContextHard")
+    assert "masked_hold" not in motion["inputs"]
+    assert motion["inputs"]["context_length"] == "22"
+    checkpoint = next(node for name, node in output.expand.items() if "resume_first_pass_1" in name)
+    assert checkpoint["inputs"]["resolution"] == "checkpoint"
+    assert [
+        node["inputs"]["sampling_pass"] for node in output.expand.values()
+        if node["class_type"] == "easy h3SegmentSamplingStart"
+    ] == ["second"]
+
+
+@pytest.mark.parametrize("mode", ["single", "dual"])
+def test_multitrack_h3_geiru_keeps_the_same_sample_length_and_trims(monkeypatch, mode):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _h3_project_inputs(sampling_mode=_h3_sampling_mode(mode), upscale_by=[1])
+    inputs["tracks_info"][0]["tracks"][0]["segments"].append({
+        "start_frame": 120,
+        "end_frame": 240,
+        "content": {"task_mode": "default", "continuity_mode": "context"},
+    })
+    output = module.EasyMultiTrackProject.execute(**inputs)
+
+    def graph_node(suffix):
+        return next((key, node) for key, node in output.expand.items() if key.endswith(suffix))
+
+    assert all(not node_id.endswith("context_length_0") for node_id in output.expand)
+    _, shot_tail = graph_node("trim_hires_context_latent_0")
+    assert "geiru_source" not in shot_tail["inputs"]
+    length_id, length_node = graph_node("context_length_1")
+    assert length_node["inputs"]["expression"] == "a + 34"
+    _, cache = graph_node("conditioning_cache_1")
+    assert cache["inputs"]["generation_frames"] == [length_id, 1]
+    _, delivery = graph_node("motion_context_trim_1")
+    assert delivery["inputs"]["output_frames"] == length_node["inputs"]["values.a"]
+    latent_trim_id, latent_trim = graph_node("trim_hires_context_latent_1")
+    assert "geiru_source" in latent_trim["inputs"]
+    _, artifact = graph_node("artifact_1")
+    assert artifact["inputs"]["geiru_drop"] is True
+    assert artifact["inputs"]["geiru_context_frames"] == 22
+    assert artifact["inputs"]["context_latent"] == [latent_trim_id, 0]
+
+    motion = _graph_node(output, "easy MiniMaxH3MotionContextHard")
+    assert motion["inputs"]["masked_hold"] is True
+    assert motion["inputs"]["geiru_drop"] is True
+    assert motion["inputs"]["context_length"] == "22"
+    if mode == "dual":
+        _, low_tail = graph_node("trim_low_context_latent_1")
+        assert low_tail["inputs"]["geiru_source"] == latent_trim["inputs"]["geiru_source"]
+        hires = _graph_node(output, "easy MiniMaxH3HiResContinuity")
+        assert hires["inputs"]["context_length"] == "22"
+    _, join = graph_node("geiru_join_frame_1")
+    _, delivery = graph_node("motion_context_trim_1")
+    assert join["inputs"]["values.b"] == delivery["inputs"]["trim_frames"]
+
+    inputs["tracks_info"][0]["frame_rate"] = 30
+    regular_output = module.EasyMultiTrackProject.execute(**inputs)
+    regular_length = next(
+        node for node_id, node in regular_output.expand.items()
+        if node_id.endswith("context_length_1")
+    )
+    assert regular_length["inputs"]["expression"] == "a + 34"
+    regular_motion = _graph_node(regular_output, "easy MiniMaxH3MotionContextHard")
+    assert regular_motion["inputs"]["context_length"] == "22"
+    assert "geiru_drop" not in regular_motion["inputs"]
+
+
+@pytest.mark.parametrize("task_mode, image_count", [("l2v", 1), ("default", 2)])
+def test_multitrack_h3_geiru_keeps_explicit_last_frame_targets(monkeypatch, task_mode, image_count):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _h3_project_inputs()
+    inputs["tracks_info"][0]["tracks"][0]["segments"].append({
+        "start_frame": 120,
+        "end_frame": 240,
+        "content": {
+            "task_mode": task_mode,
+            "continuity_mode": "context",
+            "images": [{"media_index": index} for index in range(image_count)],
+        },
+    })
+
+    output = module.EasyMultiTrackProject.execute(**inputs)
+
+    motion = _graph_node(output, "easy MiniMaxH3MotionContextHard")
+    assert motion["inputs"]["geiru_drop"] is True
+    assert motion["inputs"]["context_length"] == "22"
+    length = next(node for name, node in output.expand.items() if name.endswith("context_length_1"))
+    assert length["inputs"]["expression"] == "a + 34"
 
 
 def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
@@ -4215,6 +4746,7 @@ def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
     assert first_context_source["class_type"] == "LTXVConcatAVLatent"
     assert motion["inputs"]["context_latent"] == [first_context_trim_id, 0]
     assert "audio_context_length" not in motion["inputs"]
+    assert "masked_hold" not in motion["inputs"]
     assert motion["inputs"]["context_length"] == "22"
     audio_locks = [
         (node_id, node)
@@ -4425,7 +4957,10 @@ def test_multitrack_h3_first_context_task_does_not_add_an_empty_prefix(monkeypat
     )
 
 
-def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(monkeypatch):
+@pytest.mark.parametrize("continuity_mode", ["context", "context_test"])
+def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(
+    monkeypatch, continuity_mode,
+):
     module = _load_minimax_node(monkeypatch)
     assert module is not None
     module.comfy_nodes.NODE_CLASS_MAPPINGS.update(
@@ -4441,7 +4976,7 @@ def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(monkeypa
             "end_frame": 240,
             "content": {
                 "task_mode": "l2v",
-                "continuity_mode": "context",
+                "continuity_mode": continuity_mode,
                 "images": [{"media_index": 0}],
                 "user_prompt": "continue",
             },
@@ -4478,11 +5013,17 @@ def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(monkeypa
         for node in result.expand.values()
         if node["class_type"] == "easy MiniMaxH3MotionContextHard"
     )
+    checkpoint_id = next(
+        node_id
+        for node_id, node in result.expand.items()
+        if node["class_type"] == "easy h3FirstPassCheckpoint"
+        and node["inputs"]["latent"] == [samples[0][0], 1]
+    )
     low_trim_id, low_trim = next(
         (node_id, node)
         for node_id, node in result.expand.items()
         if node["class_type"] == "easy h3MotionContextLatentTrim"
-        and node["inputs"]["latent"] == [samples[0][0], 1]
+        and node["inputs"]["latent"] == [checkpoint_id, 0]
     )
     assert motion["inputs"]["context_latent"] == [low_trim_id, 0]
     assert low_trim["inputs"]["context_length"] == "22"
@@ -4515,8 +5056,8 @@ def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(monkeypa
         if node["class_type"] == "easy minimaxH3ToVideo"
         and node["inputs"]["prompt"]
         == encoded_low_conditioning["inputs"]["prompt"]
-        and node["inputs"]["width"] == 1664
-        and node["inputs"]["height"] == 960
+        and node["inputs"]["width"] == 1888
+        and node["inputs"]["height"] == 1088
     )
     context_guiders = [
         (node_id, node)
@@ -4667,9 +5208,9 @@ def test_multitrack_h3_context_swap_uses_drift_control_only_in_first_pass(
     low_context = result.expand[low_context_id]
     assert low_context["class_type"] == "easy h3MotionContextLatentTrim"
     assert artifacts[0]["inputs"]["context_latent_low"] == [low_context_id, 0]
-    assert result.expand[low_context["inputs"]["latent"][0]]["class_type"] == (
-        "SamplerCustomAdvanced"
-    )
+    checkpoint = result.expand[low_context["inputs"]["latent"][0]]
+    assert checkpoint["class_type"] == "easy h3FirstPassCheckpoint"
+    assert result.expand[checkpoint["inputs"]["latent"][0]]["class_type"] == "SamplerCustomAdvanced"
     assert hires["inputs"]["previous_hires_latent"] == artifacts[0]["inputs"][
         "context_latent"
     ]
@@ -5393,8 +5934,9 @@ def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
     ]
 
 
+@pytest.mark.parametrize("geiru_drop", [False, True])
 def test_h3_project_artifact_preserves_complete_first_pass_checkpoint(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, geiru_drop
 ):
     module = _load_minimax_node(monkeypatch)
     monkeypatch.setattr(
@@ -5408,25 +5950,36 @@ def test_h3_project_artifact_preserves_complete_first_pass_checkpoint(
     staged = project_dir / ".first-pass.mp4"
     staged.write_bytes(b"first-pass")
 
+    context_low = module.trim_motion_context_latent(_h3_context_latent(1, video_steps=12))
+    if geiru_drop:
+        context_low["geiru_audio"] = torch.ones((1, 32, 2, 65))
     module.EasyH3ProjectArtifact.execute(
         project_name="demo",
         project_save="new",
         segment_index=0,
         context_latent=_h3_context_latent(1, video_steps=12),
-        context_latent_low=_h3_context_latent(1, video_steps=12),
+        context_latent_low=context_low,
         video_path=f"output/{staged.relative_to(tmp_path)}",
         tracks_info=info,
         sampling_pass="first",
+        geiru_drop=geiru_drop,
     )
 
     high = module.EasyH3ProjectContextLatentLoad.execute("demo", 0).values[0]
     low = module.EasyH3ProjectContextLatentLoad.execute(
         "demo", 0, resolution="low"
     ).values[0]
+    checkpoint = module.EasyH3ProjectContextLatentLoad.execute(
+        "demo", 0, resolution="checkpoint"
+    ).values[0]
     for latent in (high, low):
         video, audio = latent["samples"].unbind()
-        assert video.shape[2] == 12
-        assert audio.shape[-1] == 65
+        assert video.shape[2] == 7
+        assert audio.shape[-1] == 37
+        if geiru_drop:
+            torch.testing.assert_close(latent["geiru_audio"], context_low["geiru_audio"])
+    assert checkpoint["samples"].unbind()[0].shape[2] == 12
+    assert "geiru_audio" not in checkpoint
 
 
 def test_h3_project_context_round_trip_matches_runtime_context(monkeypatch, tmp_path):
@@ -5448,6 +6001,9 @@ def test_h3_project_context_round_trip_matches_runtime_context(monkeypatch, tmp_
     )
     high["anchor_samples"] = _h3_video_anchor_latent(3)["samples"]
     low["anchor_samples"] = _h3_video_anchor_latent(7)["samples"]
+    geiru_audio = torch.ones((1, 32, 2, 57))
+    high["geiru_audio"] = low["geiru_audio"] = geiru_audio
+    high["geiru_audio_tail_steps"] = low["geiru_audio_tail_steps"] = torch.tensor(20)
 
     module.EasyH3ProjectArtifact.execute(
         project_name="demo",
@@ -5458,6 +6014,7 @@ def test_h3_project_context_round_trip_matches_runtime_context(monkeypatch, tmp_
         video_path=f"output/{staged.relative_to(tmp_path)}",
         tracks_info=_h3_project_inputs()["tracks_info"][0],
         sampling_pass="single",
+        geiru_drop=True,
     )
 
     for resolution, runtime in (("high", high), ("low", low)):
@@ -5469,6 +6026,8 @@ def test_h3_project_context_round_trip_matches_runtime_context(monkeypatch, tmp_
         ):
             assert torch.equal(actual, expected)
         assert torch.equal(loaded["anchor_samples"], runtime["anchor_samples"])
+        torch.testing.assert_close(loaded["geiru_audio"], geiru_audio)
+        assert loaded["geiru_audio_tail_steps"].item() == 20
 
 
 def test_h3_project_artifact_override_reuses_latest_generation(monkeypatch, tmp_path):
@@ -5561,9 +6120,10 @@ def test_reference_bridge_uses_fixed_inputs_instead_of_autogrow(monkeypatch):
 
     assert schema.node_id == module.REFERENCE_BRIDGE_NODE_ID
     assert "ref_images" not in input_names
-    assert input_names[-18:] == [
+    assert input_names[-21:] == [
         *[f"ref_image_{index}" for index in range(9)],
         *[f"ref_video_{index}" for index in range(3)],
+        *[f"ref_video_fps_{index}" for index in range(3)],
         *[f"ref_video_audio_{index}" for index in range(3)],
         *[f"ref_audio_{index}" for index in range(3)],
     ]
@@ -5729,6 +6289,28 @@ def test_locked_video_timing_is_forwarded_to_reference_bridge(monkeypatch):
     assert conditioning["inputs"]["locked_video_timing_frames"] == 56
 
 
+def test_sampled_reference_reaches_h3_before_internal_vae_padding(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    video = types.SimpleNamespace(easy_media_reference_fps=4)
+    output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(mode=["reference"], videos=[video]))
+    conditioning = _graph_node(output, module.REFERENCE_BRIDGE_NODE_ID)
+    component_id = conditioning["inputs"]["ref_video_0"][0]
+    assert conditioning["inputs"]["ref_video_fps_0"] == [component_id, 2]
+
+    clip, vae = _Clip(), _Vae()
+    frames = _image_values(*range(8)).expand(-1, 32, 32, 3)
+    module.EasyMiniMaxH3ReferenceToVideoBridge.execute(
+        clip=clip, vae=vae, prompt="prompt", width=32, height=32, length=56,
+        ref_video_0=frames, ref_video_fps_0=4,
+    )
+    item = clip.tokenize_calls[0]["kwargs"]["minimax_ref_items"][0]
+    assert item["timestamps"] == [0, 0.5, 1, 1.5]
+    assert torch.equal(item["data"], frames[::2])
+    assert vae.encoded[0].shape[0] == 22
+    assert torch.equal(vae.encoded[0][:8], frames)
+    assert torch.equal(vae.encoded[0][8:], frames[-1:].expand(14, *frames.shape[1:]))
+
+
 def test_easy_node_reports_progress_for_each_media_input(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     assert module is not None
@@ -5845,6 +6427,367 @@ def test_reference_encodes_images_video_audio_and_standalone_audio(monkeypatch):
     assert vae.encoded[-1].shape[0] == 5
     assert len(audio_vae.encoded) == 2
     assert conditioning["inputs"]["ref_video_0"][1] == 0
+
+
+@pytest.mark.parametrize("sampling", ["single", "dual", "selflift"])
+@pytest.mark.parametrize("use_codec", [False, True])
+@pytest.mark.parametrize("bf16", [False, True])
+def test_project_ref2va_custom_controls_are_independent(monkeypatch, sampling, use_codec, bf16):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    config = {
+        "ref2va_mode": ["custom"], "enable_codecopsd": [use_codec],
+        "vlm_bf16": [bf16], "disable_ref_cache": [True],
+    }
+    module.comfy_nodes.NODE_CLASS_MAPPINGS["ImageResizeKJv2"] = _ImageResizeKJWithNvidia
+    inputs = _h3_project_inputs(sampling_mode=_h3_sampling_mode(sampling), ref2va_mode=config)
+    inputs["tracks_info"][0]["tracks"][0]["segments"][0]["content"]["task_mode"] = "ref"
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    encoder = _graph_node(result, "easy minimaxH3ToVideo")["inputs"]
+    cache = _graph_node(result, "easy h3ConditioningCache")["inputs"]
+    expected = module.CODEC_NODE_ID if use_codec else module.REFERENCE_BRIDGE_NODE_ID
+    assert cache["reference_encoder"] == expected + ("/bf16" if bf16 else "")
+    assert cache["disable_ref_cache"] is True
+    assert cache["media_signature"][1] == 9
+    assert cache["width"] == encoder["width"]
+    assert cache["height"] == encoder["height"]
+    assert cache["length"] == encoder["length"]
+    assert cache["ref_image_size"] == encoder["ref_image_size"]
+    assert encoder["ref2va_mode"] == "custom"
+    for key in ("enable_codecopsd", "vlm_bf16", "disable_ref_cache"):
+        assert encoder[f"ref2va_mode.{key}"] is config[key][0]
+    parent = module.EasyMiniMaxH3ToVideo
+    graph = parent.execute(**_base_inputs(mode=["reference"], images=[_image_values(1)], ref2va_mode=config))
+    child = _graph_node(graph, expected)["inputs"]
+    assert child.get("vlm_bf16", False) is bf16
+    assert child["disable_ref_cache"] is True
+    node = module.EasyCodecOPSDRef2VAEncode if use_codec else module.EasyMiniMaxH3ReferenceToVideoBridge
+    assert math.isnan(node.fingerprint_inputs(**child))
+    assert math.isnan(parent.fingerprint_inputs(ref2va_mode=config))
+    assert math.isnan(module.EasyMultiTrackProject.fingerprint_inputs(ref2va_mode=config)[0])
+
+
+def test_ref2va_native_overrides_reader_and_ignores_hidden_options(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    config = [{"ref2va_mode": ["native"], "vlm_bf16": [True], "disable_ref_cache": [True]}]
+    graph = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
+        mode=["reference"], images=[_image_values(1)], videos=[object()], ref2va_mode=config,
+    ))
+    child = _graph_node(graph, module.REFERENCE_BRIDGE_NODE_ID)["inputs"]
+    assert "vlm_bf16" not in child and "disable_ref_cache" not in child
+    assert module.EasyMiniMaxH3ToVideo.fingerprint_inputs(ref2va_mode=config) == module.REFERENCE_BRIDGE_NODE_ID
+    project = module.EasyMultiTrackProject.execute(**_h3_project_inputs(
+        ref2va_mode={"ref2va_mode": "custom", "disable_ref_cache": True},
+    ))
+    assert "ref2va_mode" not in _graph_node(project, "easy minimaxH3ToVideo")["inputs"]
+    assert _graph_node(project, "easy h3ConditioningCache")["inputs"]["disable_ref_cache"] is False
+
+
+def test_ref2va_cache_bypass_and_precision_isolation(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(module.folder_paths, "get_temp_directory", lambda: str(tmp_path))
+    node = module.EasyH3ConditioningCache
+    args = dict(
+        project_name="demo", segment_index=0, task_output_ready="same prompt",
+        tracks_info={"_easy_media_cache_status": {
+            key: "命中恢复缓存" for key in ("project_media", "segment_media", "task_output")
+        }},
+        clip=_Clip(), vae=_Vae(), model=object(),
+    )
+    latent = _empty_h3_context_latent()
+    stored = [(torch.ones(1), {})]
+    fresh = [(torch.zeros(1), {})]
+    for encoder in (module.REFERENCE_BRIDGE_NODE_ID, module.CODEC_NODE_ID):
+        for suffix in ("", "/bf16"):
+            args["reference_encoder"] = encoder + suffix
+            assert node.check_lazy_status(**args) == ["conditioning", "latent"]
+            node.execute(**args, conditioning=stored, latent=latent)
+            assert node.check_lazy_status(**args) == []
+            assert node.check_lazy_status(**args, disable_ref_cache=True) == ["conditioning", "latent"]
+            result = node.execute(**args, disable_ref_cache=True, conditioning=fresh, latent=latent)
+            assert result.values[0] is fresh
+            assert node.check_lazy_status(**args) == []
+            assert node.execute(**args).values[0][0][0].item() == 1
+
+
+def test_native_bf16_is_scoped_and_removed_on_error(monkeypatch, capsys):
+    module = _load_minimax_node(monkeypatch)
+    management = sys.modules["comfy.model_management"]
+    management.should_use_bf16 = lambda device: True
+    observed = []
+
+    class Visual(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([torch.nn.Identity()])
+
+        def forward(self, x):
+            observed.append(x.dtype)
+            return self.blocks[0](x.float())
+
+    class Language(torch.nn.Module):
+        def forward(self, embeds, dtype, deepstack_embeds):
+            observed.extend([embeds.dtype, dtype, deepstack_embeds[0].dtype])
+            return embeds
+
+    transformer = types.SimpleNamespace(visual=Visual(), model=Language())
+
+    class Clip(_Clip):
+        cond_stage_model = types.SimpleNamespace(qwen3vl_32b=types.SimpleNamespace(transformer=transformer))
+
+        def encode_from_tokens_scheduled(self, tokens):
+            x = transformer.visual(torch.ones(1))
+            observed.append(x.dtype)
+            embeds = transformer.model(embeds=x.float(), dtype=torch.float32, deepstack_embeds=[x.float()])
+            return [(embeds.float(), {})]
+
+    args = dict(clip=Clip(), vae=_Vae(), prompt="test", width=32, height=32, length=5, ref_image_0=_image_values(1))
+    bridge = module.EasyMiniMaxH3ReferenceToVideoBridge
+    bridge.execute(**args, vlm_bf16=True, disable_ref_cache=True)
+    assert observed == [torch.bfloat16] * 5
+    logs = capsys.readouterr().out
+    assert "VLM BF16=ON" in logs and "Ref cache=BYPASS" in logs and "VAE=" in logs and "VLM=" in logs
+    management.should_use_bf16 = lambda device: False
+    with pytest.raises(RuntimeError, match="BF16 is unavailable"):
+        bridge.execute(**args, vlm_bf16=True)
+    assert not any(layer._forward_pre_hooks for layer in (
+        transformer.visual, transformer.visual.blocks[0], transformer.model,
+    ))
+    bridge.execute(**args)
+    assert observed[5:] == [torch.float32] * 5
+
+
+@pytest.mark.parametrize(("images", "audio"), [(1, False), (2, True), (0, True)])
+def test_ref2va_auto_without_video_uses_native_even_with_reader(monkeypatch, images, audio):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
+        mode=["reference"], ref2va_mode=[{"ref2va_mode": ["auto"]}],
+        images=[_image_values(i) for i in range(images)], videos=[[None], []],
+        audios=[{"waveform": torch.ones(1, 1, 4), "sample_rate": 32000}] if audio else [],
+        audio_vae=[_AudioVae()], ref_image_size=["max"],
+    ))
+    child = _graph_node(output, module.REFERENCE_BRIDGE_NODE_ID)["inputs"]
+    assert child["ref_image_size"] == "max"
+    assert ("ref_audio_0" in child) == audio
+    for index in range(images):
+        assert f"ref_image_{index}" in child
+
+
+def test_ref2va_auto_project_cache_scope_is_shared_and_distinct_from_forced_codec(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    inputs = _with_context_windows(_h3_project_inputs(), [120, 120], ["shot", "shot"])
+    for segment in inputs["tracks_info"][0]["tracks"][0]["segments"]:
+        segment["content"]["task_mode"] = "ref"
+    output = module.EasyMultiTrackProject.execute(**inputs)
+    signatures = [
+        node["inputs"]["reference_encoder"] for node in output.expand.values()
+        if node["class_type"] == "easy h3ConditioningCache"
+    ]
+    signature = module.EasyMultiTrackProject.fingerprint_inputs()[0]
+    assert signatures == [signature, signature]
+    assert signature == module.EasyMiniMaxH3ToVideo.fingerprint_inputs()
+    assert signature not in (module.CODEC_NODE_ID, module.REFERENCE_BRIDGE_NODE_ID)
+
+
+@pytest.mark.parametrize("installed", [False, True])
+@pytest.mark.parametrize("upstream_registered", [False, True])
+@pytest.mark.parametrize("with_image", [False, True])
+def test_reference_graph_uses_easy_codec_only_with_reader(monkeypatch, installed, upstream_registered, with_image):
+    module = _load_minimax_node(monkeypatch)
+    if upstream_registered:
+        module.comfy_nodes.NODE_CLASS_MAPPINGS["CodecOPSDRef2VAEncode"] = object()
+    if installed:
+        monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+
+    output = module.EasyMiniMaxH3ToVideo.execute(**_base_inputs(
+        mode=["reference"], videos=[types.SimpleNamespace(easy_media_reference_fps=4)],
+        images=[_image_values(9)] if with_image else [], length=[22], locked_video_timing_frames=[22],
+        ref_image_size=["max"],
+    ))
+    expected = module.CODEC_NODE_ID if installed else module.REFERENCE_BRIDGE_NODE_ID
+    signature = expected + "/video-only" if installed else expected
+    assert module.EasyMiniMaxH3ToVideo.fingerprint_inputs() == signature
+    assert {node["class_type"] for node in output.expand.values()} == {expected, "GetVideoComponents"}
+    inputs = _graph_node(output, expected)["inputs"]
+    assert inputs.get("ref_image_size") == (None if installed else "max")
+    assert inputs["locked_video_timing_frames"] == 22
+    assert inputs["ref_video_0"][1] == 0
+    assert inputs["ref_video_audio_0"][1] == 1
+    assert inputs["ref_video_fps_0"][1] == 2
+    assert ("ref_image_0" in inputs) == with_image
+
+
+def test_easy_codec_dev_schema_and_missing_reader(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    node = module.EasyCodecOPSDRef2VAEncode
+    schema = node.define_schema()
+    assert schema.node_id == "easy codecOPSDRef2VAEncode"
+    assert schema.is_dev_only is True
+    native = module.EasyMiniMaxH3ReferenceToVideoBridge.define_schema()
+    assert [port.name for port in schema.inputs] == [
+        port.name for port in native.inputs if port.name != "ref_image_size"
+    ]
+    with pytest.raises(RuntimeError, match="codecopsd-codec"):
+        node.execute(clip=_Clip(), vae=_Vae(), prompt="prompt", width=32, height=32, length=22)
+
+
+def test_codecopsd_runtime_failure_is_not_retried_with_native(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+
+    def fail(**inputs):
+        assert isinstance(inputs["codec"], module.CodecReferences)
+        assert inputs["ref_videos"]["ref_video_1"].shape[0] == 22
+        raise RuntimeError("codec encode failed")
+
+    monkeypatch.setattr(module, "_encode_h3_references", fail)
+    with pytest.raises(RuntimeError, match="codec encode failed"):
+        module.EasyCodecOPSDRef2VAEncode.execute(
+            clip=_Clip(), vae=_Vae(), prompt="prompt", width=32, height=32,
+            length=22, locked_video_timing_frames=22, ref_video_1=_image_values(*range(20)),
+        )
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+@pytest.mark.parametrize("bf16", [False, True])
+def test_codec_reader_prunes_vision_and_preserves_reference_timing(monkeypatch, sampled, bf16, capsys):
+    module = _load_minimax_node(monkeypatch)
+    codec = import_module("easy_media.utils.h3_codecopsd")
+    monkeypatch.setattr(codec, "_size", lambda *_: (64, 32))
+    monkeypatch.setattr(codec, "get_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(codec.subprocess, "run", lambda *args, **kwargs: None)
+
+    def read(path, count, height, width, threads):
+        blocks = count * height * width // 256
+        return bytes(4 * blocks), bytes(4 * blocks), bytes(blocks)
+
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=read))
+    extra = {}
+    module.comfy_nodes.NODE_CLASS_MAPPINGS["CodecOPSDRef2VAEncode"] = object()
+    if sampled:
+        extra["ref_video_fps_0"] = 4.0
+
+    class LanguageModel(torch.nn.Module):
+        def forward(self, **kwargs):
+            if bf16:
+                assert kwargs["embeds"].dtype == kwargs["deepstack_embeds"][0].dtype == torch.bfloat16
+            rows = kwargs["position_ids"].flatten()
+            assert torch.equal(rows, kwargs["embeds"].flatten())
+            assert kwargs["deepstack_embeds"][0].flatten().tolist() == [0, 2]
+            assert kwargs["visual_pos_masks"].sum() == 2
+            return kwargs["embeds"]
+
+    model = LanguageModel()
+    visual = torch.nn.Identity()
+    visual.blocks = torch.nn.ModuleList([torch.nn.Identity()])
+    sys.modules["comfy.model_management"].should_use_bf16 = lambda device: True
+
+    class Clip(_Clip):
+        cond_stage_model = types.SimpleNamespace(
+            qwen3vl_32b=types.SimpleNamespace(transformer=types.SimpleNamespace(model=model, visual=visual))
+        )
+
+        def encode_from_tokens_scheduled(self, tokens):
+            blocks = 3 if sampled else 2
+            positions = torch.arange(2 * blocks + 2)
+            hidden = model(
+                embeds=positions.view(1, -1, 1),
+                position_ids=positions.view(1, -1),
+                visual_pos_masks=((positions > 0) & (positions <= 2 * blocks))[None],
+                deepstack_embeds=[torch.arange(2 * blocks)[:, None]],
+                embeds_info=[
+                    {"type": "image", "index": 2 * i + 1, "size": 2, "extra": {"grid": torch.tensor([[1, 2, 4]])}}
+                    for i in range(blocks)
+                ],
+            )
+            return [(hidden, {"minimax_token_tags": positions})]
+
+    clip = Clip()
+    vae = _Vae()
+    audio = {"waveform": torch.ones(1, 1, 8), "sample_rate": 32000}
+    output = module.EasyCodecOPSDRef2VAEncode.execute(
+        clip=clip, vae=vae, audio_vae=_AudioVae(), prompt="prompt",
+        width=832, height=480, length=22, vlm_bf16=bf16,
+        ref_image_0=torch.ones(1, 32, 64, 3), ref_video_0=torch.ones(8 if sampled else 5, 32, 64, 3),
+        ref_video_audio_0=audio, ref_audio_0=audio, **extra,
+    )
+    hidden, metadata = output.values[0][0]
+    assert not model._forward_pre_hooks and not visual._forward_pre_hooks
+    logs = capsys.readouterr().out
+    assert f"Vision=2/{6 if sampled else 4}" in logs and "Codec wait=" in logs
+    assert torch.equal(hidden.flatten(), metadata["minimax_token_tags"])
+    assert hidden.flatten().tolist() == [0, 1, 3, 7 if sampled else 5]
+    refs = metadata["minimax_refs"]
+    assert [ref["kind"] for ref in refs] == ["image", "video_audio", "audio"]
+    assert "codecopsd" not in refs[2]
+    assert refs[0]["codecopsd"]["keep"].tolist() == [True, False]
+    assert refs[1]["codecopsd"]["keep"].numel() == (14 if sampled else 4)
+    assert metadata["codecopsd"]["kept"] == 2
+    assert metadata["codecopsd"]["drop"] == pytest.approx(0.66)
+    items = clip.tokenize_calls[0]["kwargs"]["minimax_ref_items"]
+    assert items[2]["timestamps"] == ([0, 0.5, 1, 1.5] if sampled else [0])
+    assert vae.encoded[1].shape[0] == (22 if sampled else 5)
+
+
+def test_codecopsd_audio_only_has_no_vision_masks(monkeypatch):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setitem(sys.modules, "codecopsd_codec", types.SimpleNamespace(read=object()))
+    output = module.EasyCodecOPSDRef2VAEncode.execute(
+        clip=_Clip(), vae=_Vae(), audio_vae=_AudioVae(), prompt="prompt",
+        width=32, height=32, length=5,
+        ref_audio_0={"waveform": torch.ones(1, 1, 8), "sample_rate": 32000},
+    )
+    metadata = output.values[0][0][1]
+    assert metadata["codecopsd"]["vlm_drop"] is False
+    assert metadata["codecopsd"]["total"] == 0
+    assert "codecopsd" not in metadata["minimax_refs"][0]
+
+
+def test_codecopsd_priority_drop_keeps_highest_residual_with_stable_ties(monkeypatch):
+    _load_minimax_node(monkeypatch)
+    codec = import_module("easy_media.utils.h3_codecopsd")
+    monkeypatch.setattr(codec, "get_ffmpeg_path", lambda: "ffmpeg")
+    monkeypatch.setattr(codec.subprocess, "run", lambda *args, **kwargs: None)
+
+    def read(path, count, height, width, threads):
+        # Two spatial tokens per frame. The two highest residuals tie across time.
+        errors = torch.full((5, 2, 4), 512, dtype=torch.int32)
+        errors[0, :, 2:] = 768
+        errors[4, :, :2] = 768
+        return bytes(160), errors.numpy().tobytes(), bytes(40)
+
+    pixels = torch.zeros(5, 32, 64, 3, dtype=torch.uint8).numpy()
+    keep, vision = codec._masks(read, pixels, 0.70, [0])
+    assert keep.tolist() == [False, True, False, False]
+    assert vision.flatten().tolist() == [False, True]
+
+
+def test_codecopsd_shared_text_rows_round_trip_safetensors(monkeypatch, tmp_path):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    module = _load_minimax_node(monkeypatch)
+    utils = sys.modules["comfy.utils"]
+
+    def load(path, **kwargs):
+        with safe_open(path, framework="pt") as f:
+            return {key: f.get_tensor(key) for key in f.keys()}, f.metadata()
+
+    monkeypatch.setattr(utils, "save_torch_file", save_file)
+    monkeypatch.setattr(utils, "load_torch_file", load)
+    rows = torch.tensor([True, False, True])
+    refs = [{"kind": kind, "codecopsd": {"text_rows": rows, "keep": torch.ones(2, dtype=torch.bool)}}
+            for kind in ("image", "video")]
+    path = tmp_path / "segment.safetensors"
+    module.save_h3_conditioning_cache(
+        [(torch.ones(1, 2, 3), {"minimax_refs": refs})], _empty_h3_context_latent(), path, "enc", "scope",
+    )
+    restored, _ = module.load_h3_conditioning_cache(path, "enc", "scope")
+    for ref in restored[0][1]["minimax_refs"]:
+        assert torch.equal(ref["codecopsd"]["text_rows"], rows)
 
 
 def test_reference_bridge_groups_fixed_inputs_before_direct_execute(monkeypatch):
@@ -6084,6 +7027,7 @@ def test_minimax_node_has_complete_chinese_localization():
         "height",
         "length",
         "ref_image_size",
+        "ref2va_mode", "enable_codecopsd", "vlm_bf16", "disable_ref_cache",
     }
     assert translation["inputs"]["mode"]["options"] == {
         "reference": "参考生视频",
@@ -6424,6 +7368,11 @@ def test_locked_media_preserves_source_span_in_both_passes(
     })
     result = module.EasyMultiTrackProject.execute(**inputs)
     graph = result.expand
+    if continuity == "context":
+        motion = _graph_node(result, "easy MiniMaxH3MotionContextHard")
+        assert "masked_hold" not in motion["inputs"]
+        assert "geiru_drop" not in motion["inputs"]
+    assert all("geiru_source" not in node["inputs"] for node in graph.values())
     expected_generated = {120: 124, 125: 141, 124: 124}[duration]
     conditioning = [n for node_id, n in graph.items()
                     if n["class_type"] == "easy minimaxH3ToVideo"
@@ -6665,7 +7614,9 @@ def test_audio_lock_first_pass_checkpoint_keeps_full_sampling_latent(monkeypatch
     assert checkpoint[1] == 1
     # The clean low context is still used for continuing the next segment.
     low = artifact["context_latent_low"]
-    assert result.expand[low[0]]["class_type"] == "LTXVConcatAVLatent"
+    low_trim = result.expand[low[0]]
+    assert low_trim["class_type"] == "easy h3MotionContextLatentTrim"
+    assert result.expand[low_trim["inputs"]["latent"][0]]["class_type"] == "LTXVConcatAVLatent"
 
 
 def test_minimax_prompt_override_node_serializes_ordered_prompts(monkeypatch):

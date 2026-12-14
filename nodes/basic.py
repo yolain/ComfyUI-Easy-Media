@@ -69,6 +69,7 @@ from ..utils import (
     write_ass_file,
     write_srt_file,
 )
+from ..utils.h3_project import h3_task_is_passthrough
 from ..utils.prompt_builder import build_llm_prompt, build_prompt_request
 from ..utils.h3_conditioning_cache import h3_media_input_signature
 from ..utils.refmods import (
@@ -82,6 +83,7 @@ from ..utils.refmods import (
     track_refmod_fingerprint,
 )
 from ..utils.multitrack import (
+    MAX_MULTITRACK_SHARED_VIDEO_SECONDS,
     MULTITRACK_RUNTIME_CACHE_KEY,
     _as_list_input,
     _embedded_multitrack_media,
@@ -97,9 +99,15 @@ from ..utils.multitrack import (
     _trim_track_audio,
     _video_stream_source,
     multitrack_audio_lock_is_effective,
+    multitrack_primary_video_track,
+    multitrack_reference_sampling,
+    multitrack_video_target,
+    reconcile_multitrack_reference_timing,
     multitrack_runtime_cache,
+    sample_multitrack_reference_video,
+    sample_multitrack_shared_reference,
 )
-from ..utils.video import extract_video_audio
+from ..utils.video import extract_video_audio, video_frame_batch
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +240,8 @@ CATEGORY_VIDEO = "EasyUse/Video"
 PROMPT_FORMAT_OPTIONS = ["default", "promptRelay"]
 LLAMA_CPP_INSTRUCT_NODE_ID = "llama_cpp_instruct_adv"
 LLAMA_CPP_IMAGE_LIST_BRIDGE_NODE_ID = "easy multiTrackPromptEnhancerImageListBridge"
+MULTITRACK_PROMPT_ENHANCER_NODE_ID = "easy multiTrackPromptEnhancer"
+MULTITRACK_PROMPT_PROJECT_NODE_ID = "easy multitrackPromptEnhanceToProject"
 MULTITRACK_PROMPT_PROJECT_APPLY_NODE_ID = (
     "easy multiTrackPromptEnhanceToProjectApply"
 )
@@ -563,7 +573,6 @@ def _deferred_video_dimensions(video_segments: list[tuple[int, int, dict]]) -> t
 
 
 _MAX_SHARED_AUDIO_REFERENCE_SECONDS = 15.0
-_MAX_SHARED_VIDEO_REFERENCE_SECONDS = 15.0
 
 
 def _shared_reference_segment(track: dict) -> 'dict | None':
@@ -620,11 +629,11 @@ def _build_shared_reference_video(video: object) -> object | None:
         duration = float(video.get_duration())
     except (AttributeError, TypeError, ValueError):
         return video
-    if duration <= _MAX_SHARED_VIDEO_REFERENCE_SECONDS:
+    if duration <= MAX_MULTITRACK_SHARED_VIDEO_SECONDS:
         return video
     trimmed = video.as_trimmed(
         start_time=0.0,
-        duration=_MAX_SHARED_VIDEO_REFERENCE_SECONDS,
+        duration=MAX_MULTITRACK_SHARED_VIDEO_SECONDS,
         strict_duration=False,
     )
     return trimmed if trimmed is not None else video
@@ -699,7 +708,24 @@ def _merge_video_track(
     base_volume_db: float = 0.0,
     audio_muted: bool = False,
     resize_method: str | None = None,
+    *,
+    reference_sampling: bool = False,
 ):
+    if reference_sampling:
+        timeline_segments = []
+        for segment, video in segments:
+            sampling = multitrack_reference_sampling(segment.get("content", {}), frame_rate)
+            if sampling is not None:
+                video = sample_multitrack_reference_video(
+                    video, segment, total_length, frame_rate, sampling, width, height,
+                    resize_method or "stretch", timeline_video=True,
+                )
+                if video is None:
+                    continue
+                segment = {**segment, "origin_start_frame": segment.get("start_frame", 0)}
+            timeline_segments.append((segment, video))
+        segments = timeline_segments
+
     if len(segments) == 1 and total_length > 0 and frame_rate > 0:
         segment, video = segments[0]
         content = segment.get("content", {})
@@ -815,6 +841,7 @@ def _build_tracks_info_and_media_outputs(
     materialize_video = "video" in materialized_types
 
     frame_rate = float(data.get("frame_rate", 24.0))
+    tracks = reconcile_multitrack_reference_timing(tracks, frame_rate, format_name)
     total_length_is_final = data.get("_total_length_is_final") is True
     total_length = int(data.get("total_length", 0))
     segment_timeline_end = max(
@@ -900,16 +927,22 @@ def _build_tracks_info_and_media_outputs(
             if progress is not None:
                 progress.update_absolute(progress_value)
 
-    first_video = next(iter(resolved_videos.values()), None)
+    primary_video = multitrack_primary_video_track(tracks)
+    first_video = next((
+        video for (index, _), video in resolved_videos.items() if tracks[index] is primary_video
+    ), None)
     if first_video is not None:
         source_dimensions = first_video.get_dimensions()
     elif _resolution_needs_source_dimensions(resolution):
-        source_dimensions = _deferred_video_dimensions(video_segments)
+        source_dimensions = _deferred_video_dimensions([
+            item for item in video_segments if tracks[item[0]] is primary_video
+        ])
     else:
         source_dimensions = None
     width, height = _resolve_configured_dimensions(resolution, format_name, source_dimensions)
     resize_method = _configured_resize_method(resolution)
     resized_video_cache: dict[tuple, object] = {}
+    has_reference_video_slot = False
 
     normalized_tracks: list[dict] = []
     for track_index, track in enumerate(tracks):
@@ -926,6 +959,7 @@ def _build_tracks_info_and_media_outputs(
         normalized_segments: list[dict] = []
         track_audio_segments: list[tuple[dict, dict]] = []
         track_video_segments: list[tuple[dict, object]] = []
+        video_target = (width, height, resize_method) if track is primary_video else None
 
         for segment_index, segment in enumerate(track.get("segments", [])):
             if not isinstance(segment, dict):
@@ -1007,24 +1041,26 @@ def _build_tracks_info_and_media_outputs(
             elif materialize_video and track_type == "video" and content.get("media_type") == "video":
                 video = resolved_videos.get((track_index, segment_index))
                 if video is not None:
+                    if (
+                        format_name == "MiniMax" and track.get("audio_locked") is not True
+                        and normalized_content.get("source_type") == "slot"
+                        and multitrack_reference_sampling(content, frame_rate) is not None
+                    ):
+                        has_reference_video_slot = True
                     progress_start = progress_value
 
                     def update_video_progress(ratio: float) -> None:
                         if progress is not None:
                             progress.update_absolute(progress_start + min(1.0, max(0.0, ratio)) * 2)
 
-                    rebuilt_video = _resize_multitrack_video(
-                        video,
-                        width,
-                        height,
-                        resize_method,
-                        resized_video_cache,
-                        update_video_progress,
-                    )
+                    if video_target is not None:
+                        video = _resize_multitrack_video(
+                            video, *video_target, resized_video_cache, update_video_progress,
+                        )
                     progress_value = progress_start + 2
                     if progress is not None:
                         progress.update_absolute(progress_value)
-                    track_video_segments.append((segment, rebuilt_video))
+                    track_video_segments.append((segment, video))
 
             normalized_segment = dict(segment)
             normalized_segment.pop("volume", None)
@@ -1075,15 +1111,19 @@ def _build_tracks_info_and_media_outputs(
                     shared_segment["content"]["shared_media_index"] = shared_media_index
         elif materialize_video and track_type == "video" and (format_name != "MiniMax" or track_video_segments):
             media_index = len(video_out)
+            first_source = track_video_segments[0][1] if track_video_segments else None
+            track_width, track_height, method = multitrack_video_target(first_source, video_target)
             video_out.append(
                 _merge_video_track(
                     track_video_segments,
                     track_total_length,
                     frame_rate,
-                    width,
-                    height,
+                    track_width,
+                    track_height,
                     track_volume_db,
                     track_muted,
+                    resize_method=method if video_target is None and len(track_video_segments) > 1 else None,
+                    reference_sampling=format_name == "MiniMax" and track.get("audio_locked") is not True,
                 )
             )
             normalized_track["media_index"] = media_index
@@ -1146,6 +1186,8 @@ def _build_tracks_info_and_media_outputs(
             "audio": audio_result,
             "video": video_result,
         }
+        if has_reference_video_slot:
+            tracks_info["_reference_video_slots"] = video_input
     return (
         tracks_info,
         images_out,
@@ -1888,7 +1930,7 @@ class MultiTrackEditor(io.ComfyNode):
                     options=resolution_combo_options,
                     tooltip="Select a resolution or choose 'Custom'. Width and height of 32 enable audio-only output in MultiTrack Project.",
                 ),
-                io.Combo.Input("format", options=list(VIDEO_FORMATS.keys()), default="Wan",  tooltip="Choose a video format to automatically set resolution and frame rate."),
+                io.Combo.Input("format", options=list(VIDEO_FORMATS.keys()), default="MiniMax",  tooltip="Choose a video format to automatically set resolution and frame rate."),
                 TYPE_TRACK_DATA.Input("track_data"),
                 io.AnyType.Input("prompt_override", optional=True, tooltip="If provided, overrides all segment prompts in the timeline.",),
                 io.Image.Input("image", optional=True, lazy=True, tooltip="Optional image media list for slot-based multitrack segments."),
@@ -2959,6 +3001,10 @@ class MultiTrackTaskOutput(io.ComfyNode):
         task_entries = _multitrack_task_entries(info)
         task_entry_index = min(index, len(task_entries) - 1) if task_entries else -1
         task_entry = task_entries[task_entry_index] if task_entry_index >= 0 else {}
+        timeline_video = (
+            output_full_timeline or info.get("_h3_timeline_video") is True
+            or h3_task_is_passthrough(task_entry)
+        )
         project_refs = info.get("_refmod_context")
         refmod_names = (
             project_refs["names"]
@@ -2978,6 +3024,8 @@ class MultiTrackTaskOutput(io.ComfyNode):
             selected_prompt_format,
             tuple(refmod_names),
             refmod_uses_track_video,
+            info.get("_h3_window_member") is True,
+            timeline_video,
         )
         can_restore_runtime = (
             isinstance(runtime_cache, dict)
@@ -3039,7 +3087,8 @@ class MultiTrackTaskOutput(io.ComfyNode):
                 _multitrack_frame_value(task_entries[task_entry_index + 1].get("start_frame")),
             )
         media_duration_frames = (
-            next_task_start - start_frame if next_task_start is not None else None
+            duration_frames if info.get("_h3_window_member") is True
+            else next_task_start - start_frame if next_task_start is not None else None
         )
         if output_full_timeline:
             length = (
@@ -3182,6 +3231,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                 for track in tracks
             ) if isinstance(tracks, list) else False
             media_tracks = tracks if isinstance(tracks, list) else []
+            primary_video = multitrack_primary_video_track(media_tracks)
             if not output_full_timeline:
                 media_tracks = media_tracks[1:]
             if output_full_timeline:
@@ -3239,6 +3289,11 @@ class MultiTrackTaskOutput(io.ComfyNode):
             for track in media_tracks if isinstance(media_tracks, list) else []:
                 if not isinstance(track, dict):
                     continue
+                video_target = (
+                    int(info.get("width", 544)), int(info.get("height", 960)),
+                    str(info.get("resize_method", "stretch")),
+                ) if track is primary_video else None
+                reference_sampling = is_minimax and track.get("audio_locked") is not True
                 media_index = _track_output_index(track)
                 shared_segment = _shared_reference_segment(track) if not output_full_timeline else None
                 if shared_segment is not None:
@@ -3270,14 +3325,24 @@ class MultiTrackTaskOutput(io.ComfyNode):
 
                     if track.get("type") == "video":
                         shared_video = None
+                        sampling = multitrack_reference_sampling(shared_content, frame_rate) if reference_sampling else None
+                        if sampling is not None and not timeline_video:
+                            source = _resolve_multitrack_video(shared_content, info.get("_reference_video_slots"))
+                            if source is not None:
+                                shared_video = sample_multitrack_shared_reference(
+                                    source, shared_segment, frame_rate, sampling,
+                                    *multitrack_video_target(source, video_target),
+                                )
+                                if shared_video is not None:
+                                    selected_video.append(shared_video)
+                                    has_video = True
+                                continue
                         if deferred_video:
                             shared_video = _resolve_multitrack_video(shared_content, None)
-                            if shared_video is not None:
+                            if shared_video is not None and video_target is not None:
                                 shared_video = _resize_multitrack_video(
                                     shared_video,
-                                    int(info.get("width", 544)),
-                                    int(info.get("height", 960)),
-                                    str(info.get("resize_method", "stretch")),
+                                    *video_target,
                                     deferred_shared_video_cache,
                                     lambda _ratio: None,
                                 )
@@ -3318,6 +3383,33 @@ class MultiTrackTaskOutput(io.ComfyNode):
                     start_frame + max(0, int(lock_duration or 0)),
                     has_solo_track=has_solo_track,
                 )
+                if reference_sampling and not timeline_video and track.get("type") == "video":
+                    local_duration = track_media_duration_frames or 0
+                    local_segments = multitrack_segments_in_window(track, start_frame, start_frame + local_duration)
+                    sampled_segments = [
+                        (segment, sampling)
+                        for segment in local_segments
+                        if (sampling := multitrack_reference_sampling(segment["content"], frame_rate)) is not None
+                    ]
+                    if len(local_segments) == 1 and sampled_segments:
+                        segment, sampling = sampled_segments[0]
+                        source = _resolve_multitrack_video(segment["content"], info.get("_reference_video_slots"))
+                        if source is not None:
+                            reference = sample_multitrack_reference_video(
+                                source, segment, local_duration, frame_rate, sampling,
+                                *multitrack_video_target(source, video_target),
+                                global_volume_db + audio_volume_db(track),
+                                global_muted or audio_is_muted(track) or (has_solo_track and track.get("solo") is not True),
+                            )
+                            if reference is not None:
+                                selected_video.append(reference)
+                                has_video = True
+                            continue
+                    if sampled_segments:
+                        log_node_info(
+                            "MultiTrack Task Output",
+                            "Using timeline VIDEO for a reference track without one resolvable sampled source in this task.",
+                        )
                 track_media_deferred = (
                     (track.get("type") == "audio" and deferred_audio)
                     or (track.get("type") == "video" and deferred_video)
@@ -3385,15 +3477,18 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             f"segment={requested_index} | 开始合成视频轨 "
                             f"({len(resolved_video_segments)} 个片段)",
                         )
+                        first_source = resolved_video_segments[0][1] if resolved_video_segments else None
+                        track_width, track_height, method = multitrack_video_target(first_source, video_target)
                         merged_video = _merge_video_track(
                             resolved_video_segments,
                             local_duration,
                             frame_rate,
-                            int(info.get("width", 544)),
-                            int(info.get("height", 960)),
+                            track_width,
+                            track_height,
                             track_volume_db,
                             track_muted,
-                            resize_method=str(info.get("resize_method", "stretch")),
+                            resize_method=method if video_target is not None or len(resolved_video_segments) > 1 else None,
+                            reference_sampling=reference_sampling and timeline_video,
                         )
                         selected_video.append(merged_video)
                         if locked_audio_priority < 1 and locked_audio_track:
@@ -3536,6 +3631,83 @@ class MultiTrackTaskOutput(io.ComfyNode):
         return output
 
 
+CUSTOM_CLIP_MODEL = "custom_clip (local)"
+TEXT_GENERATE_V2_NODE_ID = "TextGenerateV2"
+MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID = "easy multiTrackCustomClipGenerate"
+CUSTOM_CLIP_MAX_LENGTH = 512
+CUSTOM_CLIP_MAX_LENGTH_LIMIT = 32768
+CUSTOM_CLIP_TEMPERATURE = 0.7
+CUSTOM_CLIP_MEDIA_LIMITS = {"images": 50, "audios": 100, "videos": 100}
+
+
+def _custom_clip_context(task_index: int | None) -> str:
+    return CUSTOM_CLIP_MODEL if task_index is None else f"{CUSTOM_CLIP_MODEL} (task segment {task_index + 1})"
+
+
+def _custom_clip_generation_inputs(model: dict) -> dict[str, object]:
+    clip = _unwrap_singleton_container(model.get("clip"))
+    if clip is None:
+        raise ValueError(f"Connect a CLIP model when {CUSTOM_CLIP_MODEL} is selected.")
+    if TEXT_GENERATE_V2_NODE_ID not in comfy_nodes.NODE_CLASS_MAPPINGS:
+        raise RuntimeError(f"{CUSTOM_CLIP_MODEL} requires a ComfyUI version with TextGenerateV2.")
+    max_length = _unwrap_list_scalar(model.get("max_length"), CUSTOM_CLIP_MAX_LENGTH)
+    if not 1 <= max_length <= CUSTOM_CLIP_MAX_LENGTH_LIMIT:
+        raise ValueError(
+            f"{CUSTOM_CLIP_MODEL} max_length must be between 1 and "
+            f"{CUSTOM_CLIP_MAX_LENGTH_LIMIT}, got {max_length}."
+        )
+    return {
+        "clip": clip,
+        "max_length": max_length,
+        "temperature": _unwrap_list_scalar(model.get("temperature"), CUSTOM_CLIP_TEMPERATURE),
+        "thinking": _unwrap_list_scalar(model.get("thinking"), False),
+    }
+
+
+def _custom_clip_media(
+    images: list | torch.Tensor | None,
+    video: list | object | None,
+    audio: list | dict | None,
+    task_index: int | None = None,
+) -> dict[str, list]:
+    media = {
+        "images": [item for item in _as_list_input(images) if item is not None],
+        "audios": iter_valid_audio_inputs(_as_list_input(audio)),
+        "videos": [item for item in _as_list_input(video) if item is not None],
+    }
+    for media_type, batches in media.items():
+        limit = CUSTOM_CLIP_MEDIA_LIMITS[media_type]
+        if len(batches) > limit:
+            raise ValueError(
+                f"{_custom_clip_context(task_index)} received {len(batches)} {media_type} batches. "
+                f"TextGenerateV2 allows at most {limit}."
+            )
+    return media
+
+
+def migrate_multitrack_prompt_enhancer_inputs(request: dict[str, object]) -> dict[str, object]:
+    """Update legacy model selections and llama.cpp links in submitted API prompts."""
+    prompt = request.get("prompt")
+    if not isinstance(prompt, dict):
+        return request
+    for node in prompt.values():
+        if not isinstance(node, dict) or node.get("class_type") not in (
+            MULTITRACK_PROMPT_ENHANCER_NODE_ID,
+            MULTITRACK_PROMPT_PROJECT_NODE_ID,
+        ):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        if inputs.get("model") == "Custom CLIP (自定义)":
+            inputs["model"] = CUSTOM_CLIP_MODEL
+        if "llama_model" in inputs:
+            legacy_model = inputs.pop("llama_model")
+            if inputs.get("model") == LLAMACPP_MODEL:
+                inputs.setdefault("model.llama_model", legacy_model)
+    return request
+
+
 class MultiTrackPromptEnhancer(io.ComfyNode):
     @staticmethod
     def _api_key_input() -> object:
@@ -3586,6 +3758,16 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                 if model_name == LLAMACPP_MODEL:
                     inputs.extend(
                         [
+                            TYPE_LLAMACPP_MODEL.Input(
+                                "llama_model",
+                                optional=True,
+                                lazy=True,
+                                raw_link=True,
+                                tooltip=(
+                                    "Local llama.cpp model. Requires llama_cpp_instruct_adv "
+                                    f"from {LLAMA_CPP_INSTALL_URL}."
+                                ),
+                            ),
                             io.Combo.Input(
                                 "inference_mode",
                                 options=["one by one", "images", "video"],
@@ -3622,7 +3804,48 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     )
                 )
             options.append(io.DynamicCombo.Option(model_name, inputs))
+        options.append(io.DynamicCombo.Option(CUSTOM_CLIP_MODEL, [
+            io.Clip.Input(
+                "clip",
+                optional=True,
+                lazy=True,
+                raw_link=True,
+                tooltip="CLIP model that supports text generation with Generate Text.",
+            ),
+            io.Int.Input(
+                "max_length", default=CUSTOM_CLIP_MAX_LENGTH, min=1, max=CUSTOM_CLIP_MAX_LENGTH_LIMIT,
+                tooltip="Maximum number of tokens to generate.",
+            ),
+            io.Float.Input(
+                "temperature", default=CUSTOM_CLIP_TEMPERATURE, min=0.01, max=2.0, step=0.000001,
+                tooltip="Sampling temperature.",
+            ),
+            io.Boolean.Input(
+                "thinking", default=False,
+                tooltip="Enable thinking mode if the CLIP model supports it.",
+            ),
+        ]))
         return options
+
+    @staticmethod
+    def _expand_custom_clip(
+        model: dict,
+        system_prompt: str,
+        user_prompt: str,
+        images: list | torch.Tensor | None,
+        video: list | object | None,
+        audio: list | dict | None,
+    ) -> io.NodeOutput:
+        graph = GraphBuilder()
+        generator = graph.node(
+            MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID,
+            id="custom_clip_text_generate",
+            prompt=user_prompt,
+            system_prompt=system_prompt,
+            media=_custom_clip_media(images, video, audio),
+            **_custom_clip_generation_inputs(model),
+        )
+        return io.NodeOutput(generator.out(0), "", "", expand=graph.finalize())
 
     @staticmethod
     def _local_openai_inputs() -> list:
@@ -3676,12 +3899,13 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
-            node_id="easy multiTrackPromptEnhancer",
+            node_id=MULTITRACK_PROMPT_ENHANCER_NODE_ID,
             display_name="MultiTrack Prompt Enhancer",
             category=CATEGORY_MULTITRACK,
             description=(
                 "Use MiniMax H3-Context-IR, a configured third-party multimodal LLM, "
-                "or a local llama.cpp / OpenAI-compatible model (including Strata) to enhance a multitrack video prompt."
+                "a local llama.cpp / OpenAI-compatible model (including Strata), or a custom "
+                "CLIP model to enhance a multitrack video prompt."
             ),
             is_input_list=True,
             not_idempotent=True,
@@ -3730,8 +3954,7 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     "audio",
                     optional=True,
                     tooltip=(
-                        "Optional H3 r2va audio input or list. Audio is uploaded to "
-                        "MiniMax and omitted for third-party models."
+                        "Optional audio input or list used by H3 r2va and local CLIP models."
                     ),
                 ),
                 io.Video.Input(
@@ -3750,21 +3973,10 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     optional=True,
                     tooltip="Reserved file input for a future provider implementation.",
                 ),
-                TYPE_LLAMACPP_MODEL.Input(
-                    "llama_model",
-                    optional=True,
-                    lazy=True,
-                    raw_link=True,
-                    tooltip=(
-                        "Local llama.cpp model input; evaluated only when the local "
-                        "provider is selected. Requires llama_cpp_instruct_adv from "
-                        f"{LLAMA_CPP_INSTALL_URL}."
-                    ),
-                ),
                 io.DynamicCombo.Input(
                     "model",
                     options=cls._model_options(),
-                    tooltip="Provider and model used to enhance the prompt.",
+                    tooltip="Model used to enhance the prompt.",
                 ),
                 io.Int.Input(
                     "seed",
@@ -3817,7 +4029,6 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
         video: list | object | None = None,
         audio: list | dict | None = None,
         files: list | object | None = None,
-        llama_model: list | object | None = None,
         model: list[dict] | dict | None = None,
         seed: list[int] | int | None = None,
         enabled: list[bool] | bool | None = None,
@@ -3834,6 +4045,8 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
         selected_model = str(
             _unwrap_list_scalar(model_config.get("model"), MINIMAX_MODEL)
         )
+        if selected_model == CUSTOM_CLIP_MODEL:
+            return cls._expand_custom_clip(model_config, system_text, user_text, images, video, audio)
         if selected_model == "strata (local)":
             selected_model = OPENAI_COMPATIBLE_MODEL
         selected_api_key = str(
@@ -3862,7 +4075,7 @@ class MultiTrackPromptEnhancer(io.ComfyNode):
                     f"{LLAMA_CPP_INSTALL_URL} to install ComfyUI-llama-cpp_vlm, "
                     "then restart ComfyUI."
                 )
-            selected_llama_model = _unwrap_singleton_container(llama_model, None)
+            selected_llama_model = _unwrap_singleton_container(model_config.get("llama_model"))
             if selected_llama_model is None:
                 raise RuntimeError(
                     "llama_model must be connected when model is llama.cpp (local)."
@@ -4085,7 +4298,7 @@ def _multitrack_prompt_value(content: dict, *, use_source: bool = False) -> str:
     if str(content.get("user_prompt_variant", "a")).lower() == "b":
         field = "user_prompt_b"
     else:
-        field = "user_prompt" if content.get("user_prompt") else "text"
+        field = "user_prompt" if content.get("user_prompt") is not None else "text"
     return refmod_prompt_source(content, field) if use_source else str(content.get(field) or "")
 
 
@@ -4122,7 +4335,7 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
-            node_id="easy multitrackPromptEnhanceToProject",
+            node_id=MULTITRACK_PROMPT_PROJECT_NODE_ID,
             display_name="MultiTrack Prompt Enhance To Project",
             category=CATEGORY_MULTITRACK,
             description=(
@@ -4138,23 +4351,12 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
                     "tracks_info",
                     tooltip="Multitrack project data whose task prompts will be enhanced.",
                 ),
-                TYPE_LLAMACPP_MODEL.Input(
-                    "llama_model",
-                    optional=True,
-                    lazy=True,
-                    raw_link=True,
-                    tooltip=(
-                        "Local llama.cpp model input; evaluated only when the local "
-                        "provider is selected. Requires llama_cpp_instruct_adv from "
-                        f"{LLAMA_CPP_INSTALL_URL}."
-                    ),
-                ),
                 io.DynamicCombo.Input(
                     "model",
                     options=MultiTrackPromptEnhancer._model_options(
                         force_synchronous=True,
                     ),
-                    tooltip="Provider and model used to enhance every task prompt.",
+                    tooltip="Model used to enhance every task prompt.",
                 ),
                 io.Int.Input(
                     "seed",
@@ -4199,7 +4401,6 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
     def execute(
         cls,
         tracks_info: list | dict | str,
-        llama_model: list | object | None = None,
         model: list[dict] | dict | None = None,
         seed: list[int] | int | None = None,
         enabled: list[bool] | bool | None = None,
@@ -4243,12 +4444,27 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
 
         enhanced_prompts: list[object] = []
         expanded_graph: dict[str, dict] = {}
-        segment_progress = ProgressBar(len(tasks)) if len(tasks) > 1 else None
+        clip_graph = GraphBuilder() if selected_model == CUSTOM_CLIP_MODEL else None
+        clip_inputs = _custom_clip_generation_inputs(synchronous_model_config) if clip_graph is not None else {}
+        segment_progress = ProgressBar(len(tasks)) if clip_graph is None and len(tasks) > 1 else None
         if segment_progress is not None:
             segment_progress.update_absolute(0, len(tasks))
         # The enhancer writes prompts back to the timeline in editor numbering.
         task_media_info = {**info, "task_markers": [], "_refmod_context": {"names": []}}
+        if clip_graph is not None:
+            task_media_info.pop(MULTITRACK_RUNTIME_CACHE_KEY, None)
         for task_index in range(len(tasks)):
+            if clip_graph is not None:
+                generator = clip_graph.node(
+                    MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID,
+                    id=f"custom_clip_text_generate_{task_index}",
+                    tracks_info=task_media_info,
+                    task_index=task_index,
+                    **clip_inputs,
+                )
+                enhanced_prompts.append(generator.out(0))
+                continue
+
             task_output = MultiTrackTaskOutput.execute(
                 tracks_info=task_media_info,
                 task_index=task_index,
@@ -4274,7 +4490,6 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
                 images=selected_images,
                 audio=selected_audio,
                 video=selected_video,
-                llama_model=llama_model,
                 model=[segment_model_config],
                 seed=[selected_seed],
                 enabled=[True],
@@ -4285,6 +4500,9 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
                 expanded_graph.update(result.expand)
             if segment_progress is not None:
                 segment_progress.update_absolute(task_index + 1, len(tasks))
+
+        if clip_graph is not None:
+            expanded_graph = clip_graph.finalize()
 
         if expanded_graph:
             graph = GraphBuilder()
@@ -4317,8 +4535,93 @@ class MultiTrackPromptEnhanceToProject(io.ComfyNode):
         )
 
 
+class MultiTrackCustomClipGenerate(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id=MULTITRACK_CUSTOM_CLIP_GENERATE_NODE_ID,
+            display_name="MultiTrack Custom CLIP Generate",
+            category=CATEGORY_MULTITRACK + "/internal",
+            is_dev_only=True,
+            inputs=[
+                io.Clip.Input("clip"),
+                io.Int.Input("max_length", min=1, max=CUSTOM_CLIP_MAX_LENGTH_LIMIT),
+                io.Float.Input("temperature"),
+                io.Boolean.Input("thinking"),
+                io.String.Input("prompt", optional=True),
+                io.String.Input("system_prompt", optional=True),
+                io.AnyType.Input("media", optional=True),
+                TYPE_TRACKS_INFO.Input("tracks_info", optional=True),
+                io.Int.Input("task_index", min=0, optional=True),
+            ],
+            outputs=[io.String.Output("PROMPT")],
+            hidden=[io.Hidden.unique_id],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        clip: "io.Clip.Type",
+        max_length: int,
+        temperature: float,
+        thinking: bool,
+        prompt: str = "",
+        system_prompt: str = "",
+        media: dict[str, list] | None = None,
+        tracks_info: dict | None = None,
+        task_index: int | None = None,
+    ) -> io.NodeOutput:
+        # Materialize references inside inference so decoded frames are never graph cache outputs.
+        if tracks_info is not None:
+            task = MultiTrackTaskOutput.execute(tracks_info, task_index=task_index, prompt_format="api")
+            system_prompt, prompt = task[0], task[1]
+            media = _custom_clip_media(task[4], task[6], task[5], task_index)
+        if media is None:
+            raise ValueError("CLIP prompt generation requires media inputs or project track information.")
+
+        videos = {}
+        for index, video in enumerate(media["videos"], 1):
+            frames = video_frame_batch(video, frame_rate=24, max_size=512)
+            if frames.shape[0] == 0:
+                raise ValueError(f"{_custom_clip_context(task_index)} video {index} contains no frames.")
+            videos[f"video{index}"] = frames
+
+        generator = comfy_nodes.NODE_CLASS_MAPPINGS[TEXT_GENERATE_V2_NODE_ID]
+        if cls.hidden:
+            generator = generator.PREPARE_CLASS_CLONE({
+                "hidden_inputs": {io.Hidden.unique_id: cls.hidden.unique_id},
+            })
+        result = generator.execute(
+            clip=clip,
+            prompt=prompt,
+            system_prompt=system_prompt,
+            max_length=max_length,
+            thinking=thinking,
+            sampling_mode={
+                "sampling_mode": "on",
+                "temperature": temperature,
+                "top_k": 64,
+                "top_p": 0.95,
+                "min_p": 0.05,
+                "repetition_penalty": 1.05,
+                "presence_penalty": 0.0,
+                "seed": 0,
+            },
+            images={f"image{index}": item for index, item in enumerate(media["images"], 1)},
+            audios={f"audio{index}": item for index, item in enumerate(media["audios"], 1)},
+            videos=videos,
+        )
+        text = result[0]
+        if not text.strip():
+            raise ValueError(
+                f"{_custom_clip_context(task_index)} did not produce a final prompt "
+                f"within max_length={max_length} tokens."
+            )
+        return io.NodeOutput(text)
+
+
 class MultiTrackPromptEnhanceToProjectApply(io.ComfyNode):
-    """Apply dynamically expanded local llama.cpp results to project task prompts."""
+    """Apply results from expanded text generation to project task prompts."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -4533,6 +4836,7 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
         selected_latent = latent
         if audio is None:
             return io.NodeOutput(selected_latent)
+        frame_ranges = audio.get("_h3_lock_ranges")
         selected_audio_vae = audio_vae
         selected_strength = float(remix_strength)
         selected_short_audio_mode = str(short_audio_mode)
@@ -4569,6 +4873,14 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
                 waveform, sample_rate, vae_sample_rate
             )
 
+        if frame_ranges is not None:
+            from ..modules.motion_context.core import FPS as H3_NATIVE_FPS
+
+            if selected_frame_rate != H3_NATIVE_FPS:
+                native_samples = max(1, round(waveform.shape[-1] * selected_frame_rate / H3_NATIVE_FPS))
+                waveform = F.interpolate(waveform, size=native_samples, mode="linear", align_corners=False)
+                selected_frame_rate = H3_NATIVE_FPS
+
         prepend_samples = max(
             0,
             round(int(prepend_frames) / selected_frame_rate * vae_sample_rate),
@@ -4601,7 +4913,7 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
 
         strength = max(0.0, min(1.0, selected_strength))
         clean_audio = base_audio_latent if strength == 0.0 else encoded
-        old_video_mask, _ = _split_h3_noise_mask(selected_latent)
+        old_video_mask, old_audio_mask = _split_h3_noise_mask(selected_latent)
         video_mask = (
             torch.ones_like(video_latent, dtype=torch.float32)
             if old_video_mask is None
@@ -4614,6 +4926,18 @@ class EasyMinimaxH3AudioLock(io.ComfyNode):
             fill_value=1.0 - strength,
             dtype=torch.float32,
         )
+        if frame_ranges is not None:
+            clean_audio = base_audio_latent.clone()
+            audio_mask = (
+                torch.ones_like(clean_audio, dtype=torch.float32)
+                if old_audio_mask is None else old_audio_mask.to(clean_audio).float().clone()
+            )
+            for start, end in frame_ranges:
+                first = round((start + prepend_frames) * H3_AUDIO_LATENT_FPS / selected_frame_rate)
+                last = round((end + prepend_frames) * H3_AUDIO_LATENT_FPS / selected_frame_rate)
+                if strength > 0:
+                    clean_audio[..., first:last] = encoded[..., first:last]
+                audio_mask[..., first:last] = 1.0 - strength
 
         try:
             import comfy.nested_tensor

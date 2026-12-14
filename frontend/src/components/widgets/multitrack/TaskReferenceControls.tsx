@@ -82,6 +82,7 @@ export function TaskReferenceControls({
                 size="icon"
                 variant={pressed ? 'secondary' : 'ghost'}
                 data-testid={action.testId}
+                data-multitrack-guide-target={key === 'share' ? 'share' : undefined}
                 className={cn(
                   'h-auto w-auto cursor-pointer bg-background/70 hover:bg-background/90',
                   !inEditor && 'rounded-sm',

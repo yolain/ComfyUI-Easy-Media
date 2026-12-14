@@ -16,19 +16,27 @@ from typing import Any
 
 EDITOR_TYPE = "easy multiTrackEditor"
 PROJECT_TYPE = "easy multitrackProject"
-PROJECT_WIDGETS = {
-    "project_name": 0,
-    "project_save": 1,
-    "segment_start_number": 2,
-    "segment_count": 3,
-    "seed": 4,
-    "control_after_generate": 5,
-    "sampling_plan": 6,
-    "sampling_mode": 7,
-    "1st_pass_only": 8,
-    "disable_2nd_noise": 9,
-    "upscale_by": 10,
-    "upscale_model": 11,
+# DynamicCombo children are serialized immediately after their selector.
+PROJECT_WIDGETS = (
+    "project_name", "project_save", "segment_start_number", "segment_count",
+    "seed", "control_after_generate", "sampling_plan", "sampling_mode",
+    "1st_pass_only", "disable_2nd_noise", "upscale_by", "upscale_model",
+    "enabled_tiling", "ref2va_mode",
+)
+PROJECT_OPTIONS = {
+    "sampling_mode": {
+        "single": {}, "dual": {}, "passthrough": {},
+        "selflift": {"transition_ratio": 0.6, "lowres_scale": 0.6},
+    },
+    "enabled_tiling": {"false": {}, "true": {"tile_count": 2}},
+    "ref2va_mode": {
+        "auto": {}, "native": {},
+        "custom": {"enable_codecopsd": True, "vlm_bf16": True, "disable_ref_cache": False},
+    },
+}
+PROJECT_CHILDREN = {
+    child: parent for parent, options in PROJECT_OPTIONS.items()
+    for defaults in options.values() for child in defaults
 }
 RESIZE_METHODS = {
     "stretch",
@@ -92,6 +100,8 @@ def choose_project(workflow: dict[str, Any], requested_id: Any = None) -> dict[s
     if requested_id is not None:
         return node_by_id(workflow, int(requested_id), PROJECT_TYPE)
     projects = nodes_by_type(workflow, PROJECT_TYPE)
+    if not projects:
+        raise WorkflowError("No MultiTrack Project node found. Use an editor-only plan.")
     if len(projects) != 1:
         ids = [node.get("id") for node in projects]
         raise WorkflowError(f"Project node is ambiguous; candidates: {ids}")
@@ -120,10 +130,10 @@ def linked_editor_id(workflow: dict[str, Any], project: dict[str, Any]) -> int |
 
 def choose_editor(
     workflow: dict[str, Any],
-    project: dict[str, Any],
+    project: dict[str, Any] | None,
     requested_id: Any = None,
 ) -> dict[str, Any]:
-    linked_id = linked_editor_id(workflow, project)
+    linked_id = linked_editor_id(workflow, project) if project else None
     if requested_id is not None:
         editor = node_by_id(workflow, int(requested_id), EDITOR_TYPE)
         if linked_id is not None and editor.get("id") != linked_id:
@@ -208,11 +218,11 @@ def validate_resolution_patch(value: Any) -> tuple[list[Any], dict[str, Any]]:
             if (
                 not isinstance(dimension, int)
                 or isinstance(dimension, bool)
-                or dimension < 64
+                or dimension < 32
                 or dimension > 8096
             ):
                 raise WorkflowError(
-                    f"editor.resolution.{field} must be an integer from 64 to 8096"
+                    f"editor.resolution.{field} must be an integer from 32 to 8096"
                 )
             named[f"resolution.{field}"] = dimension
             flattened.append(dimension)
@@ -279,12 +289,64 @@ def sync_named_editor_widgets(
         named["track_data"] = track_data_value
 
 
+def selected_task_ranges(
+    tasks: list[dict[str, Any]], markers: list[dict[str, Any]], timeline_end: int,
+    start_index: int, count: int, sampling_mode: str,
+) -> list[tuple[int, int]]:
+    """Match H3 Project numbering before checking locked media for each member."""
+    tasks.sort(key=lambda task: task["start_frame"])
+    entries = [(t["start_frame"], t["end_frame"], t["content"]) for t in tasks]
+    boundaries = sorted({
+        marker["frame"] for marker in markers if isinstance(marker, dict)
+        and isinstance(marker.get("frame"), int) and 0 < marker["frame"] <= timeline_end
+    })
+    if boundaries and entries:
+        # A marker interval takes its prompt and continuity from the most overlapping task.
+        cuts = [0, *boundaries]
+        if cuts[-1] < timeline_end:
+            cuts.append(timeline_end)
+        entries = [
+            (start, end, max(entries, key=lambda t: max(0, min(t[1], end) - max(t[0], start)))[2])
+            for start, end in zip(cuts, cuts[1:])
+        ]
+
+    groups: list[list[tuple[int, int, dict[str, Any]]]] = []
+    for entry in entries:
+        if sampling_mode == "passthrough" or entry[2].get("continuity_mode") != "context_window":
+            groups.append([entry])
+        elif not groups:
+            raise WorkflowError("context_window requires a preceding generated task")
+        else:
+            groups[-1].append(entry)
+
+    ranges = []
+    for index, group in enumerate(groups[start_index:], start=start_index):
+        if count >= 0 and index >= start_index + count:
+            break
+        if len(group) > 1:
+            if sampling_mode == "selflift" or any(c.get("task_mode") == "passthrough" for _, _, c in group):
+                raise WorkflowError("context_window requires generated tasks and single or dual sampling")
+            start, end, root = group[0]
+            if index > 0 and root.get("continuity_mode") == "context_drift":
+                raise WorkflowError("context_window cannot follow a drift control root")
+            duration = end - start
+            if any(b - a != duration for a, b, _ in group[1:-1]):
+                raise WorkflowError("All but the last task in a context_window must have equal durations")
+            # H3 rounds the window to the nearest 17k+5 grid point.
+            window = 5 + 17 * round((duration - 5) / 17)
+            if window < 22 or group[-1][1] - start <= window:
+                raise WorkflowError("context_window requires at least 22 snapped frames and a longer total span")
+        ranges.extend((a, b) for a, b, _ in group)
+    return ranges
+
+
 def validate_track_data(
     data: dict[str, Any],
     *,
     recalculate: bool,
     segment_start_index: int = 0,
     segment_count: int = -1,
+    sampling_mode: str = "single",
 ) -> None:
     tracks = data.get("tracks")
     frame_rate = data.get("frame_rate")
@@ -309,7 +371,7 @@ def validate_track_data(
     segment_ids: set[str] = set()
     locked_media_tracks: list[tuple[str, int, str]] = []
     shared_media_references: list[tuple[str, str, str]] = []
-    task_ranges: list[tuple[int, int]] = []
+    tasks: list[dict[str, Any]] = []
     max_end = 0
     for track_index, track in enumerate(tracks):
         if not isinstance(track, dict):
@@ -356,7 +418,7 @@ def validate_track_data(
             previous_end = end
             max_end = max(max_end, end)
             if track_type == "task":
-                task_ranges.append((start, end))
+                tasks.append(segment)
             content = segment.get("content")
             if not isinstance(content, dict):
                 raise WorkflowError(f"{where}.content must be an object")
@@ -364,10 +426,10 @@ def validate_track_data(
                 raise WorkflowError(f"{where}.content.media_type must be {track_type!r}")
             if track_type == "task" and "continuity_mode" in content:
                 continuity_mode = content.get("continuity_mode")
-                if continuity_mode not in {"shot", "context", "context_drift", "context_swap"}:
+                if continuity_mode not in {"shot", "context", "context_drift", "context_window", "context_swap"}:
                     raise WorkflowError(
                         f"{where}.content.continuity_mode must be 'shot', 'context', "
-                        "'context_drift', or 'context_swap'"
+                        "'context_drift', 'context_window', or 'context_swap'"
                     )
                 if continuity_mode == "context_swap":
                     content["continuity_mode"] = "context_drift"
@@ -428,9 +490,12 @@ def validate_track_data(
             "Each audio/video track may contain only one shared reference; found multiple in "
             f"{duplicate_shared_media_tracks}"
         )
-    selected_task_ranges = task_ranges[segment_start_index:]
-    if segment_count >= 0:
-        selected_task_ranges = selected_task_ranges[:segment_count]
+    markers = data.get("task_markers", [])
+    if not isinstance(markers, list):
+        raise WorkflowError("track_data.task_markers must be an array")
+    task_ranges = selected_task_ranges(
+        tasks, markers, max_end, segment_start_index, segment_count, sampling_mode,
+    )
     # A complete audio master drives the project even when a motion reference
     # starts later. Runtime only applies a locked video where it overlaps.
     master_audio_ranges: list[tuple[int, int]] = []
@@ -443,10 +508,10 @@ def validate_track_data(
                 master_audio_ranges[-1] = (master_audio_ranges[-1][0], end)
             else:
                 master_audio_ranges.append((start, end))
-    complete_audio_master = bool(selected_task_ranges) and all(
+    complete_audio_master = bool(task_ranges) and all(
         any(audio_start <= start and audio_end >= end
             for audio_start, audio_end in master_audio_ranges)
-        for start, end in selected_task_ranges
+        for start, end in task_ranges
     )
     for locked_id, locked_index, locked_type in locked_media_tracks:
         locked_segments = tracks[locked_index].get("segments", [])
@@ -463,7 +528,7 @@ def validate_track_data(
             continue
         uncovered_task_ranges = [
             (task_start, task_end)
-            for task_start, task_end in selected_task_ranges
+            for task_start, task_end in task_ranges
             if not any(
                 int(audio_segment.get("start_frame", 0)) < task_end
                 and int(audio_segment.get("end_frame", 0)) > task_start
@@ -485,13 +550,26 @@ def validate_track_data(
 
 
 def validate_project_patch(patch: dict[str, Any]) -> None:
-    unknown = sorted(set(patch) - ({"node_id"} | set(PROJECT_WIDGETS)))
+    unknown = sorted(set(patch) - ({"node_id"} | set(PROJECT_WIDGETS) | set(PROJECT_CHILDREN)))
     if unknown:
         raise WorkflowError(f"Unsupported project fields: {unknown}")
     if "project_save" in patch and patch["project_save"] not in {"new", "override"}:
         raise WorkflowError("project_save must be 'new' or 'override'")
-    if "sampling_mode" in patch and patch["sampling_mode"] not in {"single", "dual"}:
-        raise WorkflowError("sampling_mode must be 'single' or 'dual'")
+    for field, options in PROJECT_OPTIONS.items():
+        if field in patch and (not isinstance(patch[field], str) or patch[field] not in options):
+            raise WorkflowError(f"{field} must be one of {list(options)}")
+    for field in ("enable_codecopsd", "vlm_bf16", "disable_ref_cache", "1st_pass_only", "disable_2nd_noise"):
+        if field in patch and not isinstance(patch[field], bool):
+            raise WorkflowError(f"{field} must be a boolean")
+    for field, low, high in (
+        ("transition_ratio", 0.05, 0.95), ("lowres_scale", 0.25, 1.0),
+        ("tile_count", 2, 8), ("upscale_by", 1.0, 8.0),
+    ):
+        if field in patch:
+            value = patch[field]
+            kinds = (int,) if field == "tile_count" else (int, float)
+            if isinstance(value, bool) or not isinstance(value, kinds) or not low <= value <= high:
+                raise WorkflowError(f"{field} must be between {low} and {high}")
     if "segment_start_number" in patch:
         value = patch["segment_start_number"]
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -500,6 +578,78 @@ def validate_project_patch(patch: dict[str, Any]) -> None:
         value = patch["segment_count"]
         if not isinstance(value, int) or isinstance(value, bool) or value < -1:
             raise WorkflowError("segment_count must be -1 or a non-negative integer")
+
+
+def project_values(project: dict[str, Any]) -> dict[str, Any]:
+    widgets = project.get("widgets_values")
+    if not isinstance(widgets, list):
+        raise WorkflowError(f"Project {project.get('id')} must have positional widgets")
+    # Some frontends serialize the Project preview after the sampling widgets.
+    named = project.get("widgets_values_named")
+    if (isinstance(named, dict) and "easy-media-sampling-preview" in named
+            and widgets and widgets[-1] == named["easy-media-sampling-preview"]):
+        widgets = widgets[:-1]
+    values: dict[str, Any] = {}
+    index = 0
+    for field in PROJECT_WIDGETS:
+        # Older exports end before tiling or Ref2VA.
+        if index == len(widgets) and field in ("enabled_tiling", "ref2va_mode"):
+            break
+        if index >= len(widgets):
+            raise WorkflowError(f"Missing Project widget {field}")
+        value = widgets[index]
+        index += 1
+        values[field] = value
+        if field in PROJECT_OPTIONS:
+            options = PROJECT_OPTIONS[field]
+            if not isinstance(value, str) or value not in options:
+                raise WorkflowError(f"Unsupported Project {field}: {value!r}")
+            for child in options[value]:
+                if index >= len(widgets):
+                    raise WorkflowError(f"Missing Project widget {child}")
+                values[child] = widgets[index]
+                index += 1
+    if index != len(widgets):
+        raise WorkflowError(f"Project {project.get('id')} has an incompatible widget layout")
+    return values
+
+
+def patch_project(
+    project: dict[str, Any], patch: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    before = project_values(project)
+    values = {**before, **patch}
+    # Only extend legacy arrays when a new option is requested.
+    if "ref2va_mode" in values:
+        values.setdefault("enabled_tiling", "false")
+    after: dict[str, Any] = {}
+    for field in PROJECT_WIDGETS:
+        if field not in values:
+            continue
+        after[field] = values[field]
+        if field in PROJECT_OPTIONS:
+            for child, default in PROJECT_OPTIONS[field][values[field]].items():
+                after[child] = values.get(child, default)
+    for child in PROJECT_CHILDREN:
+        if child in patch and child not in after:
+            raise WorkflowError(f"{child} is inactive for the selected {PROJECT_CHILDREN[child]}")
+
+    changes = {
+        key: {"from": before.get(key), "to": after.get(key)}
+        for key in sorted(before.keys() | after.keys()) if before.get(key) != after.get(key)
+    }
+    project["widgets_values"][:len(before)] = after.values()
+    named = project.get("widgets_values_named")
+    if isinstance(named, dict):
+        for key in changes.keys() | (patch.keys() - {"node_id"}):
+            name = f"{PROJECT_CHILDREN[key]}.{key}" if key in PROJECT_CHILDREN else key
+            if key == "control_after_generate" and "fixed" in named:
+                name = "fixed"
+            if key in after:
+                named[name] = after[key]
+            else:
+                named.pop(name, None)
+    return after, changes
 
 
 def apply_plan(
@@ -524,9 +674,13 @@ def apply_plan(
     validate_project_patch(project_patch)
 
     result = copy.deepcopy(workflow)
-    project = choose_project(result, project_patch.get("node_id"))
+    project = None
+    if project_patch or nodes_by_type(result, PROJECT_TYPE):
+        project = choose_project(result, project_patch.get("node_id"))
     editor = choose_editor(result, project, editor_patch.get("node_id"))
-    target_ids = {int(project["id"]), int(editor["id"])}
+    target_ids = {int(editor["id"])}
+    if project:
+        target_ids.add(int(project["id"]))
     before_widgets = {
         int(node["id"]): {
             "widgets_values": copy.deepcopy(node.get("widgets_values")),
@@ -534,25 +688,12 @@ def apply_plan(
         }
         for node in result.get("nodes", []) if node.get("id") in target_ids
     }
-    widgets = project.get("widgets_values")
-    if not isinstance(widgets, list) or len(widgets) < len(PROJECT_WIDGETS):
-        widget_count = len(widgets) if isinstance(widgets, list) else 0
-        raise WorkflowError(
-            f"Project {project.get('id')} widget schema is incompatible; found {widget_count} values"
-        )
-    selected_start_number = int(
-        project_patch.get(
-            "segment_start_number",
-            widgets[PROJECT_WIDGETS["segment_start_number"]],
-        )
-    )
-    selected_start_index = selected_start_number - 1
-    selected_segment_count = int(
-        project_patch.get(
-            "segment_count",
-            widgets[PROJECT_WIDGETS["segment_count"]],
-        )
-    )
+    settings, project_changes = patch_project(project, project_patch) if project else ({}, {})
+    selected_start_index = int(settings.get("segment_start_number", 1)) - 1
+    selected_segment_count = int(settings.get("segment_count", -1))
+
+    if settings.get("sampling_mode") == "dual" and settings.get("1st_pass_only") and selected_segment_count != 0:
+        selected_segment_count = 1
 
     track_index, current_track_data = track_data_widget(editor)
     editor_widgets = editor.get("widgets_values")
@@ -570,28 +711,22 @@ def apply_plan(
         resolution_values, resolution_named = validate_resolution_patch(
             editor_patch["resolution"]
         )
-    if "track_data" in editor_patch:
-        next_track_data = copy.deepcopy(editor_patch["track_data"])
-        if not isinstance(next_track_data, dict):
-            raise WorkflowError("editor.track_data must be an object")
-        validate_track_data(
-            next_track_data,
-            recalculate=editor_patch.get("recalculate_total_length", True) is not False,
-            segment_start_index=selected_start_index,
-            segment_count=selected_segment_count,
-        )
-        serialized_track_data = json.dumps(
+    update_data = "track_data" in editor_patch
+    next_track_data = copy.deepcopy(editor_patch["track_data"]) if update_data else current_track_data
+    if not isinstance(next_track_data, dict):
+        raise WorkflowError("editor.track_data must be an object")
+    validate_track_data(
+        next_track_data,
+        recalculate=update_data and editor_patch.get("recalculate_total_length", True) is not False,
+        segment_start_index=selected_start_index,
+        segment_count=selected_segment_count,
+        sampling_mode=settings.get("sampling_mode", "single"),
+    )
+    if update_data:
+        editor_widgets[track_index] = json.dumps(
             next_track_data, ensure_ascii=False, separators=(",", ":")
         )
-        editor_widgets[track_index] = serialized_track_data
-    else:
-        serialized_track_data = editor_widgets[track_index]
-        validate_track_data(
-            current_track_data,
-            recalculate=False,
-            segment_start_index=selected_start_index,
-            segment_count=selected_segment_count,
-        )
+    serialized_track_data = editor_widgets[track_index]
     if resolution_values is not None:
         editor["widgets_values"] = (
             resolution_values
@@ -606,19 +741,6 @@ def apply_plan(
         format_value=next_format if "format" in editor_patch else None,
         track_data_value=serialized_track_data if "track_data" in editor_patch else None,
     )
-
-    project_changes: dict[str, dict[str, Any]] = {}
-    project_named = project.get("widgets_values_named")
-    for field, index in PROJECT_WIDGETS.items():
-        if field not in project_patch:
-            continue
-        old = widgets[index]
-        new = project_patch[field]
-        widgets[index] = new
-        if isinstance(project_named, dict):
-            project_named[field] = new
-        if old != new:
-            project_changes[field] = {"from": old, "to": new}
 
     original_without_targets = copy.deepcopy(workflow)
     result_without_targets = copy.deepcopy(result)
@@ -640,7 +762,7 @@ def apply_plan(
     changed_nodes = [node_id for node_id in sorted(target_ids) if before_widgets[node_id] != after_widgets[node_id]]
     report = {
         "editor_node_id": editor["id"],
-        "project_node_id": project["id"],
+        "project_node_id": project["id"] if project else None,
         "changed_node_ids": changed_nodes,
         "node_count": len(result.get("nodes", [])),
         "link_count": len(result.get("links", [])),
@@ -689,11 +811,7 @@ def inspect_workflow(workflow: dict[str, Any]) -> dict[str, Any]:
     project_items: list[dict[str, Any]] = []
     for project in projects:
         linked_id = linked_editor_id(workflow, project)
-        widgets = project.get("widgets_values", [])
-        values = {
-            name: widgets[index] if index < len(widgets) else None
-            for name, index in PROJECT_WIDGETS.items()
-        }
+        values = project_values(project)
         project_items.append({"id": project.get("id"), "editor_id": linked_id, **values})
     editor_items: list[dict[str, Any]] = []
     for editor in editors:

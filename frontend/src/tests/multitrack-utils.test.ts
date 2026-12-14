@@ -16,6 +16,7 @@ import {
   formatMultiTrackTime,
   getActivePreviewVideoSegment,
   getActivePreviewAudioSources,
+  getContextWindowTasks,
   getMultiTrackTaskModeLabel,
   getSelectedMultiTrackSegment,
   frameToSeconds,
@@ -30,6 +31,7 @@ import {
   parseMultiTrackDurationTimecode,
   parseMultiTrackPreviewResolution,
   remapTrackDataFrameRate,
+  reconcileReferenceVideoTiming,
   resizeTaskSegmentEnd,
   secondsToFrame,
   setMultiTrackAudioTrackLock,
@@ -42,6 +44,25 @@ import {
 } from '@/lib/multitrack-utils'
 
 describe('multitrack utilities', () => {
+  it('numbers context window children under the same project segment', () => {
+    const data = createDefaultTrackData()
+    const taskTrack = data.tracks[0]
+    taskTrack.segments = (['shot', 'context_window', 'context_window', 'shot'] as const).map((mode, index) => ({
+      id: `task-${index}`,
+      start_frame: index * 124,
+      end_frame: (index + 1) * 124,
+      color: taskTrack.color,
+      content: { media_type: 'none', continuity_mode: mode },
+    }))
+    expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '1-2', '1-3', '2'])
+    expect(getContextWindowTasks(data)[2].canJoin).toBe(true)
+
+    taskTrack.segments[1].end_frame = 230
+    expect(getContextWindowTasks(data)[2].canJoin).toBe(false)
+    taskTrack.segments[1].content.continuity_mode = 'shot'
+    expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '2', '2-2', '3'])
+  })
+
   it('merges consecutive selected task segments using the first segment with prompt or active images', () => {
     const data = createDefaultTrackData()
     const taskTrack = data.tracks[0]
@@ -745,6 +766,45 @@ describe('multitrack utilities', () => {
       segment: { id: 'second-video' },
       localTime: 119 / 24,
     })
+  })
+
+  it('preserves the original trim through sampling changes, serialization, output FPS changes and locking', () => {
+    const data = createDefaultTrackData()
+    const videoTrack = data.tracks[1]
+    videoTrack.segments = [{
+      id: 'reference',
+      start_frame: 12,
+      end_frame: 144,
+      origin_start_frame: 0,
+      color: videoTrack.color,
+      content: { media_type: 'video', duration: 6, reference_fps: 4, reference_interval: 3 },
+    }]
+    const retime = (value: typeof data) => reconcileReferenceVideoTiming(normalizeTrackData(value), 'MiniMax')
+    const restored = retime(JSON.parse(JSON.stringify(data)))
+    const clip = restored.tracks[1].segments[0]
+    expect(clip.end_frame).toBe(60)
+    expect(clip.content.reference_source_range).toEqual({ start: 0.5, end: 6 })
+    expect(getActivePreviewVideoSegment(restored, 17, null, 'MiniMax')?.localTime).toBe(0.5)
+    expect(getActivePreviewVideoSegment(restored, 18, null, 'MiniMax')?.referenceSample).toMatchObject({
+      baseFps: 4, baseFrame: 5, fps: 4, frame: 1,
+    })
+    expect(getActivePreviewVideoSegment(restored, 59, null, 'MiniMax')?.localTime).toBe(5.75)
+    expect(retime(updateMultiTrackSegmentContent(restored, clip.id, { reference_interval: 2 }))
+      .tracks[1].segments[0].end_frame).toBe(78)
+    expect(retime(updateMultiTrackSegmentContent(restored, clip.id, { reference_interval: 1 }))
+      .tracks[1].segments[0].end_frame).toBe(144)
+    expect(retime(updateMultiTrackSegmentContent(restored, clip.id, { reference_fps: 1, reference_interval: 1 }))
+      .tracks[1].segments[0].end_frame).toBe(132)
+    const remapped = retime(remapTrackDataFrameRate(restored, 60))
+    expect(remapped.tracks[1].segments[0].end_frame).toBe(150)
+    expect(getActivePreviewVideoSegment(remapped, 45, null, 'MiniMax')?.localTime).toBe(1.25)
+    const locked = retime(setMultiTrackAudioTrackLock(restored, videoTrack.id, true))
+    expect(locked.tracks[1].segments[0].end_frame).toBe(144)
+    expect(getActivePreviewVideoSegment(locked, 17, null, 'MiniMax')?.localTime).toBe(17 / 24)
+    expect(retime(setMultiTrackAudioTrackLock(locked, videoTrack.id, false)).tracks[1].segments[0].end_frame).toBe(60)
+    expect(retime(updateMultiTrackSegmentContent(restored, clip.id, { reference_fps: undefined }))
+      .tracks[1].segments[0].end_frame).toBe(56)
+    expect(reconcileReferenceVideoTiming(restored, 'Wan').tracks[1].segments[0].end_frame).toBe(144)
   })
 
   it('collects all active audio sources and applies track solo, mute, and dB settings', () => {

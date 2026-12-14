@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Download, ExternalLink, Loader2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { useCanvasScale } from '@/hooks/use-canvas-scale'
 import { useElementWidth } from '@/hooks/use-element-width'
+import { useMultiTrackGuide } from '@/hooks/use-multitrack-guide'
 import { useMultiTrackHistory } from '@/hooks/use-multitrack-history'
 import { useMultiTrackResolutionInput } from '@/hooks/use-multitrack-resolution-input'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, translate } from '@/lib/i18n'
+import type { MultiTrackGuideAction } from '@/lib/multitrack-guide'
+import { taskImagesFromContent } from '@/lib/task-image-utils'
 import {
   addDefaultTaskSegmentIfRangeEmpty,
   calculateReplacementAudioEndFrame,
@@ -19,7 +22,10 @@ import {
   deleteSegmentsWithLinkedTasks,
   deleteSegmentWithLinkedTasks,
   distributeMultiTrackSegmentsEvenly,
+  getContextWindowTasks,
   getMultiTrackTrackHeight,
+  getReferenceSampleRate,
+  getReferenceSourceBoundary,
   getInheritedTaskSegmentContent,
   getSelectedMultiTrackSegment,
   mergeSelectedTaskSegments,
@@ -30,6 +36,7 @@ import {
   moveSelectedSegments,
   moveSegmentBetweenCompatibleTracks,
   normalizeTrackData,
+  reconcileReferenceVideoTiming,
   remapFrameToRate,
   remapTrackDataFrameRate,
   resizeTaskSegmentEnd,
@@ -80,6 +87,7 @@ import { adjustMultiTrackEditorNodeHeight } from '@/lib/timeline-node-size'
 import type { MultiTrack, MultiTrackSegment, MultiTrackSegmentContent, MultiTrackSourceType, MultiTrackTaskImage, MultiTrackType, TrackData } from '@/types/multitrack'
 import { MultiTrackRuler, MULTITRACK_LEFT_GUTTER, MULTITRACK_RIGHT_RESERVE } from './multitrack/MultiTrackRuler'
 import { MultiTrackToolbar } from './multitrack/MultiTrackToolbar'
+import { MultiTrackGuide } from './multitrack/MultiTrackGuide'
 import { PreviewArea } from './multitrack/PreviewArea'
 import { SplitTaskSegmentDialog } from './multitrack/SplitTaskSegmentDialog'
 import { TrackArea } from './multitrack/TrackArea'
@@ -133,7 +141,17 @@ function getTrackLayoutHeight(data: TrackData): number {
 }
 
 export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactWidgetProps<TrackData>>) {
-  const committedData = ensureTrackData(value)
+  const editorRef = useRef<HTMLDivElement>(null)
+  const { guideStep, guideStepCompleted, setGuideStep, completeGuideStep, openGuide, startGuideOnFirstClick } = useMultiTrackGuide()
+  const resolutionInput = useMultiTrackResolutionInput(node)
+  const normalizedData = useMemo(() => ensureTrackData(value), [value])
+  const committedData = useMemo(
+    () => reconcileReferenceVideoTiming(normalizedData, resolutionInput.format),
+    [normalizedData, resolutionInput.format],
+  )
+  useEffect(() => {
+    if (committedData !== normalizedData) onChange(committedData)
+  }, [committedData, normalizedData, onChange])
   const committedDataKey = JSON.stringify(committedData)
   const [resizePreviewData, setResizePreviewData] = useState<TrackData | null>(null)
   const data = resizePreviewData ?? committedData
@@ -166,7 +184,13 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const timelineWidth = Math.max(1, useElementWidth(timelineContainerRef))
   const scaledTimelineWidth = timelineWidth * zoom
   const canvasScale = useCanvasScale(app)
-  const resolutionInput = useMultiTrackResolutionInput(node)
+  const windowTasks = useMemo(
+    () => resolutionInput.format === 'MiniMax' ? getContextWindowTasks(data) : [],
+    [data, resolutionInput.format],
+  )
+  const hasWindowTasks = windowTasks.some((task) => task.isChild)
+  const windowTaskLabels = hasWindowTasks ? new Map([...windowTasks].reverse().map((task) => [task.id, task.label])) : undefined
+  const windowMarkerLabels = hasWindowTasks ? new Map(windowTasks.map((task) => [task.end, task.label])) : undefined
   // React's wheel listener can be passive; cancel native scrolling before moving the timeline.
   // useLayoutEffect attaches the non-passive listener before paint so the very first wheel
   // gesture on the timeline is intercepted rather than falling through to native scroll.
@@ -257,8 +281,18 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const t = (path: string, params?: Record<string, string | number>) => translate(locale, path, params)
   const missingModelDirectoryName = missingModel?.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? ''
 
-  function commitNormalizedTrackChange(nextData: TrackData) {
-    commitTrackChange(normalizeTrackData(nextData))
+  function commitNormalizedTrackChange(nextData: TrackData, ...guideActions: MultiTrackGuideAction[]) {
+    const previous = dataRef.current
+    commitTrackChange(reconcileReferenceVideoTiming(normalizeTrackData(nextData), resolutionInput.format))
+    if (guideActions.length > 0 && dataRef.current !== previous) completeGuideStep(...guideActions)
+  }
+
+  function hasAddedTaskImage(segmentId: string, images: MultiTrackTaskImage[] | undefined) {
+    if (!images?.length) return false
+    const task = getSelectedMultiTrackSegment(dataRef.current, segmentId)
+    if (task?.trackType !== 'task') return false
+    const previousIds = new Set(taskImagesFromContent(task.segment.content.images).map((image) => image.id))
+    return images.some((image) => !image.shared_reference && !previousIds.has(image.id))
   }
 
   function setSingleSelectedSegment(segmentId: string | null) {
@@ -517,15 +551,14 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
     const taskSyncedTracks = requestedStartFrame === undefined
       ? videoUpdatedTracks
       : syncMatchingTasksToPrimaryVideoTrack(latestData.tracks, videoUpdatedTracks)
-    const updatedTracks = addedVideoRange.added
-      ? addDefaultTaskSegmentIfRangeEmpty(taskSyncedTracks, addedVideoRange.startFrame, addedVideoRange.endFrame)
-      : taskSyncedTracks
+    if (!addedVideoRange.added) return
+    const updatedTracks = addDefaultTaskSegmentIfRangeEmpty(taskSyncedTracks, addedVideoRange.startFrame, addedVideoRange.endFrame)
 
     commitNormalizedTrackChange({
       ...latestData,
       tracks: updatedTracks,
       total_length: calculateTotalLength(updatedTracks, latestData.frame_rate),
-    })
+    }, 'video')
   }
 
   async function handleAddAudio(
@@ -548,6 +581,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
       }
     }
     const latestData = dataRef.current
+    if (!latestData.tracks.some((track) => track.id === trackId && track.type === 'audio')) return
     const updatedTracks = latestData.tracks.map((track) => {
       if (track.id !== trackId || track.type !== 'audio') return track
       const startFrame = requestedStartFrame === undefined
@@ -571,7 +605,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
         })(),
       }
     })
-    commitNormalizedTrackChange({ ...latestData, tracks: updatedTracks, total_length: calculateTotalLength(updatedTracks, latestData.frame_rate) })
+    commitNormalizedTrackChange({ ...latestData, tracks: updatedTracks, total_length: calculateTotalLength(updatedTracks, latestData.frame_rate) }, 'audio')
   }
 
   async function handleReplaceAudio(
@@ -800,16 +834,18 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
     requestedEndFrame?: number,
     images?: MultiTrackTaskImage[],
   ) {
-    const updatedTracks = data.tracks.map((track) => {
+    const latestData = dataRef.current
+    if (!latestData.tracks.some((track) => track.id === trackId && track.type === 'task')) return
+    const updatedTracks = latestData.tracks.map((track) => {
       if (track.id !== trackId || track.type !== 'task') return track
       const startFrame = requestedStartFrame === undefined
         ? snapTimeToFrame(
             track.segments.reduce((max, segment) => Math.max(max, segment.end_frame), 0),
-            data.frame_rate,
+            latestData.frame_rate,
           )
         : Math.max(0, Math.round(requestedStartFrame))
       const endFrame = requestedEndFrame === undefined
-        ? startFrame + Math.max(1, secondsToFrame(5, data.frame_rate))
+        ? startFrame + Math.max(1, secondsToFrame(5, latestData.frame_rate))
         : Math.max(startFrame + 1, Math.round(requestedEndFrame))
       const nextSegment: MultiTrackSegment = {
         id: uuid(),
@@ -831,10 +867,10 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
     })
 
     commitNormalizedTrackChange({
-      ...data,
+      ...latestData,
       tracks: updatedTracks,
-      total_length: calculateTotalLength(updatedTracks, data.frame_rate),
-    })
+      total_length: calculateTotalLength(updatedTracks, latestData.frame_rate),
+    }, 'task', ...(images?.length ? ['image'] as const : []))
   }
 
   function handleAddSubtitleSegment(trackId: string, requestedStartFrame?: number, requestedEndFrame?: number) {
@@ -1014,6 +1050,32 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
             ? Math.max(1, snapSecondsToFrame(segment.content.duration, sourceData.frame_rate))
             : Number.POSITIVE_INFINITY
 
+          const sourceRange = segment.content.reference_source_range
+          const sampleRate = resolutionInput.format === 'MiniMax' && track.audio_locked !== true
+            ? getReferenceSampleRate(segment.content, sourceData.frame_rate)
+            : undefined
+          if (sourceRange) {
+            const fps = sourceData.frame_rate
+            const min = edge === 'start' ? (prevSegment?.end_frame ?? 0) : segment.start_frame + 1
+            const max = edge === 'start' ? segment.end_frame - 1 : (nextSegment?.start_frame ?? Infinity)
+            const frame = Math.max(min, Math.min(Math.round(nextTime), max))
+            const boundary = sampleRate === undefined
+              ? (edge === 'start' ? sourceRange.start + (frame - segment.start_frame) / fps
+                : sourceRange.end + (frame - segment.end_frame) / fps)
+              : getReferenceSourceBoundary(segment, frame, fps)
+            const range = {
+              ...sourceRange,
+              [edge]: Math.max(0, Math.min(segment.content.duration ?? Infinity, boundary)),
+            }
+            if (range.end <= range.start || range[edge] === sourceRange[edge]) return segment
+            return {
+              ...segment,
+              start_frame: edge === 'start' ? frame : segment.start_frame,
+              end_frame: edge === 'end' ? frame : segment.end_frame,
+              content: { ...segment.content, reference_source_range: range },
+            }
+          }
+
           if (edge === 'start') {
             const nextStart = snapTimeToFrame(nextTime, sourceData.frame_rate)
             const minStart = Math.max(0, prevSegment?.end_frame ?? 0, segment.end_frame - sourceDuration)
@@ -1045,11 +1107,11 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
       resizedTracks,
       segmentId,
     )
-    return {
+    return reconcileReferenceVideoTiming({
       ...sourceData,
       tracks: updatedTracks,
       total_length: calculateTotalLength(updatedTracks, sourceData.frame_rate),
-    }
+    }, resolutionInput.format)
   }
 
   function snappedResizeTime(segmentId: string, edge: 'start' | 'end', nextTime: number, brakeDistanceFrames: number): number {
@@ -1109,6 +1171,10 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
 
   function handleSelectedSegmentContentChange(patch: Partial<MultiTrackSegmentContent>) {
     if (!selectedSegmentId) return
+    if (patch.continuity_mode !== undefined) {
+      handleTrackSegmentsContentChange([{ segmentId: selectedSegmentId, patch }])
+      return
+    }
     if (selectedSegment?.trackType === 'subtitle' && patch.subtitle_style) {
       const { subtitle_style: subtitleStyle, ...selectedSegmentPatch } = patch
       const hasSelectedSegmentPatch = Object.keys(selectedSegmentPatch).length > 0
@@ -1132,7 +1198,8 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
       })
       return
     }
-    commitNormalizedTrackChange(updateMultiTrackSegmentContent(data, selectedSegmentId, patch))
+    const nextData = updateMultiTrackSegmentContent(data, selectedSegmentId, patch)
+    commitNormalizedTrackChange(nextData, ...(hasAddedTaskImage(selectedSegmentId, patch.images) ? ['image'] as const : []))
   }
 
   function handleTrackSegmentsContentChange(updates: Array<{ segmentId: string; patch: Partial<MultiTrackSegmentContent> }>) {
@@ -1151,10 +1218,18 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
         }
       }),
     }))
-    commitNormalizedTrackChange({
-      ...data,
-      tracks: updatedTracks,
-    })
+    const nextData = { ...data, tracks: updatedTracks }
+    if (updates.some(({ patch }) => patch.continuity_mode === 'context_window')) {
+      const invalid = getContextWindowTasks(nextData).some((task) => (
+        updateMap.get(task.id)?.continuity_mode === 'context_window' && !task.canJoin
+      ))
+      if (invalid) {
+        app.extensionManager?.toast?.add({ severity: 'warn', summary: t('multitrack.contextWindowUnavailable') })
+        return
+      }
+    }
+    const addedImage = updates.some(({ segmentId, patch }) => hasAddedTaskImage(segmentId, patch.images))
+    commitNormalizedTrackChange(nextData, ...(addedImage ? ['image'] as const : []))
   }
 
   function handleTaskTrackSegmentsChange(segments: MultiTrackSegment[]) {
@@ -1435,11 +1510,14 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
     <LocaleContext.Provider value={locale}>
       <TooltipProvider>
         <div
+          ref={editorRef}
           className="relative flex h-full w-full min-w-0 max-w-full flex-col overflow-hidden rounded text-foreground font-sans text-xs select-none"
           aria-busy={isSmartSplitting || isRecognizingSubtitles}
+          onClickCapture={startGuideOnFirstClick}
         >
           <PreviewArea
             data={data}
+            windowTasks={windowTasks}
             currentTime={currentTime}
             selectedSegment={previewSelectedSegment}
             isPlaying={isPlaying}
@@ -1474,6 +1552,8 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
             canAddTaskMarker={canAddTaskMarkerAtCurrentTime()}
             onAddTaskMarker={handleAddTaskMarker}
             onTaskOverviewChange={handleTaskOverviewChange}
+            onOpenGuide={openGuide}
+            guideOpen={guideStep !== null}
             onToggleTimeline={() => setTimelineCollapsed((collapsed) => !collapsed)}
             canDelete={selectedSegmentIds.size > 0}
             onDeleteSelected={() => {
@@ -1487,7 +1567,10 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
             onTrimRightAtCurrentTime={() => handleTrimAtCurrentTime('end')}
             canUndo={canUndo}
             canRedo={canRedo}
-            onUndo={undoTrackChange}
+            onUndo={() => {
+              if (guideStepCompleted) setGuideStep(guideStep)
+              undoTrackChange()
+            }}
             onRedo={redoTrackChange}
           />
           <div
@@ -1496,7 +1579,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
             className={`grid shrink-0 transition-[grid-template-rows] duration-300 ease-in-out ${timelineCollapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]'}`}
           >
             <div className="min-h-0 shrink-0 overflow-hidden">
-              <div ref={timelineContainerRef} data-testid="multitrack-timeline-scroll" className="no-scrollbar shrink-0 overflow-x-auto overflow-y-hidden">
+              <div ref={timelineContainerRef} data-testid="multitrack-timeline-scroll" data-multitrack-timeline-scroll="" className="no-scrollbar shrink-0 overflow-x-auto overflow-y-hidden">
                 <div className="min-h-full" style={{ width: scaledTimelineWidth, minWidth: '100%' }}>
                   <MultiTrackRuler
                     totalLength={data.total_length}
@@ -1505,6 +1588,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
                     canvasScale={canvasScale}
                     currentTime={currentTime}
                     taskMarkers={data.task_markers ?? []}
+                    taskMarkerLabels={windowMarkerLabels}
                     selectedTaskMarkerId={selectedTaskMarkerId}
                     onSeek={setPlayheadTime}
                     onScrubStart={() => setIsScrubbing(true)}
@@ -1518,6 +1602,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
                   />
                   <TrackArea
                     data={data}
+                    taskLabels={windowTaskLabels}
                     node={node}
                     app={app}
                     width={scaledTimelineWidth}
@@ -1563,6 +1648,9 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
               </div>
             </div>
           </div>
+          {guideStep !== null && (
+            <MultiTrackGuide rootRef={editorRef} index={guideStep} completed={guideStepCompleted} isMiniMax={resolutionInput.format === 'MiniMax'} onStepChange={setGuideStep} />
+          )}
           {isSmartSplitting ? (
             <div
               className="absolute inset-0 z-50 flex items-center justify-center bg-background/80"
