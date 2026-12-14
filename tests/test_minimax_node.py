@@ -1816,7 +1816,7 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
         assert inputs[name].kwargs["lazy"] is True
     assert inputs["1st_pass_only"].kwargs["default"] is False
     assert inputs["disable_2nd_noise"].kwargs["default"] is False
-    assert inputs["upscale_by"].kwargs["default"] == 1.250
+    assert inputs["upscale_by"].kwargs["default"] == 1.4
     assert inputs["upscale_by"].kwargs["step"] == 0.001
     assert inputs["upscale_by"].kwargs["round"] == 0.001
     assert inputs["upscale_by"].kwargs["extra_dict"] == {"precision": 3}
@@ -3384,7 +3384,7 @@ def test_multitrack_h3_fast_dual_non_turbo_uses_preset_sigmas_and_pixel_upscale(
         768,
     )
     assert resize["inputs"]["upscale_method"] == "nvidia_rtx_vsr"
-    assert (resize["inputs"]["width"], resize["inputs"]["height"]) == (1664, 960)
+    assert (resize["inputs"]["width"], resize["inputs"]["height"]) == (1888, 1088)
     separate_id = next(
         node_id for node_id, node in result.expand.items() if node is separate
     )
@@ -3899,7 +3899,10 @@ def test_selflift_sampler_keeps_audio_only_mask_on_selflift(monkeypatch):
 @pytest.mark.parametrize("upscale_model", ["None", "h3_upscale.safetensors"])
 @pytest.mark.parametrize(
     ("upscale_by", "expected_size"),
-    [(None, (1664, 960)), ([1.0], (1344, 768)), ([1.234], (1664, 960)), (2.0, (2688, 1536))],
+    [
+        (None, (1888, 1088)), ([1.0], (1344, 768)), ([1.234], (1664, 960)),
+        ([1.25], (1664, 960)), (2.0, (2688, 1536)),
+    ],
 )
 def test_multitrack_project_uses_flat_upscale_by(
     monkeypatch, tmp_path, upscale_model, upscale_by, expected_size
@@ -4063,8 +4066,8 @@ def test_multitrack_h3_medium_dual_uses_selected_latent_upscale_model(
         upscale["inputs"]["mode.width"],
         upscale["inputs"]["mode.height"],
     ) == (
-        1664,
-        960,
+        1888,
+        1088,
     )
     separate_id = next(
         node_id for node_id, node in result.expand.items() if node is separate
@@ -4998,8 +5001,8 @@ def test_multitrack_h3_dual_context_uses_separate_low_and_hires_latents(
         if node["class_type"] == "easy minimaxH3ToVideo"
         and node["inputs"]["prompt"]
         == encoded_low_conditioning["inputs"]["prompt"]
-        and node["inputs"]["width"] == 1664
-        and node["inputs"]["height"] == 960
+        and node["inputs"]["width"] == 1888
+        and node["inputs"]["height"] == 1088
     )
     context_guiders = [
         (node_id, node)
