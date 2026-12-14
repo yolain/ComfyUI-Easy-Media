@@ -8,14 +8,14 @@ This is the Codex Skill bundled with the ComfyUI Easy Media node pack. It genera
 - Creates and arranges task, video and audio timeline segments automatically.
 - Places user prompts, system prompts and reference images into the matching task segments.
 - Based on context such as an MV, lyric video, music-driven edit or narration-driven project, automatically locks the main audio track, and can independently lock the video picture timeline.
-- Generates a new workflow from the built-in v1.3.0 template when the user asks to create one.
+- Generates a new workflow from the built-in v1.4.0 template when the user asks to create one.
 - When the user provides an existing workflow or template, uses that file as the only baseline and does not overwrite its node graph.
 - When the user explicitly asks for an actual generation, uploads the media and submits it to the specified ComfyUI. If no address is provided, it first reads `COMFYUI_URL` from the Easy Media node pack's `config.yaml`, and falls back to `http://127.0.0.1:8188` only if the file or field is missing (including an empty value).
 - Opens the workflow in a new ComfyUI tab, or replaces the current tab, through the UI workflow interface, then enqueues it natively. It does not submit API prompts directly. When several pages are online, the target must be specified. For the interface and script usage, see [Submission and Execution](references/execution-api.md).
 - When the user explicitly asks, safely replaces `MiniMaxH3HybridLoader` with `UNETLoader`, or replaces a compatible attention backend.
 - Adjusts frame rate, segment start and end positions, duration, continuity mode and reference-image strategy.
 - When a video is used as a subject or partial-replacement reference, uses context drift control continuity, locks the video's original audio, and splits tasks into 10-second segments if no segment length is given.
-- Adjusts the `easy multitrackProject` sampling plan, single or dual-pass mode, starting segment index, and the number of segments processed in this run.
+- Edits H3 timelines with or without Project. For `easy multitrackProject`, configures Single, Dual, SelfLift or Passthrough, tiling, Ref2VA and segment ranges including Context Window groups.
 - When several MultiTrack editors exist, identifies the one actually connected to the project node through node links.
 - Preserves the nodes, links, node IDs, layout and other settings of the user's current workflow, replacing only the target MultiTrack editor and the MultiTrack project parameters.
 
@@ -78,7 +78,7 @@ use the medium sampling plan, and do not replace or delete any existing nodes.
 Example of creating a new workflow:
 
 ```text
-Use $easy-media-multitrack-workflow to create a new MV workflow from the built-in v1.3.0 template.
+Use $easy-media-multitrack-workflow to create a new MV workflow from the built-in v1.4.0 template.
 Set the main model to the default UNETLoader, use the MiniMax H3 memory-saving attention patch,
 upload the song and lock the main audio track, then generate the task segments and prompts from the context.
 ```
@@ -97,7 +97,7 @@ Please provide the following where possible:
 
 ## Safety Behavior
 
-The skill has only two baseline paths. It uses the built-in v1.3.0 template when there is no existing workflow or the user explicitly asks to start from the blank template. When a workflow or template is provided, that file is the only baseline and is never overridden by the built-in template. The blank template's timeline is empty, so complete target track and segment data must be written before delivery.
+The skill has only two baseline paths. It uses the built-in v1.4.0 template when there is no existing workflow or the user explicitly asks to start from the blank template. When a workflow or template is provided, that file is the only baseline and is never overridden by the built-in template. The blank template's timeline is empty, so complete target track and segment data must be written before delivery.
 
 The patch script checks:
 
@@ -119,7 +119,7 @@ easy-media-multitrack-workflow/
 ├── SKILL.md
 ├── README.md
 ├── agents/openai.yaml
-├── assets/templates/v1.3.0-blank-workflow.json
+├── assets/templates/v1.4.0-blank-workflow.json
 ├── references/
 │   ├── multitrack-schema.md
 │   ├── execution-api.md

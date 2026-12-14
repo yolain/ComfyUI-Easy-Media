@@ -56,6 +56,8 @@ Custom example:
 
 Available `resize_method` values: `stretch`, `resize`, `pad`, `pad (white)`, `pad_edge`, `pad_edge_pixel`, `crop`, `pillarbox_blur`. Prefer pad or resize when the full frame must be kept; use crop when the canvas must be filled and trimming edges is acceptable. Do not change an existing resize method unless the user asks.
 
+Editor resolution applies to the first video track. Additional video tracks retain their own dimensions. Keep the primary video on the first video track. For H3 audio-only Project output, use custom width and height of 32.
+
 ## Time Semantics
 
 - `start_frame` is inclusive and `end_frame` is exclusive. A segment's frame count is `end_frame - start_frame`.
@@ -124,8 +126,8 @@ When creating a track, prefer the project's existing color tokens: `var(--multit
 }
 ```
 
-- `task_mode`: `default`, `l2v`, `ref`, `edit`.
-- `continuity_mode`: `shot` (independent shot), `context` (ordinary context continuation), or `context_drift` (context drift control); the legacy `context_swap` is still read.
+- `task_mode` accepts `default`, `l2v`, `ref`, `edit` and `passthrough`. Passthrough uses timeline video for this task and skips sampling.
+- `continuity_mode` accepts `shot`, `context`, `context_drift` and `context_window`. The legacy `context_swap` maps to `context_drift`.
 - `ref_image_size`: `match` or `max`.
 - `images` holds at most 9 items; their order sets the Picture reference order.
 - When editing an existing task, keep the `system_prompt`, prompt variant, continuity mode and reference-image strategy unless the user asks to change them.
@@ -145,6 +147,12 @@ Task reference image:
 `source_type` can be `input`, `output`, `local`, `url` or `slot`. Fields must match the source: `input` and `output` use `file_path`, `local` uses `local_path`, `url` uses `url`, and `slot` uses `slot_name`. Do not label a local absolute path as `input`.
 
 When a context segment needs to reuse the same reference image repeatedly, set `"shared_reference": true` on the image item. That image becomes a shared image and is automatically placed before each task segment's private images. Shared and private images together must still not exceed 9. Do not copy the same image by hand into every task.
+
+## Context Window
+
+Use Single or Dual with a ComfyUI build that provides `MiniMaxH3ContextWindows`. Start a group with `shot` or `context`. Set only the following members to `context_window`. Each member keeps its prompt and references. Exclude passthrough tasks. All members except the last must have the same duration. The first duration rounds to at least 22 frames on the H3 grid, and the group must span more than that window.
+
+Set `context_window_continuation` (0–100, default 70) and `context_window_overlap` (5, 22, 39, 56… frames, default 39) on the starting task's `content`. The group counts as one Project segment. With markers, count the marker intervals before grouping.
 
 ## Context Drift Control Mode
 
@@ -189,6 +197,8 @@ When `system_prompt` is empty, the task output node automatically appends the sa
 
 Change `media_type` to `audio` for audio segments. You can get a source file's original duration with `ffprobe`; the timeline duration depends on the user's target, trimming and speed. If the user wants media aligned with a task segment, reuse the same `[start_frame, end_frame)` rather than relying on similar seconds.
 
+For a reference video, preserve `content.reference_fps` (at least 1), `reference_interval` (integer stride above 1) and `reference_source_range` (start and end in source seconds) when present. Keep the timeline frame rate independent of reference sampling.
+
 ## Audio Lock Decisions
 
 `audio_locked` is a track-level field on audio and video tracks. Locking an audio track carries over its audio. Locking a video track makes the generated picture follow the video track's timeline and, when no audio track is locked, carries over the video's original audio. The two locks can coexist; in that case the audio track is the audio source for `audio_lock`, and the video track still controls the picture timeline. This is different from a track's `locked`: `locked` only prevents timeline edits and cannot replace `audio_locked`.
@@ -232,7 +242,7 @@ When there are several audio tracks, first disambiguate using names, file names,
 Before locking, also check:
 
 - The locked track contains at least one media segment matching the track type: an audio track needs `media_type: "audio"`, and a video track needs `media_type: "video"`. When locking the video's original audio, also confirm that the source video actually has an audio track.
-- The locked media segment should intersect each target task segment's `[start_frame, end_frame)`. If it does not, adjust the timeline or ask the user.
+- Locked media should intersect every selected task. When locked audio continuously covers all selected tasks, the locked video may cover only part of the timeline. Keep the project intact and use video only where it overlaps.
 - When used as the main audio, keep `muted: false` as a rule. Do not change unrelated solo, volume or track edit-lock states to make a lock work.
 - If the context clearly requires that no original audio be kept, make sure `audio_locked` is `false` on all audio and video tracks.
 
@@ -272,20 +282,22 @@ Decision rules:
 - In subject or partial-video replacement mode, when the user does not specify a segment length, split task segments into fixed consecutive 10-second chunks. The last chunk uses the remaining duration.
 - "N seconds per segment" means consecutive segments `[0, N*fps)`, `[N*fps, 2N*fps)`, and so on. Do not add an extra frame at the boundaries.
 - Put each prompt in its task segment, each reference image in that task segment's `images`, and the main video and audio in their own media tracks.
-- For subject-replacement videos, MVs, or other projects driven by main audio, lock the single audio or video track after the timeline is arranged, and verify that it covers the target task range.
+- Check locked audio and video coverage independently. Lock at most one track of each type.
 - By default, keep the gaps between tracks. Remove gaps and shift later segments forward only when the user asks for a compact arrangement.
 - When adjusting existing segments, keep their segment IDs where possible. Generate new UUIDs only for new segments, tracks and image items.
 
 ## MultiTrack Project Parameters
 
-- `segment_start_number` is the 1-based task segment number. The execution logic converts it to an internal index with `segment_start_number - 1`.
+- `segment_start_number` is the 1-based Project segment number after grouping.
 - `segment_count = -1` means process from the starting index to the end. A non-negative value limits how many task segments are processed in this run.
-- `project_save`: `new` or `override`. With `override` and count `-1`, the execution logic deletes the saved segments after the starting index before regenerating. Explain this clearly to the user before changing it.
-- `sampling_mode`: `single` or `dual`. `sampling_plan` must be a preset available on the current node. Do not assume the current environment supports a value just because another workflow uses it.
+- `project_save`: `new` or `override`. With `override` and count `-1`, the execution logic deletes the saved segments from the starting segment onward before regenerating. Explain this clearly to the user before changing it.
+- Use a `sampling_plan` available on the target node. `sampling_mode` accepts `single`, `dual`, `selflift` or `passthrough`. Project passthrough skips sampling and treats each task separately.
+- Place dynamic options directly under `project`. For `selflift`, set `transition_ratio` (0.05–0.95) and `lowres_scale` (0.25–1.0), both defaulting to 0.6. Dual and SelfLift support `enabled_tiling` (string `"false"` or `"true"`). Only `"true"` accepts `tile_count` (2–8, default 2).
+- `ref2va_mode` defaults to `auto`. It selects CodecOPSD only for segments with reference video when `codecopsd-codec` is available. Check FFmpeg for libx264 support. Use `native` to force H3. Only `custom` accepts the booleans `enable_codecopsd` (true), `vlm_bf16` (true) and `disable_ref_cache` (false).
 - The editor resolution is the first-pass size. `dual` does not back-calculate a reduced first pass. The second-pass width and height are `round(editor size * upscale_by / 32) * 32`, using Python's `round` (nearest, with ties going to the even value), not fixed round-up alignment.
-- `upscale_by` is a separate Project parameter. The default is `1.250`, with three decimal places and a step of `0.001`. Older workflows keep their saved value. Both upscale paths and the merged export use the upscaled and aligned size. For example, with an editor size of `1344 × 768` and a scale of `1.250`, the second pass is `1664 × 960`. If the user specifies a final output size, check both the editor size and the scale. Do not treat the editor size as the final size of dual sampling.
+- `upscale_by` is a separate Project parameter. The default is `1.400`, with three decimal places and a step of `0.001`. Older workflows keep their saved value. Both upscale paths and the merged export use the upscaled and aligned size. For example, with an editor size of `1344 × 768` and a scale of `1.400`, the second pass is `1888 × 1088`. If the user specifies a final output size, check both the editor size and the scale. Do not treat the editor size as the final size of dual sampling.
 - Single sampling and first-pass-only preview keep the editor size. `upscale_by = 1.000` does not upscale but can still be dual-sampled. Audio-only projects (`32 × 32`) are not upscaled. First-pass checkpoints and context latents that were computed by back-calculating a reduced size must be regenerated before resuming under the new rules.
-- `1st_pass_only` applies only to an explicit single-pass checkpoint workflow. Do not enable it automatically.
+- In Dual, `1st_pass_only` saves the first pass of the first selected segment. Turn it off to resume the second pass with a compatible checkpoint.
 
 ## Patch Plan
 
@@ -307,7 +319,10 @@ A plan contains only actual changes. `node_id` can be omitted and located throug
     "segment_start_number": 1,
     "segment_count": -1,
     "sampling_plan": "medium",
-    "sampling_mode": "single"
+    "sampling_mode": "dual",
+    "upscale_by": 1.4,
+    "enabled_tiling": "false",
+    "ref2va_mode": "auto"
   }
 }
 ```

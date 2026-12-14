@@ -8,14 +8,14 @@
 - 自动创建和编排任务、视频、音频时间线片段。
 - 把用户提示词、系统提示词和参考图片放入对应任务片段。
 - 根据 MV、歌词视频、音乐驱动剪辑或旁白驱动等上下文，自动锁定主音频轨道，并可独立锁定视频画面时间线。
-- 用户要求新建流程时，基于内置 v1.3.0 模板生成新的工作流。
+- 用户要求新建流程时，基于内置 v1.4.0 模板生成新的工作流。
 - 用户提供已有工作流/模板时，以该文件为唯一基线生成，不覆盖其节点图。
 - 用户明确要求实际生成时，上传素材并提交到指定 ComfyUI；未提供地址时先读取 Easy Media 节点包 `config.yaml` 的 `COMFYUI_URL`，文件或字段不存在（含空值）时才回退至 `http://127.0.0.1:8188`。
 - 通过 UI 工作流接口在 ComfyUI 新开 tab 或替换当前 tab，然后原生入队；不直接提交 API prompt。多个在线页面时必须指定目标。接口与脚本用法见 [提交与执行](references/execution-api.md)。
 - 在用户明确要求时，将 `MiniMaxH3HybridLoader` 安全替换为 `UNETLoader`，或替换兼容的 attention 后端。
 - 调整帧率、片段起止位置、时长、连续性模式和参考图策略。
 - 视频作为主体或局部替换参考时，统一使用上下文漂移控制衔接、锁定视频原声，并在未指定片段长度时按 10 秒拆分任务。
-- 调整 `easy multitrackProject` 的采样方案、单/双阶段模式、开始片段索引和本次处理片段数。
+- 编辑有无 Project 节点的 H3 时间线。在 `easy multitrackProject` 中可调整单采、双采、SelfLift、直通、分块、Ref2VA 和包含上下文窗口组的处理范围。
 - 在包含多个多轨编辑器时，通过节点连线定位实际连接到项目节点的编辑器。
 - 保留用户当前工作流中的节点、连线、节点 ID、布局和其他配置，只替换目标多轨编辑器与多轨项目参数。
 
@@ -78,7 +78,7 @@ ln -s "$(pwd)/skills/easy-media-multitrack-workflow" \
 新建工作流示例：
 
 ```text
-使用 $easy-media-multitrack-workflow，按内置 v1.3.0 模板新建一个 MV 工作流。
+使用 $easy-media-multitrack-workflow，按内置 v1.4.0 模板新建一个 MV 工作流。
 将主模型改成默认 UNETLoader，attention 使用 MiniMax H3 省显存 patch，
 上传歌曲并锁定主音轨，再按上下文生成任务片段和提示词。
 ```
@@ -97,7 +97,7 @@ ln -s "$(pwd)/skills/easy-media-multitrack-workflow" \
 
 ## 安全行为
 
-Skill 只有两条基线路径：没有现有流程或明确要求从空模板开始时使用内置 v1.3.0 模板；提供了工作流/模板时以该文件为唯一基线，不用内置模板覆盖。空模板时间线为空，交付前必须写入完整的目标轨道和片段数据。
+Skill 只有两条基线路径：没有现有流程或明确要求从空模板开始时使用内置 v1.4.0 模板；提供了工作流/模板时以该文件为唯一基线，不用内置模板覆盖。空模板时间线为空，交付前必须写入完整的目标轨道和片段数据。
 
 补丁脚本会检查：
 
@@ -119,7 +119,7 @@ easy-media-multitrack-workflow/
 ├── SKILL.md
 ├── README.md
 ├── agents/openai.yaml
-├── assets/templates/v1.3.0-blank-workflow.json
+├── assets/templates/v1.4.0-blank-workflow.json
 ├── references/
 │   ├── multitrack-schema.md
 │   ├── execution-api.md

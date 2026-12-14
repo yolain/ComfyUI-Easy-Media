@@ -11,7 +11,7 @@ description: "Create, edit, and optionally run ComfyUI Easy Media MultiTrack wor
 
 只有两条路径：
 
-1. **空模板生成**：用户明确要求新建、从空模板开始，或没有提供可编辑工作流时，使用 `assets/templates/v1.3.0-blank-workflow.json`。需要模板节点替换时阅读 [references/template-workflow.md](references/template-workflow.md)。
+1. **空模板生成**：用户明确要求新建、从空模板开始，或没有提供可编辑工作流时，使用 `assets/templates/v1.4.0-blank-workflow.json`。需要模板节点替换时阅读 [references/template-workflow.md](references/template-workflow.md)。
 2. **已有工作流生成**：用户提供了工作流/模板时，以该文件为唯一基线，只打补丁；保留未涉及的节点、连线、节点 ID、分组、布局和配置。即使其节点图与内置模板不同，也不得用内置模板覆盖。
 
 用户同时提供工作流又明确要求“从空模板重建”时，遵循空模板路径；否则优先已有工作流路径。
@@ -41,6 +41,7 @@ description: "Create, edit, and optionally run ComfyUI Easy Media MultiTrack wor
 - **单一完整时间线**：完整主音频搭配局部舞蹈参考时，保留同一工作流与完整任务时间线；音频锁覆盖全部任务，视频锁只在交集内生效。不得为了满足校验而拆成多个工程、补长视频或重复短音频。
 - **公用图片兼容**：当前前端对稀疏公用图片（仅首任务有图、后续为空）在归一化时会为缺失引用生成 UUID，多次归一化相同原始数据时 ID 不稳定。未验证目标前端能稳定加载此类数据时，为每个任务写入私有图片引用（shared_reference: false），沿用同一资源路径、保存固定图片 ID；不要重复上传。细节见 schema 参考。
 - **公用媒体**：上下文分段需要使用同一张图片、同一段音频或同一段视频作为参考时，将对应媒体设置为 `shared_reference: true`。任务图片把字段写在 `content.images[]` 项上；音频/视频把字段写在媒体片段的 `content` 上。公用图片会排在各任务私有图片之前且每个任务合计仍最多 9 张；同一音频或视频轨最多一个公用片段，公用音频最多使用源文件开头 15 秒。它是跨任务参考，不等于轨道级 `audio_locked`。`speaker_reference` 仅作为旧工作流兼容字段，新工作流不再写入。
+- **H3 工作流** — 先 inspect。Simple、LatentUpscale、ForLoop 等不含 Project 的流程仅传 `editor`。修改 Project 采样、分块、参考编码或上下文窗口前先读 [schema 参考](references/multitrack-schema.md)。上下文窗口整组按一段计数。新建流程默认使用 `ref2va_mode: "auto"`。
 - **项目范围**：排队前复核 `segment_start_number`、`segment_count`、`project_save` 和 sampling 设置，尤其是 `override` 的覆盖范围。
 
 ## 可选：提交生成
