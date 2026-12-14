@@ -1541,6 +1541,23 @@
           "ultra": "逆天"
         }
       },
+      "ref2va_mode": {
+        "name": "参考编码模式",
+        "tooltip": "自动模式仅在当前片段包含参考视频且 codecopsd-codec 可用时启用 CodecOPSD。官方模式始终使用原生 H3。自定义模式可单独设置参考编码选项。",
+        "options": {"auto": "自动", "native": "官方", "custom": "自定义"}
+      },
+      "enable_codecopsd": {
+        "name": "启用 CodecOPSD",
+        "tooltip": "使用内置参考编码节点，需要 codecopsd-codec 和支持 libx264 的 FFmpeg。"
+      },
+      "vlm_bf16": {
+        "name": "VLM BF16 加速",
+        "tooltip": "在支持 BF16 的设备上以 BF16 运行 Qwen3-VL，可独立于 CodecOPSD 启用。"
+      },
+      "disable_ref_cache": {
+        "name": "禁用参考编码缓存",
+        "tooltip": "每次运行都重新编码参考素材，便于对比耗时。保留素材加载缓存。"
+      },
       "sampling_mode": {
         "name": "采样模式",
         "tooltip": "single 单次采样效果最好；dual 使用原有两次独立采样；selflift 使用单条渐进分辨率调度；passthrough 直接输出第 0 个完整时间线参考视频，并保存下一段所需的上下文。",
@@ -1778,9 +1795,26 @@
         "name": "视频帧数",
         "tooltip": "24fps 下的视频帧数；会自动向上对齐到 MiniMax H3 的 17k+5 帧网格（124 帧约 5 秒；训练范围约为 124–362 帧，更长时长未经测试）。"
       },
+      "ref2va_mode": {
+        "name": "参考编码模式",
+        "tooltip": "自动模式仅在当前片段包含参考视频且 codecopsd-codec 可用时启用 CodecOPSD。官方模式始终使用原生 H3。自定义模式可单独设置参考编码选项。",
+        "options": {"auto": "自动", "native": "官方", "custom": "自定义"}
+      },
+      "enable_codecopsd": {
+        "name": "启用 CodecOPSD",
+        "tooltip": "使用内置参考编码节点，需要 codecopsd-codec 和支持 libx264 的 FFmpeg。"
+      },
+      "vlm_bf16": {
+        "name": "VLM BF16 加速",
+        "tooltip": "在支持 BF16 的设备上以 BF16 运行 Qwen3-VL，可独立于 CodecOPSD 启用。"
+      },
+      "disable_ref_cache": {
+        "name": "禁用参考编码缓存",
+        "tooltip": "每次运行都重新编码参考素材，便于对比耗时。保留素材加载缓存。"
+      },
       "ref_image_size": {
         "name": "参考图像尺寸",
-        "tooltip": "参考图像尺寸调整。“match”会将每张参考图像缩放（仅缩小，保持宽高比）至生成图像的像素区域；“max”的短边上限为 2048 像素（仅缩小，不放大），以实现最佳的身份保真度。参考词元会贯穿每个采样步骤，因此“max”的运行速度可能慢几倍。",
+        "tooltip": "启用 CodecOPSD 时，参考图短边调整到 1024–2048 像素。官方设置中，match 限制像素总数不超过输出图像，max 限制短边不超过 2048 像素。两种官方设置都仅缩小，不放大。",
         "options": {
           "match": "匹配生成尺寸",
           "max": "最大参考尺寸"

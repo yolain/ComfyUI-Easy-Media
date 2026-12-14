@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,6 +28,9 @@ from ..modules.motion_context.core import (
 )
 from ..modules.motion_context.drift_control_av import apply_context_swap_drift_control
 from ..utils import log_node_info, log_stage_time, synchronize_execution_device
+from ..utils.h3_codecopsd import CodecReferences, codec_reader
+from ..utils.h3_vlm import ReferenceRun
+from ..utils.h3_ref2va import CODEC_NODE_ID, REFERENCE_BRIDGE_NODE_ID, Ref2VAOptions, ref2va_input
 from ..utils.h3_project import (
     choose_h3_generation,
     compact_h3_task_segments,
@@ -75,7 +79,6 @@ AUDIO_LATENT_FPS = 40
 MAX_REF_IMAGES = 9
 MAX_REF_VIDEOS = 3
 MAX_REF_AUDIOS = 3
-REFERENCE_BRIDGE_NODE_ID = "easy MiniMaxH3ReferenceToVideoBridge"
 TYPE_TRACKS_INFO = io.Custom(io_type="TRACKS_INFO")
 TYPE_H3_REF_LIST = io.Custom(io_type="H3_REF_LIST")
 TYPE_H3_REF_MODS = io.Custom(io_type="H3_REF_MODS")
@@ -477,25 +480,55 @@ def _fit_reference_video_frames(
     return frames.index_select(0, indices).contiguous()
 
 
+def _prepare_reference_image(
+    image: torch.Tensor, width: int, height: int, ref_image_size: str,
+) -> torch.Tensor:
+    image_height, image_width = image.shape[1], image.shape[2]
+    if ref_image_size == "match":
+        scale = min(
+            1.0,
+            math.sqrt((width * height) / (image_width * image_height)),
+        )
+    elif ref_image_size == "max":
+        scale = min(
+            1.0,
+            REF_IMAGE_SHORT_EDGE / min(image_width, image_height),
+        )
+    else:
+        raise ValueError("ref_image_size must be either 'match' or 'max'")
+    resized_width = max(
+        CANVAS_MULTIPLE,
+        round(image_width * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
+    )
+    resized_height = max(
+        CANVAS_MULTIPLE,
+        round(image_height * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
+    )
+    return _resize(image[:1], resized_width, resized_height, "disabled")
+
+
 def _prepare_reference_video_frames(
     frames: torch.Tensor,
     frame_count: int,
     *,
     sampled: bool = False,
+    resize: bool = True,
 ) -> torch.Tensor:
     """Resize once, then preserve the clip tail while aligning to H3's grid."""
-    video_height, video_width = frames.shape[1], frames.shape[2]
-    canvas_width, canvas_height = _adapt_canvas(video_width, video_height)
-    if video_width * video_height < canvas_width * canvas_height:
-        canvas_width = max(
-            CANVAS_MULTIPLE,
-            round(video_width / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
-        )
-        canvas_height = max(
-            CANVAS_MULTIPLE,
-            round(video_height / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
-        )
-    resized = _resize(frames if sampled else frames[:frame_count], canvas_width, canvas_height, "disabled")
+    resized = frames
+    if resize:
+        video_height, video_width = frames.shape[1], frames.shape[2]
+        canvas_width, canvas_height = _adapt_canvas(video_width, video_height)
+        if video_width * video_height < canvas_width * canvas_height:
+            canvas_width = max(
+                CANVAS_MULTIPLE,
+                round(video_width / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
+            )
+            canvas_height = max(
+                CANVAS_MULTIPLE,
+                round(video_height / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
+            )
+        resized = _resize(frames if sampled else frames[:frame_count], canvas_width, canvas_height, "disabled")
     if sampled:
         # This padding belongs to the H3 VAE grid. The input and tokenizer use
         # the original sample count and reference clock.
@@ -742,194 +775,265 @@ class MiniMaxH3ReferenceToVideoFallback(io.ComfyNode):
         ref_audios: dict[str, dict[str, Any]] | None = None,
         reference_fps: dict[str, float] | None = None,
     ) -> io.NodeOutput:
-        latent, frame_count = _empty_av_latent(width, height, length)
-        reference_items: list[dict[str, Any]] = []
-        reference_blocks: list[dict[str, Any]] = []
+        return _encode_h3_references(
+            clip=clip, vae=vae, audio_vae=audio_vae, prompt=prompt,
+            width=width, height=height, length=length, ref_image_size=ref_image_size,
+            ref_images=ref_images, ref_videos=ref_videos, ref_video_audios=ref_video_audios,
+            ref_audios=ref_audios, reference_fps=reference_fps,
+        )
 
-        for image in (ref_images or {}).values():
-            if image is None:
-                continue
-            image_height, image_width = image.shape[1], image.shape[2]
-            if ref_image_size == "match":
-                scale = min(
-                    1.0,
-                    math.sqrt((width * height) / (image_width * image_height)),
-                )
-            elif ref_image_size == "max":
-                scale = min(
-                    1.0,
-                    REF_IMAGE_SHORT_EDGE / min(image_width, image_height),
-                )
-            else:
-                raise ValueError("ref_image_size must be either 'match' or 'max'")
-            resized_width = max(
-                CANVAS_MULTIPLE,
-                round(image_width * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
-            )
-            resized_height = max(
-                CANVAS_MULTIPLE,
-                round(image_height * scale / CANVAS_MULTIPLE) * CANVAS_MULTIPLE,
-            )
-            resized = _resize(image[:1], resized_width, resized_height, "disabled")
-            reference_items.append({"type": "image", "data": resized})
-            reference_blocks.append(
-                {
-                    "kind": "image",
-                    "latent_h": resized_height // 16,
-                    "latent_w": resized_width // 16,
-                    "latent": vae.encode(resized),
-                }
-            )
 
-        video_audios = ref_video_audios or {}
-        for name, frames in (ref_videos or {}).items():
-            if frames is None:
-                continue
-            soundtrack = video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
-            cadence = (reference_fps or {}).get(name)
-            sample_count = frames.shape[0]
-            frames = _prepare_reference_video_frames(frames, frame_count, sampled=cadence is not None)
-            aligned_count = frames.shape[0]
-            canvas_height, canvas_width = frames.shape[1], frames.shape[2]
-            if aligned_count < 5:
-                raise ValueError(
-                    "MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)"
-                )
-            video_latent = vae.encode(frames)
-            audio_latent = None
-            reference_audio_length = 0
-            if soundtrack is not None:
-                if audio_vae is None and not reference_fps:
-                    raise ValueError(
-                        "audio_vae is required when reference audio is provided"
-                    )
-                if audio_vae is not None:
-                    audio_latent, reference_audio_length = _encode_ref_audio(audio_vae, soundtrack)
-                reference_items.append({"type": "audio"})
+def _encode_h3_references(
+    *,
+    clip: Any,
+    vae: Any,
+    audio_vae: Any,
+    prompt: str,
+    width: int,
+    height: int,
+    length: int,
+    ref_image_size: str = "match",
+    ref_images: dict[str, torch.Tensor] | None = None,
+    ref_videos: dict[str, torch.Tensor] | None = None,
+    ref_video_audios: dict[str, dict[str, Any] | None] | None = None,
+    ref_audios: dict[str, dict[str, Any]] | None = None,
+    reference_fps: dict[str, float] | None = None,
+    codec: CodecReferences | None = None,
+) -> io.NodeOutput:
+    latent, frame_count = _empty_av_latent(width, height, length)
+    reference_items: list[dict[str, Any]] = []
+    reference_blocks: list[dict[str, Any]] = []
 
-            if cadence is None:
-                sample_indexes = list(range(0, frames.shape[0], FPS // 2))
-                timestamps = [index / 2.0 for index in range(len(sample_indexes))]
-            else:
-                sample_indexes = (
-                    list(range(sample_count)) if cadence <= 2 else
-                    [int(index * cadence / 2) for index in range(math.ceil(sample_count * 2 / cadence))]
-                )
-                timestamps = [index / cadence for index in sample_indexes]
-            reference_items.append(
-                {
-                    "type": "video",
-                    "data": frames[sample_indexes],
-                    "timestamps": timestamps,
-                }
-            )
-            reference_blocks.append(
-                {
-                    "kind": "video_audio" if reference_audio_length else "video",
-                    "latent_t": video_latent.shape[2],
-                    "latent_h": canvas_height // 16,
-                    "latent_w": canvas_width // 16,
-                    "ref_audio_t": reference_audio_length,
-                    "latent": video_latent,
-                    "audio_latent": audio_latent,
-                }
-            )
+    for image in (ref_images or {}).values():
+        if image is None:
+            continue
+        resized = (
+            codec.prepare(image[:1]) if codec is not None
+            else _prepare_reference_image(image, width, height, ref_image_size)
+        )
+        resized_height, resized_width = resized.shape[1:3]
+        reference_items.append({"type": "image", "data": resized})
+        reference_blocks.append(
+            {
+                "kind": "image",
+                "latent_h": resized_height // 16,
+                "latent_w": resized_width // 16,
+                "latent": vae.encode(resized),
+            }
+        )
 
-        for audio in (ref_audios or {}).values():
-            if audio is None:
-                continue
-            if audio_vae is None:
+    video_audios = ref_video_audios or {}
+    for name, frames in (ref_videos or {}).items():
+        if frames is None:
+            continue
+        soundtrack = video_audios.get("ref_video_audio_" + name.rsplit("_", 1)[-1])
+        cadence = (reference_fps or {}).get(name)
+        sample_count = frames.shape[0]
+        frames = _prepare_reference_video_frames(
+            frames, frame_count, sampled=cadence is not None, resize=codec is None,
+        )
+        if frames.shape[0] < 5:
+            raise ValueError(
+                "MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)"
+            )
+        if cadence is None:
+            sample_indexes = list(range(0, frames.shape[0], FPS // 2))
+            timestamps = [index / 2.0 for index in range(len(sample_indexes))]
+        else:
+            sample_indexes = (
+                list(range(sample_count)) if cadence <= 2 else
+                [int(index * cadence / 2) for index in range(math.ceil(sample_count * 2 / cadence))]
+            )
+            timestamps = [index / cadence for index in sample_indexes]
+        if codec is not None:
+            frames = codec.prepare(frames, sample_indexes)
+        canvas_height, canvas_width = frames.shape[1:3]
+        video_latent = vae.encode(frames)
+        audio_latent = None
+        reference_audio_length = 0
+        if soundtrack is not None:
+            if audio_vae is None and not reference_fps and codec is None:
                 raise ValueError(
                     "audio_vae is required when reference audio is provided"
                 )
-            audio_latent, reference_audio_length = _encode_ref_audio(audio_vae, audio)
+            if audio_vae is not None:
+                audio_latent, reference_audio_length = _encode_ref_audio(audio_vae, soundtrack)
             reference_items.append({"type": "audio"})
-            reference_blocks.append(
-                {
-                    "kind": "audio",
-                    "ref_audio_t": reference_audio_length,
-                    "audio_latent": audio_latent,
-                }
-            )
 
-        tokens = clip.tokenize(prompt, minimax_ref_items=reference_items)
-        conditioning = clip.encode_from_tokens_scheduled(tokens)
-        if reference_blocks:
-            conditioning = _set_conditioning_values(
-                conditioning, {"minimax_refs": reference_blocks}
+        reference_items.append(
+            {
+                "type": "video",
+                "data": frames[sample_indexes],
+                "timestamps": timestamps,
+            }
+        )
+        reference_blocks.append(
+            {
+                "kind": "video_audio" if reference_audio_length else "video",
+                "latent_t": video_latent.shape[2],
+                "latent_h": canvas_height // 16,
+                "latent_w": canvas_width // 16,
+                "ref_audio_t": reference_audio_length,
+                "latent": video_latent,
+                "audio_latent": audio_latent,
+            }
+        )
+
+    for audio in (ref_audios or {}).values():
+        if audio is None:
+            continue
+        if audio_vae is None:
+            raise ValueError(
+                "audio_vae is required when reference audio is provided"
             )
-        return io.NodeOutput(conditioning, latent)
+        audio_latent, reference_audio_length = _encode_ref_audio(audio_vae, audio)
+        reference_items.append({"type": "audio"})
+        reference_blocks.append(
+            {
+                "kind": "audio",
+                "ref_audio_t": reference_audio_length,
+                "audio_latent": audio_latent,
+            }
+        )
+
+    tokens = clip.tokenize(prompt, minimax_ref_items=reference_items)
+    metadata: dict[str, Any] = {"minimax_refs": reference_blocks}
+    if codec is not None:
+        conditioning, metadata["codecopsd"] = codec.encode(clip, tokens, reference_blocks)
+    else:
+        conditioning = clip.encode_from_tokens_scheduled(tokens)
+    if reference_blocks:
+        conditioning = _set_conditioning_values(conditioning, metadata)
+    return io.NodeOutput(conditioning, latent)
+
+
+def _reference_schema(node_id: str, display_name: str) -> io.Schema:
+    """Use fixed ports for both internal nodes so expanded graphs need no Autogrow."""
+    sizing = []
+    if node_id == REFERENCE_BRIDGE_NODE_ID:
+        sizing.append(io.Combo.Input("ref_image_size", options=["match", "max"], default="match"))
+    return io.Schema(
+        node_id=node_id,
+        display_name=display_name,
+        category=CATEGORY_MINIMAX,
+        is_dev_only=True,
+        inputs=[
+            io.Clip.Input("clip"),
+            io.Vae.Input("vae"),
+            io.Vae.Input("audio_vae", optional=True),
+            io.String.Input("prompt", multiline=True, dynamic_prompts=True),
+            io.Int.Input(
+                "width",
+                default=1344,
+                min=32,
+                max=comfy_nodes.MAX_RESOLUTION,
+                step=32,
+            ),
+            io.Int.Input(
+                "height",
+                default=768,
+                min=32,
+                max=comfy_nodes.MAX_RESOLUTION,
+                step=32,
+            ),
+            io.Int.Input("length", default=124, min=5, max=3600, step=17),
+            io.Int.Input(
+                "locked_video_timing_frames",
+                default=0,
+                min=0,
+                max=3600,
+                optional=True,
+                advanced=True,
+            ),
+            *sizing,
+            io.Boolean.Input("vlm_bf16", default=False, optional=True),
+            io.Boolean.Input("disable_ref_cache", default=False, optional=True),
+            *[
+                io.Image.Input(f"ref_image_{index}", optional=True)
+                for index in range(MAX_REF_IMAGES)
+            ],
+            *[
+                io.Image.Input(f"ref_video_{index}", optional=True)
+                for index in range(MAX_REF_VIDEOS)
+            ],
+            *[
+                io.Float.Input(f"ref_video_fps_{index}", optional=True, default=0.0, min=0.0)
+                for index in range(MAX_REF_VIDEOS)
+            ],
+            *[
+                io.Audio.Input(f"ref_video_audio_{index}", optional=True)
+                for index in range(MAX_REF_VIDEOS)
+            ],
+            *[
+                io.Audio.Input(f"ref_audio_{index}", optional=True)
+                for index in range(MAX_REF_AUDIOS)
+            ],
+        ],
+        outputs=[
+            io.Conditioning.Output("positive"),
+            io.Latent.Output("latent"),
+        ],
+    )
+
+
+def _group_reference_inputs(
+    reference_inputs: dict[str, Any], length: int, locked_video_timing_frames: int,
+) -> dict[str, dict[str, Any]]:
+    grouped_inputs: dict[str, dict[str, Any]] = {
+        "ref_images": {},
+        "ref_videos": {},
+        "ref_video_audios": {},
+        "ref_audios": {},
+    }
+    prefixes = (
+        ("ref_image_", "ref_images"),
+        ("ref_video_audio_", "ref_video_audios"),
+        ("ref_video_", "ref_videos"),
+        ("ref_audio_", "ref_audios"),
+    )
+    reference_fps: dict[str, float] = {}
+    for name, value in reference_inputs.items():
+        if value is None:
+            continue
+        if name.startswith("ref_video_fps_"):
+            if value > 0:
+                reference_fps[name.replace("ref_video_fps_", "ref_video_", 1)] = float(value)
+            continue
+        destination = next(
+            (group for prefix, group in prefixes if name.startswith(prefix)),
+            None,
+        )
+        if destination is None:
+            raise TypeError(f"Unexpected MiniMax H3 reference input: {name}")
+        grouped_inputs[destination][name] = value
+
+    target_frame_count = _align_frame_count(max(5, int(length)))
+    locked_timing_frames = int(locked_video_timing_frames)
+    grouped_inputs["ref_videos"] = {
+        name: (
+            frames if name in reference_fps
+            else _fit_reference_video_frames(frames, locked_timing_frames)
+            if locked_timing_frames > 0
+            else _align_reference_video_frames(frames, target_frame_count)
+        )
+        for name, frames in grouped_inputs["ref_videos"].items()
+    }
+
+    if reference_fps:
+        grouped_inputs["reference_fps"] = reference_fps
+    return grouped_inputs
 
 
 class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
-    """Call H3 reference conditioning without putting Autogrow in an expanded graph."""
+    """Call native H3 reference conditioning with grouped inputs."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
-        return io.Schema(
-            node_id=REFERENCE_BRIDGE_NODE_ID,
-            display_name="Easy MiniMax H3 Reference Bridge",
-            category=CATEGORY_MINIMAX,
-            is_dev_only=True,
-            inputs=[
-                io.Clip.Input("clip"),
-                io.Vae.Input("vae"),
-                io.Vae.Input("audio_vae", optional=True),
-                io.String.Input("prompt", multiline=True, dynamic_prompts=True),
-                io.Int.Input(
-                    "width",
-                    default=1344,
-                    min=32,
-                    max=comfy_nodes.MAX_RESOLUTION,
-                    step=32,
-                ),
-                io.Int.Input(
-                    "height",
-                    default=768,
-                    min=32,
-                    max=comfy_nodes.MAX_RESOLUTION,
-                    step=32,
-                ),
-                io.Int.Input("length", default=124, min=5, max=3600, step=17),
-                io.Int.Input(
-                    "locked_video_timing_frames",
-                    default=0,
-                    min=0,
-                    max=3600,
-                    optional=True,
-                    advanced=True,
-                ),
-                io.Combo.Input(
-                    "ref_image_size",
-                    options=["match", "max"],
-                    default="match",
-                ),
-                *[
-                    io.Image.Input(f"ref_image_{index}", optional=True)
-                    for index in range(MAX_REF_IMAGES)
-                ],
-                *[
-                    io.Image.Input(f"ref_video_{index}", optional=True)
-                    for index in range(MAX_REF_VIDEOS)
-                ],
-                *[
-                    io.Float.Input(f"ref_video_fps_{index}", optional=True, default=0.0, min=0.0)
-                    for index in range(MAX_REF_VIDEOS)
-                ],
-                *[
-                    io.Audio.Input(f"ref_video_audio_{index}", optional=True)
-                    for index in range(MAX_REF_VIDEOS)
-                ],
-                *[
-                    io.Audio.Input(f"ref_audio_{index}", optional=True)
-                    for index in range(MAX_REF_AUDIOS)
-                ],
-            ],
-            outputs=[
-                io.Conditioning.Output("positive"),
-                io.Latent.Output("latent"),
-            ],
-        )
+        return _reference_schema(REFERENCE_BRIDGE_NODE_ID, "Easy MiniMax H3 Reference Bridge")
+
+    @classmethod
+    def fingerprint_inputs(cls, disable_ref_cache: bool = False, **kwargs: Any) -> bool | float:
+        return float("nan") if disable_ref_cache else False
 
     @classmethod
     def execute(
@@ -943,67 +1047,66 @@ class EasyMiniMaxH3ReferenceToVideoBridge(io.ComfyNode):
         audio_vae: Any | None = None,
         ref_image_size: str = "match",
         locked_video_timing_frames: int = 0,
+        vlm_bf16: bool = False,
+        disable_ref_cache: bool = False,
         **reference_inputs: Any,
     ) -> io.NodeOutput:
-        grouped_inputs: dict[str, dict[str, Any]] = {
-            "ref_images": {},
-            "ref_videos": {},
-            "ref_video_audios": {},
-            "ref_audios": {},
-        }
-        prefixes = (
-            ("ref_image_", "ref_images"),
-            ("ref_video_audio_", "ref_video_audios"),
-            ("ref_video_", "ref_videos"),
-            ("ref_audio_", "ref_audios"),
-        )
-        reference_fps: dict[str, float] = {}
-        for name, value in reference_inputs.items():
-            if value is None:
-                continue
-            if name.startswith("ref_video_fps_"):
-                if value > 0:
-                    reference_fps[name.replace("ref_video_fps_", "ref_video_", 1)] = float(value)
-                continue
-            destination = next(
-                (group for prefix, group in prefixes if name.startswith(prefix)),
-                None,
-            )
-            if destination is None:
-                raise TypeError(f"Unexpected MiniMax H3 reference input: {name}")
-            grouped_inputs[destination][name] = value
-
-        target_frame_count = _align_frame_count(max(5, int(length)))
-        locked_timing_frames = int(locked_video_timing_frames)
-        grouped_inputs["ref_videos"] = {
-            name: (
-                frames if name in reference_fps
-                else _fit_reference_video_frames(frames, locked_timing_frames)
-                if locked_timing_frames > 0
-                else _align_reference_video_frames(frames, target_frame_count)
-            )
-            for name, frames in grouped_inputs["ref_videos"].items()
-        }
-
-        target = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {}).get(
-            "MiniMaxH3ReferenceToVideo",
-            MiniMaxH3ReferenceToVideoFallback,
-        )
-        if reference_fps:
+        run = ReferenceRun(vlm_bf16, disable_ref_cache)
+        grouped = _group_reference_inputs(reference_inputs, length, locked_video_timing_frames)
+        nodes = getattr(comfy_nodes, "NODE_CLASS_MAPPINGS", {})
+        target = nodes.get("MiniMaxH3ReferenceToVideo", MiniMaxH3ReferenceToVideoFallback)
+        if "reference_fps" in grouped:
             # The native IMAGE-only node interprets all references at 24 FPS.
             target = MiniMaxH3ReferenceToVideoFallback
-            grouped_inputs["reference_fps"] = reference_fps
-        return target.execute(
-            clip=clip,
-            vae=vae,
-            audio_vae=audio_vae,
-            prompt=prompt,
-            width=width,
-            height=height,
-            length=length,
-            ref_image_size=ref_image_size,
-            **grouped_inputs,
+        output = target.execute(
+            **run.encoders(clip, vae, audio_vae), prompt=prompt,
+            width=width, height=height, length=length, ref_image_size=ref_image_size,
+            **grouped,
         )
+        run.report()
+        return output
+
+
+class EasyCodecOPSDRef2VAEncode(io.ComfyNode):
+    """Encode H3 references with Easy Media's own codec and vision pruning."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return _reference_schema(CODEC_NODE_ID, "Easy CodecOPSD Ref2VA Encode")
+
+    @classmethod
+    def fingerprint_inputs(cls, disable_ref_cache: bool = False, **kwargs: Any) -> bool | float:
+        return float("nan") if disable_ref_cache else False
+
+    @classmethod
+    def execute(
+        cls,
+        clip: Any,
+        vae: Any,
+        prompt: str,
+        width: int,
+        height: int,
+        length: int,
+        audio_vae: Any | None = None,
+        locked_video_timing_frames: int = 0,
+        vlm_bf16: bool = False,
+        disable_ref_cache: bool = False,
+        **reference_inputs: Any,
+    ) -> io.NodeOutput:
+        reader = codec_reader()
+        if reader is None:
+            raise RuntimeError("Easy CodecOPSD Ref2VA Encode requires codecopsd-codec")
+        run = ReferenceRun(vlm_bf16, disable_ref_cache)
+        grouped = _group_reference_inputs(reference_inputs, length, locked_video_timing_frames)
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="h3_codec") as pool:
+            codec = CodecReferences(reader, pool, width, height)
+            output = _encode_h3_references(
+                **run.encoders(clip, vae, audio_vae), prompt=prompt,
+                width=width, height=height, length=length,
+                codec=codec, **grouped,
+            )
+        run.report(codec)
+        return output
 
 
 def get_minimax_h3_fallback_nodes() -> list[type[io.ComfyNode]]:
@@ -1465,6 +1568,8 @@ class EasyH3ConditioningCache(io.ComfyNode):
                 io.Conditioning.Input("conditioning", lazy=True),
                 io.Latent.Input("latent", lazy=True),
                 io.Int.Input("generation_frames", min=1, optional=True, force_input=True),
+                io.String.Input("reference_encoder", optional=True, force_input=True),
+                io.Boolean.Input("disable_ref_cache", default=False, optional=True),
             ],
             outputs=[
                 io.Conditioning.Output("conditioning"),
@@ -1486,9 +1591,13 @@ class EasyH3ConditioningCache(io.ComfyNode):
         conditioning: Any | None = None,
         latent: dict[str, Any] | None = None,
         generation_frames: int | None = None,
+        reference_encoder: str | None = None,
+        disable_ref_cache: bool = False,
     ) -> list[str]:
         cache_path = cls._cache_path(segment_index)
-        encoder_signature = h3_encoder_signature(clip, vae, audio_vae, model)
+        encoder_signature = h3_encoder_signature(
+            clip, vae, audio_vae, model, reference_encoder=reference_encoder or Ref2VAOptions().signature,
+        )
         all_media_caches_hit = cls._all_media_caches_hit(tracks_info)
         scope_token, execution_id = cls._prepare_cache_pool(
             project_name,
@@ -1508,6 +1617,7 @@ class EasyH3ConditioningCache(io.ComfyNode):
         if (
             conditioning is None
             and latent is None
+            and not disable_ref_cache
             and all_media_caches_hit
             and scope_token is not None
         ):
@@ -1550,9 +1660,13 @@ class EasyH3ConditioningCache(io.ComfyNode):
         conditioning: Any | None = None,
         latent: dict[str, Any] | None = None,
         generation_frames: int | None = None,
+        reference_encoder: str | None = None,
+        disable_ref_cache: bool = False,
     ) -> io.NodeOutput:
         cache_path = cls._cache_path(segment_index)
-        encoder_signature = h3_encoder_signature(clip, vae, audio_vae, model)
+        encoder_signature = h3_encoder_signature(
+            clip, vae, audio_vae, model, reference_encoder=reference_encoder or Ref2VAOptions().signature,
+        )
         all_media_caches_hit = cls._all_media_caches_hit(tracks_info)
         scope_token, execution_id = cls._prepare_cache_pool(
             project_name,
@@ -1569,6 +1683,10 @@ class EasyH3ConditioningCache(io.ComfyNode):
             scope_token,
             execution_id,
         )
+        if disable_ref_cache:
+            if conditioning is None or latent is None:
+                raise RuntimeError("Ref2VA cache bypass requires fresh conditioning and latent inputs")
+            return io.NodeOutput(conditioning, latent)
         if conditioning is None and latent is None:
             if not all_media_caches_hit or scope_token is None:
                 raise RuntimeError(
@@ -2915,6 +3033,11 @@ class EasyH3ProjectArtifact(io.ComfyNode):
 class EasyMiniMaxH3ToVideo(io.ComfyNode):
 
     @classmethod
+    def fingerprint_inputs(cls, **kwargs: Any) -> str | float:
+        options = Ref2VAOptions.parse(kwargs.get("ref2va_mode"))
+        return float("nan") if options.disable_ref_cache else options.signature
+
+    @classmethod
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="easy minimaxH3ToVideo",
@@ -2980,8 +3103,13 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                     "ref_image_size",
                     options=["match", "max"],
                     default="match",
-                    tooltip="Reference image sizing. 'match' scales each ref (down only, keeping aspect) to the generation's pixel area; 'max' uses the reference pipeline's 2048px short edge for best identity fidelity. Reference tokens ride through every sampling step, so 'max' can be several times slower.",
+                    tooltip=(
+                        "When enabled, CodecOPSD sets the reference short edge to 1024–2048 px. "
+                        "Otherwise 'match' limits pixel area to the output size and 'max' caps the short "
+                        "edge at 2048 px. Both native modes only downscale."
+                    ),
                 ),
+                ref2va_input(),
             ],
             outputs=[
                 io.Conditioning.Output("positive"),
@@ -3005,6 +3133,7 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
         length: list[int] | int = 124,
         locked_video_timing_frames: list[int] | int = 0,
         ref_image_size: list[str] | str = "match",
+        ref2va_mode: list[dict[str, Any]] | dict[str, Any] | str | None = None,
     ) -> io.NodeOutput:
         selected_mode = str(_first_input(mode, "reference"))
         frame_modes = {"multi_frames", "last_frame"}
@@ -3090,8 +3219,15 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                 "width": target_width,
                 "height": target_height,
                 "length": target_length,
-                "ref_image_size": str(_first_input(ref_image_size, "match")),
             }
+            options = Ref2VAOptions.parse(ref2va_mode)
+            encoder_id = options.encoder_for(has_video=bool(video_inputs))
+            if options.vlm_bf16:
+                node_inputs["vlm_bf16"] = True
+            if options.disable_ref_cache:
+                node_inputs["disable_ref_cache"] = True
+            if encoder_id == REFERENCE_BRIDGE_NODE_ID:
+                node_inputs["ref_image_size"] = str(_first_input(ref_image_size, "match"))
             if locked_timing_frames > 0:
                 node_inputs["locked_video_timing_frames"] = locked_timing_frames
             for index, image in enumerate(expanded_images):
@@ -3113,7 +3249,7 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                 node_inputs[f"ref_audio_{index}"] = audio
                 advance_progress()
             conditioning = graph.node(
-                REFERENCE_BRIDGE_NODE_ID,
+                encoder_id,
                 id="conditioning",
                 **node_inputs,
             )
