@@ -3,6 +3,7 @@ import { useState } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ProjectVideoCombineWidget } from '@/components/widgets/ProjectVideoCombineWidget'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
+import { syncPlayNodes } from '@/lib/sync-play'
 import { loadBrowserVideoMetadata } from '@/lib/video-utils'
 import type { ProjectData } from '@/types/project'
 
@@ -237,6 +238,58 @@ describe('ProjectVideoCombineWidget', () => {
     const reloaded = render(<ProjectVideoCombineWidget {...restored.props} />)
     expect(open(reloaded.container).value).toBe('')
     for (const instance of [first, second, restored]) expect(instance.api.fetchApi).not.toHaveBeenCalled()
+  })
+
+  it('starts and restarts a demo from zero with the shared sync play audio priority', async () => {
+    const { props, api } = widgetProps({ value: { ...projectData, clips: [] } })
+    const node = Object.assign(props.node, { comfyClass: 'easy multitrackProjectVideoCombine' })
+    const save = { comfyClass: 'easy saveVideo', __easyMediaSyncPlay: vi.fn() }
+    props.node.properties.easyMediaDemoClips = [{ url: '/intro.mp4', duration: 2 }]
+    api.fetchApi.mockResolvedValue(Response.json(props.value))
+    const { container } = render(<ProjectVideoCombineWidget {...props} />)
+    await screen.findByText('Demo preview')
+    const video = container.querySelector('video')!
+    Object.defineProperties(video, { readyState: { value: 4 }, duration: { value: 2 } })
+    const starts: [number, boolean][] = []
+    vi.spyOn(video, 'play').mockImplementation(async () => { starts.push([video.currentTime, video.muted]) })
+
+    video.currentTime = 1
+    fireEvent.timeUpdate(video)
+    await act(() => syncPlayNodes([node, save]))
+    expect(starts).toEqual([[0, true]])
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy()
+
+    video.currentTime = 1.5
+    fireEvent.timeUpdate(video)
+    await act(() => syncPlayNodes([node]))
+    expect(starts).toEqual([[0, true], [0, false]])
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy()
+  })
+
+  it('syncs a later demo clip back to the first and continues the playlist', async () => {
+    const { props, api } = widgetProps({ value: { ...projectData, clips: [] } })
+    const node = Object.assign(props.node, { comfyClass: 'easy multitrackProjectVideoCombine' })
+    props.node.properties.easyMediaDemoClips = [{ url: '/intro.mp4', duration: 2 }, { url: '/outro.mp4', duration: 3 }]
+    api.fetchApi.mockResolvedValue(Response.json(props.value))
+    const { container } = render(<ProjectVideoCombineWidget {...props} />)
+    await screen.findByText('Demo preview')
+    fireEvent.click(screen.getByRole('button', { name: 'Demo 2' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Play' }))
+    const second = container.querySelector('video')!
+    const pause = vi.spyOn(second, 'pause')
+
+    await act(() => syncPlayNodes([node]))
+    const first = container.querySelector('video')!
+    expect(first.getAttribute('src')).toBe('/intro.mp4')
+    expect(pause).toHaveBeenCalled()
+    Object.defineProperty(first, 'duration', { value: 2 })
+    const play = vi.spyOn(first, 'play')
+    fireEvent.loadedMetadata(first)
+    expect(first.currentTime).toBe(0)
+    expect(play).toHaveBeenCalled()
+    fireEvent.ended(first)
+    expect(container.querySelector('video')?.getAttribute('src')).toBe('/outro.mp4')
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeTruthy()
   })
 
   it('plays demo clips in timeline order and switches to generated clips when available', async () => {

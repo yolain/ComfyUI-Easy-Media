@@ -615,6 +615,10 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     const syncNode = node as ProjectNode & { __easyMediaSyncPlay?: (startAt: number, muted?: boolean) => void }
     syncNode.__easyMediaSyncPlay = (_startAt, syncMuted) => {
       if (typeof syncMuted === 'boolean') setMuted(syncMuted)
+      if (isDemo) {
+        demo.playFromStart(syncMuted)
+        return
+      }
       currentFrameRef.current = 0
       setCurrentFrame(0)
       setSelectedClipId(clipAtFrame(data.clips, 0)?.clip.id ?? null)
@@ -624,7 +628,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     return () => {
       delete syncNode.__easyMediaSyncPlay
     }
-  }, [data.clips, node])
+  }, [data.clips, demo.playFromStart, isDemo, node])
 
   useEffect(() => {
     currentFrameRef.current = currentFrame
