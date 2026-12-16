@@ -82,9 +82,15 @@ vi.mock('@/components/widgets/multitrack/PreviewArea', () => ({
         </button>
       ) : null}
       {selectedSegment?.trackType === 'task' ? (
-        <div data-testid="selected-task-user-prompt">
-          {selectedSegment.segment.content.user_prompt ?? ''}
-        </div>
+        <>
+          <div data-testid="selected-task-user-prompt">{selectedSegment.segment.content.user_prompt ?? ''}</div>
+          <button
+            type="button"
+            onClick={() => onSelectedSegmentContentChange({ joint_decode: !selectedSegment.segment.content.joint_decode })}
+          >
+            toggle joint decode
+          </button>
+        </>
       ) : null}
       {selectedSegment?.trackType === 'video' ? (
         <>
@@ -120,12 +126,13 @@ vi.mock('@/components/widgets/multitrack/PreviewArea', () => ({
 vi.mock('@/components/widgets/multitrack/MultiTrackRuler', () => ({
   MULTITRACK_LEFT_GUTTER: 28,
   MULTITRACK_RIGHT_RESERVE: 48,
-  MultiTrackRuler: ({ totalLength, onSeek, onScrubStart, onScrubEnd, taskMarkers, onMoveTaskMarker, onDeleteTaskMarker }: {
+  MultiTrackRuler: ({ totalLength, onSeek, onScrubStart, onScrubEnd, taskMarkers, taskMarkerLabels, onMoveTaskMarker, onDeleteTaskMarker }: {
     totalLength: number
     onSeek: (time: number) => void
     onScrubStart?: () => void
     onScrubEnd?: () => void
     taskMarkers: TrackData['task_markers']
+    taskMarkerLabels?: ReadonlyMap<number, string>
     onMoveTaskMarker: (markerId: string, frame: number) => void
     onDeleteTaskMarker: (markerId: string) => void
   }) => (
@@ -147,6 +154,7 @@ vi.mock('@/components/widgets/multitrack/MultiTrackRuler', () => ({
       </button>
       <button type="button" onClick={onScrubEnd}>end ruler scrub</button>
       <span data-testid="task-marker-count">{taskMarkers?.length ?? 0}</span>
+      <span data-testid="task-marker-labels">{[...(taskMarkerLabels?.values() ?? [])].join(', ')}</span>
       {taskMarkers?.[0] ? (
         <>
           <button type="button" onClick={() => onMoveTaskMarker(taskMarkers[0].id, 7)}>move first marker</button>
@@ -561,6 +569,35 @@ function resizableNode(initialHeight: number) {
 describe('MultiTrackWidget', () => {
   beforeEach(() => {
     vi.mocked(loadBrowserVideoMetadata).mockResolvedValue({ duration: 1, width: 1920, height: 1080 })
+  })
+
+  it('renders localized timeline markers after toggling joint decode', () => {
+    const data = createDefaultTrackData()
+    data.tracks[0].segments = [{
+      id: 'joint-task', start_frame: 0, end_frame: 124, color: data.tracks[0].color,
+      content: { media_type: 'none', task_mode: 'default' },
+    }]
+    const onChange = vi.fn()
+    const props = {
+      ...widgetProps(),
+      app: { ui: { settings: { settingsValues: { 'Comfy.Locale': 'zh' } } } } as ReactWidgetProps<TrackData>['app'],
+      node: { widgets: [{ name: 'format', value: 'MiniMax' }] } as ReactWidgetProps<TrackData>['node'],
+      onChange,
+    }
+    const view = render(<MultiTrackWidget {...props} value={data} />)
+    fireEvent.click(screen.getByRole('button', { name: 'select task segment' }))
+    fireEvent.click(screen.getByRole('button', { name: 'toggle joint decode' }))
+
+    const enabled = onChange.mock.lastCall?.[0] as TrackData
+    expect(enabled.tracks[0].segments[0].content.joint_decode).toBe(true)
+    view.rerender(<MultiTrackWidget {...props} value={enabled} />)
+    expect(screen.getByTestId('task-marker-labels').textContent).toBe('01（联合）')
+
+    fireEvent.click(screen.getByRole('button', { name: 'toggle joint decode' }))
+    const disabled = onChange.mock.lastCall?.[0] as TrackData
+    expect(disabled.tracks[0].segments[0].content.joint_decode).toBe(false)
+    view.rerender(<MultiTrackWidget {...props} value={disabled} />)
+    expect(screen.getByTestId('task-marker-labels').textContent).toBe('')
   })
 
   it('shortens a MiniMax reference clip when the sampling stride changes', async () => {

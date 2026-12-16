@@ -142,6 +142,8 @@ function getTrackLayoutHeight(data: TrackData): number {
 }
 
 export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactWidgetProps<TrackData>>) {
+  const locale = app?.ui?.settings?.settingsValues?.['Comfy.Locale']
+  const t = (path: string, params?: Record<string, string | number>) => translate(locale, path, params)
   const editorRef = useRef<HTMLDivElement>(null)
   const { guideStep, guideStepCompleted, setGuideStep, completeGuideStep, openGuide, startGuideOnFirstClick } = useMultiTrackGuide()
   const resolutionInput = useMultiTrackResolutionInput(node)
@@ -208,7 +210,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
         const segment = taskSegmentsById.get(task.id)
         const joint = segment?.content.joint_decode === true && (segment.content.task_mode ?? 'default') !== 'passthrough'
         const baseLabel = hasWindowTasks ? task.label : String(task.segmentNumber).padStart(2, '0')
-        const formatted = String(formatJointTaskLabel(baseLabel, joint, (key, params) => translate(locale, key, params)))
+        const formatted = String(formatJointTaskLabel(baseLabel, joint, t))
         return [task.end, formatted]
       }))
     : undefined
@@ -298,8 +300,6 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
     undo: undoTrackChange,
     redo: redoTrackChange,
   } = useMultiTrackHistory(committedData, handleTrackDataChange)
-  const locale = app?.ui?.settings?.settingsValues?.['Comfy.Locale']
-  const t = (path: string, params?: Record<string, string | number>) => translate(locale, path, params)
   const missingModelDirectoryName = missingModel?.directory.split(/[\\/]/).filter(Boolean).at(-1) ?? ''
 
   function commitNormalizedTrackChange(nextData: TrackData, ...guideActions: MultiTrackGuideAction[]) {
