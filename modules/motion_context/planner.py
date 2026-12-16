@@ -16,7 +16,7 @@ from .core import (
 )
 
 
-SUPPORTED_OVERLAP_FRAMES: tuple[int, ...] = (22, 39, 56, 73, 90)
+SUPPORTED_OVERLAP_FRAMES: tuple[int, ...] = (5, 22, 39, 56, 73, 90)
 DEFAULT_OVERLAP_FRAMES: int = 22
 H3_FRAME_STEP: int = 17
 H3_FRAME_REMAINDER: int = 5
@@ -61,6 +61,49 @@ def h3_snap_up_frames(frame_count: int) -> int:
     frames = max(H3_FRAME_REMAINDER, int(frame_count))
     remainder = (frames - H3_FRAME_REMAINDER) % H3_FRAME_STEP
     return frames if remainder == 0 else frames + (H3_FRAME_STEP - remainder)
+
+
+def align_h3_context_chain(
+    boundaries: list[int], overlaps: list[int], *, geiru_drop: bool, terminal_end_limit: int | None = None,
+    continuity_modes: list[str] | None = None,
+) -> list[int] | None:
+    """Snap cuts relative to the root shot, optionally adjusting a free ending."""
+    start = boundaries[0]
+    def grid_floor(boundary: int) -> int:
+        return start + H3_FRAME_REMAINDER + (
+            (boundary - start - H3_FRAME_REMAINDER) // H3_FRAME_STEP
+        ) * H3_FRAME_STEP
+
+    def fits(index: int, left: int, right: int) -> bool:
+        if right <= left or (index == 0 and right - left < DEFAULT_OVERLAP_FRAMES):
+            return False
+        overlap = overlaps[index]
+        plan = plan_context_span(
+            right - left,
+            # A drift-controlled prefix needs no extra Geiru audio tail.
+            continuity_mode=(continuity_modes[index] if continuity_modes else "context") if overlap else "shot",
+            requested_overlap_frames=overlap or None,
+            geiru_drop=geiru_drop,
+        )
+        return not plan.exceeds_single_window_limit
+
+    cuts = [start]
+    for index, boundary in enumerate(boundaries[1:-1]):
+        lower = grid_floor(boundary)
+        cut = lower if boundary - lower <= H3_FRAME_STEP // 2 else lower + H3_FRAME_STEP
+        if not fits(index, cuts[-1], cut):
+            return None
+        cuts.append(cut)
+
+    end = boundaries[-1]
+    last_index = len(overlaps) - 1
+    if terminal_end_limit is not None:
+        lower = grid_floor(end)
+        candidates = sorted((lower, lower + H3_FRAME_STEP), key=lambda cut: abs(cut - end))
+        for cut in candidates:
+            if cut <= terminal_end_limit and fits(last_index, cuts[-1], cut):
+                return [*cuts, cut]
+    return [*cuts, end] if fits(last_index, cuts[-1], end) else None
 
 
 def h3_video_step_bounds(frame_index: int) -> tuple[int, int, int]:
@@ -295,6 +338,7 @@ def plan_context_span(
     geiru_drop: bool = False,
     preserve_source_timing: bool = False,
     locked_audio_only: bool = False,
+    hold_full_video_prefix: bool = False,
     has_windows: bool = False,
     audio_only: bool = False,
     fps_num: int = FPS,
@@ -415,9 +459,7 @@ def plan_context_span(
         # stitched chain (its tail is pixel-cropped), but cannot hand off a strict
         # phase-0 latent cut to a subsequent segment.
         stitch_block_reason = f"non_grid_valid_end:{valid_end}"
-    elif native_locked_audio and uses_context and not has_windows:
-        # The audio-lock sampler pins a five-frame video anchor, rather than
-        # freezing the entire inherited prefix required for a joint stitch.
+    elif native_locked_audio and uses_context and not has_windows and not hold_full_video_prefix:
         stitch_block_reason = "locked_audio_anchor_prefix"
 
     return ContextSpanPlan(

@@ -175,6 +175,46 @@ def test_video_merge_uses_separate_original_audio_for_locked_segment(
     assert "atrim=start_sample=22050:end_sample=110250" in filter_graph
 
 
+def test_locked_group_video_copy_preserves_frames_and_muxes_audio(tmp_path: Path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe are required")
+    module = _load_video_utils_module(tmp_path)
+
+    def run(*command: str) -> bytes:
+        return subprocess.check_output([ffmpeg, "-nostdin", "-v", "error", *command])
+
+    def hashes(path: Path) -> list[bytes]:
+        return [
+            line.rsplit(b",", 1)[-1].strip()
+            for line in run("-i", str(path), "-map", "0:v:0", "-f", "framemd5", "-").splitlines()
+            if not line.startswith(b"#")
+        ]
+
+    sources = [tmp_path / "first's clip.mp4", tmp_path / "second.mp4"]
+    for path, color in zip(sources, ("red", "blue")):
+        run(
+            "-f", "lavfi", "-i", f"color={color}:size=64x64:rate=24",
+            "-frames:v", "5", "-c:v", "libx264", str(path),
+        )
+    audio_path = tmp_path / "original.wav"
+    run("-f", "lavfi", "-i", "sine=frequency=440:duration=1", str(audio_path))
+    segments = [
+        {
+            "source": str(path), "start_frame": i * 5, "end_frame": (i + 1) * 5,
+            "audio_source": str(audio_path), "audio_locked": True, "audio_source_start_frame": 0,
+        }
+        for i, path in enumerate(sources)
+    ]
+    output = module.merge_video_track_with_ffmpeg(
+        segments, 10, 24, 64, 64, video_copy_groups=[(path, 5) for path in sources],
+    )
+    assert output is not None
+    assert module.ffprobe_info(output)["has_audio"]
+    assert hashes(Path(output)) == hashes(sources[0]) + hashes(sources[1])
+    assert not list(tmp_path.glob("*.ffconcat"))
+
+
 def test_video_merge_timeout_surfaces_error_and_removes_partial_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

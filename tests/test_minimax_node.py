@@ -603,6 +603,8 @@ def _load_minimax_node(monkeypatch):
     models_module.detect_turbo_lora_from_prompt = lambda prompt, node_id: None
 
     root = Path(__file__).parents[1]
+    motion_context_package.__path__ = [str(root / "modules" / "motion_context")]
+    monkeypatch.delitem(sys.modules, "easy_media.modules.motion_context.detail", raising=False)
     h3_presets_spec = importlib.util.spec_from_file_location(
         "easy_media.utils.h3_presets", root / "utils" / "h3_presets.py"
     )
@@ -845,6 +847,191 @@ def _graph_node(output, class_type):
     return next(
         node for node in output.expand.values() if node["class_type"] == class_type
     )
+
+
+@pytest.mark.parametrize("anchor,noise,start,joint,overlap", [
+    (False, 0.0, 1, True, 22),
+    (True, 0.0, 1, True, 22),
+    (False, 0.02, 1, True, 22),
+    (True, 0.02, 1, True, 22),
+    (True, 0.02, 3, True, 22),
+    (True, 0.02, 1, False, 22),
+    (False, 0.0, 2, True, 5),
+])
+def test_joint_context_detail_wires_single_pass_locked_audio(monkeypatch, anchor, noise, start, joint, overlap):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(module._project_module, "has_h3_context_latent", lambda *args, **kwargs: True)
+    inputs = _h3_project_inputs(
+        sampling_mode=_h3_sampling_mode("single"), seed=[42], segment_start_number=[start],
+        context_first_segment_anchor=[anchor], context_tail_noise=[noise],
+    )
+    info = inputs["tracks_info"][0]
+    cuts = [0, 175, 328, 481, 634]
+    info["tracks"][0]["segments"] = [
+        {
+            "start_frame": begin, "end_frame": end,
+            "content": {
+                "task_mode": "ref", "continuity_mode": "context" if index else "shot",
+                "joint_decode": joint and index > 0, "context_overlap_frames": overlap,
+            },
+        }
+        for index, (begin, end) in enumerate(zip(cuts, cuts[1:]))
+    ]
+    info["tracks"].append({
+        "type": "audio", "audio_locked": True,
+        "segments": [{"start_frame": 0, "end_frame": cuts[-1], "content": {"media_type": "audio"}}],
+    })
+    graph = module.EasyMultiTrackProject.execute(**inputs).expand
+    details = {node_id: node["inputs"] for node_id, node in graph.items() if node["class_type"] == "easy h3ContextDetail"}
+    expected = list(range(max(1, start - 1), 4)) if joint and (anchor or noise) else []
+    assert [int(node_id.rsplit("_", 1)[-1]) for node_id in details] == expected
+    if anchor and expected:
+        assert len({tuple(detail["root_anchor"]) for detail in details.values()}) == 1
+    for (node_id, detail), index in zip(details.items(), expected):
+        assert detail["masked_hold"] is True
+        assert detail["seed"] == 42 + index
+        assert detail["tail_noise"] == noise
+        motion = graph[detail["latent"][0]]
+        assert motion["class_type"] == "easy MiniMaxH3MotionContextHard"
+        assert motion["inputs"]["hold_full_video_prefix"] is True
+        if anchor:
+            assert detail["frames_from_root"] == cuts[index]
+            source = graph[detail["root_anchor"][0]]
+            if start == 1:
+                assert source["class_type"] == "easy h3FirstVideoToken"
+                assert source["inputs"]["latent"][0].endswith("first_pass_sample_0")
+            else:
+                assert source["class_type"] == "easy h3ProjectContextLatentLoad"
+                assert source["inputs"]["resolution"] == "render_anchor"
+                assert source["inputs"]["segment_index"] == 0
+        else:
+            assert "root_anchor" not in detail
+        guider = next(node for key, node in graph.items() if key.endswith(f"first_pass_guider_{index}"))
+        assert guider["inputs"]["model"] == [node_id, 0]
+        assert guider["inputs"]["conditioning"] == [node_id, 1]
+        artifact = next(node for key, node in graph.items() if key.endswith(f"artifact_{index}"))
+        metadata = json.loads(artifact["inputs"]["joint_metadata"])
+        assert metadata["audio_source"] == "locked"
+        assert metadata["hold_full_video_prefix"] is True
+        assert metadata["context_detail"] == {"tail_noise": noise, **({"first_segment_index": 0} if anchor else {})}
+    for index in range(max(1, start - 1), 4):
+        motion = next(node for key, node in graph.items() if key.endswith(f"hard_motion_context_{index}"))
+        assert motion["inputs"].get("hold_full_video_prefix", False) is joint
+        assert motion["inputs"]["context_length"] == str(overlap)
+        audio_lock = next(node for key, node in graph.items() if key.endswith(f"audio_lock_{index}"))
+        span = graph[audio_lock["inputs"]["prepend_frames"][0]]["inputs"]
+        assert span["requested_overlap"] == overlap
+        assert span["valid_frames"] == cuts[index + 1] - cuts[index]
+        if joint:
+            artifact = next(node for key, node in graph.items() if key.endswith(f"artifact_{index}"))
+            metadata = json.loads(artifact["inputs"]["joint_metadata"])
+            assert metadata["valid_end_video_step"] == (overlap - 5) // 17 * 5 + 47
+            assert metadata["direct_latent_context_extractable"] is True
+    if joint:
+        assert all(node["class_type"] != "VAEEncode" for node in graph.values())
+
+
+def test_h3_context_detail_resume_reads_only_first_root_token(monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+
+    module = _load_minimax_node(monkeypatch)
+    project_dir = tmp_path / "easy_media" / "projects" / "demo"
+    project_dir.mkdir(parents=True)
+    path = project_dir / "render_latent_0_2.safetensors"
+    video = torch.arange(36, dtype=torch.float32).view(1, 3, 3, 2, 2)
+    save_file({"samples.0": video}, path)
+    root = {"joint_decode": True, "valid_frame_start": 0, "latent_stage": "final", "render_latent": path.name}
+    manifest = {"segments": {"0": {"active_generation": 2, "generations": {"2": root}}}}
+    manifest_path = project_dir / "project.json"
+    manifest_path.write_text(json.dumps(manifest))
+
+    loader = module.EasyH3ProjectContextLatentLoad
+    out = loader.execute("demo", 0, "render_anchor").values[0]
+    torch.testing.assert_close(out["samples"], video[:, :, :1])
+    assert loader.fingerprint_inputs("demo", 0, "render_anchor")[0] == str(path)
+
+    root["valid_frame_start"] = 22
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(FileNotFoundError, match="No active H3 render_anchor"):
+        loader.execute("demo", 0, "render_anchor")
+
+
+def test_joint_context_resume_expands_saved_tail_from_render_latent(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    project_dir = tmp_path / "easy_media" / "projects" / "demo"
+    project_dir.mkdir(parents=True)
+    render_path = project_dir / "render_latent_0_1.safetensors"
+    context_path = project_dir / "context_latent_0_1.safetensors"
+    full = _h3_context_latent(video_steps=57)
+    video, audio = full["samples"].unbind()
+    video.add_(torch.arange(57).view(1, 1, 57, 1, 1))
+    audio.add_(torch.arange(audio.shape[-1]))
+    module.save_h3_latent(full, render_path)
+    module.save_h3_latent(module.extract_direct_context_latent(full, 175, 22), context_path)
+    root = {
+        "continuity_mode": "shot", "joint_decode": True, "sampling_mode": "single",
+        "sampling_pass": "single", "latent_stage": "final", "audio_source": "locked",
+        "valid_frame_end_exclusive": 175, "valid_end_video_step": 52,
+        "direct_latent_context_extractable": True, "video_cut_aligned": True,
+        "render_latent": render_path.name, "context_latent": context_path.name,
+        "render_latent_hash": module.h3_artifact_file_sha256(render_path),
+    }
+    manifest = {"segments": {"0": {"active_generation": 1, "generations": {"1": root}}}}
+    manifest_path = project_dir / "project.json"
+    manifest_path.write_text(json.dumps(manifest))
+    inputs = _h3_project_inputs(
+        project_name=["demo"], sampling_mode=_h3_sampling_mode("single"),
+        segment_start_number=[2], segment_count=[1], project_save=["new"],
+    )
+    inputs["tracks_info"][0]["tracks"] = [
+        {"type": "task", "segments": [
+            {"start_frame": 0, "end_frame": 175, "content": {"continuity_mode": "shot", "joint_decode": True}},
+            {"start_frame": 175, "end_frame": 328, "content": {
+                "continuity_mode": "context", "joint_decode": True, "context_overlap_frames": 39,
+            }},
+        ]},
+        {"type": "audio", "audio_locked": True,
+         "segments": [{"start_frame": 0, "end_frame": 328, "content": {"media_type": "audio"}}]},
+    ]
+
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    assert _graph_node(result, "easy h3ProjectContextLatentLoad")["inputs"]["render_context_frames"] == 39
+    assert _graph_node(result, "easy MiniMaxH3MotionContextHard")["inputs"]["hold_full_video_prefix"] is True
+    assert all(node["class_type"] != "VAEEncode" for node in result.expand.values())
+    node = module.EasyH3ProjectContextLatentLoad
+    restored = node.execute("demo", 0, render_context_frames=39).values[0]
+    restored_video, restored_audio = restored["samples"].unbind()
+    torch.testing.assert_close(restored_video, video[:, :, 40:52], rtol=0, atol=0)
+    torch.testing.assert_close(restored_audio, audio[..., 227:292], rtol=0, atol=0)
+    assert node.fingerprint_inputs("demo", 0, render_context_frames=39)[0] == str(render_path)
+
+    root["video_cut_aligned"] = False
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="only saved 22 context frames"):
+        module.EasyMultiTrackProject.execute(**inputs)
+
+
+@pytest.mark.parametrize("root_end,strict", [(175, True), (174, False)])
+def test_dual_joint_decode_preserves_full_hires_prefix_at_a_native_cut(monkeypatch, root_end, strict):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _h3_project_inputs(sampling_mode=_h3_sampling_mode("dual"), upscale_by=[1.0])
+    info = inputs["tracks_info"][0]
+    info["tracks"][0]["segments"] = [
+        {"start_frame": 0, "end_frame": root_end, "content": {"continuity_mode": "shot", "joint_decode": True}},
+        {"start_frame": root_end, "end_frame": root_end + 153,
+         "content": {"continuity_mode": "context", "joint_decode": True}},
+    ]
+    info["tracks"].append({
+        "type": "audio", "audio_locked": True,
+        "segments": [{"start_frame": 0, "end_frame": root_end + 153, "content": {"media_type": "audio"}}],
+    })
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    first = _graph_node(result, "easy MiniMaxH3MotionContextHard")["inputs"]
+    second = _graph_node(result, "easy MiniMaxH3HiResContinuity")["inputs"]
+
+    assert first.get("hold_full_video_prefix", False) is strict
+    assert second["video_anchor_only"] is not strict
+    assert second["video_transition_steps"] == (0 if strict else 4)
 
 
 @pytest.mark.parametrize(("length", "steps", "settings", "overlap", "sequential"), [
@@ -1796,6 +1983,8 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
         "upscale_model",
         "enabled_tiling",
         "ref2va_mode",
+        "context_first_segment_anchor",
+        "context_tail_noise",
     ]
     for name in (
         "sampler",
@@ -1854,6 +2043,8 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
     assert inputs["segment_start_number"].kwargs["default"] == 1
     assert inputs["segment_start_number"].kwargs["min"] == 1
     assert inputs["segment_count"].kwargs["default"] == -1
+    assert inputs["context_first_segment_anchor"].kwargs["default"] is False
+    assert inputs["context_tail_noise"].kwargs["default"] == 0.0
     assert [output.name for output in schema.outputs] == [
         "PROJECT_NAME",
         "LOCKED_AUDIO",
@@ -3056,6 +3247,7 @@ def test_easy_h3_hard_and_hires_context_have_chinese_localization():
         "video_anchor_only",
         "masked_hold",
         "geiru_drop",
+        "hold_full_video_prefix",
     }
     assert "easy MiniMaxH3HiResContinuity" in node_defs
     assert "easy MiniMaxH3MotionContextAnchor" not in node_defs
@@ -3083,6 +3275,7 @@ def test_multitrack_h3_project_has_matching_chinese_localization():
         "enabled_tiling",
         "tile_count",
         "ref2va_mode", "enable_codecopsd", "vlm_bf16", "disable_ref_cache",
+        "context_first_segment_anchor", "context_tail_noise",
         "model_loader_2nd",
         "1st_pass_only",
         "disable_2nd_noise",
@@ -4666,7 +4859,7 @@ def test_multitrack_h3_geiru_keeps_the_same_sample_length_and_trims(monkeypatch,
         assert low_tail["inputs"]["geiru_source"] == latent_trim["inputs"]["geiru_source"]
         hires = _graph_node(output, "easy MiniMaxH3HiResContinuity")
         assert hires["inputs"]["context_length"] == "22"
-    _, join = graph_node("geiru_join_frame_1")
+    join = output.expand[latent_trim["inputs"]["geiru_join_frame"][0]]
     _, delivery = graph_node("motion_context_trim_1")
     assert join["inputs"]["values.b"] == delivery["inputs"]["trim_frames"]
 
@@ -4817,7 +5010,7 @@ def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
     assert artifacts[1][1]["inputs"]["previous"] == [artifacts[0][0], 0]
 
 
-def test_multitrack_h3_context_uses_embedded_five_frame_anchor(monkeypatch):
+def test_multitrack_h3_context_uses_direct_latent_anchor(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     info = _h3_project_inputs()["tracks_info"][0]
     info["tracks"][0]["segments"].append(
@@ -4849,8 +5042,8 @@ def test_multitrack_h3_context_uses_embedded_five_frame_anchor(monkeypatch):
     assert set(context_trim["inputs"]) == {
         "latent",
         "context_length",
-        "anchor_images",
-        "vae",
+        "direct_extract",
+        "valid_end_frames",
     }
     first_artifact = next(
         node
@@ -4868,7 +5061,7 @@ def test_multitrack_h3_context_uses_embedded_five_frame_anchor(monkeypatch):
     )
 
 
-def test_multitrack_h3_partial_shot_run_embeds_anchor_in_context_latent(
+def test_multitrack_h3_partial_shot_run_uses_the_full_chain_alignment(
     monkeypatch,
 ):
     module = _load_minimax_node(monkeypatch)
@@ -4905,8 +5098,9 @@ def test_multitrack_h3_partial_shot_run_embeds_anchor_in_context_latent(
         if node["class_type"] == "easy h3ProjectArtifact"
     )
     assert artifact["inputs"]["context_latent"] == [context_id, 0]
-    assert "anchor_images" in context_trim["inputs"]
-    assert "vae" in context_trim["inputs"]
+    assert context_trim["inputs"]["direct_extract"] is True
+    assert context_trim["inputs"]["valid_end_frames"] == 124
+    assert json.loads(artifact["inputs"]["joint_metadata"])["context_timeline_range"] == [0, 124]
     assert "anchor_latent" not in artifact["inputs"]
 
 
@@ -5203,6 +5397,15 @@ def test_multitrack_h3_context_swap_uses_drift_control_only_in_first_pass(
         for node in result.expand.values()
         if node["class_type"] == "easy h3ProjectArtifact"
     ]
+    for artifact in artifacts:
+        for field in ("context_latent", "context_latent_low"):
+            trim = result.expand[artifact["inputs"][field][0]]
+            assert trim["inputs"]["direct_extract"] is True
+            assert "geiru_source" not in trim["inputs"]
+    assert all(
+        "first_pass_reencode_" in node_id
+        for node_id, node in result.expand.items() if node["class_type"] == "VAEEncode"
+    )
     low_context_id = first_noise["inputs"]["context_latent"][0]
     low_context = result.expand[low_context_id]
     assert low_context["class_type"] == "easy h3MotionContextLatentTrim"
@@ -5552,7 +5755,8 @@ def test_multitrack_h3_selflift_context_start_requires_exact_low_latent(monkeypa
             )
         )
 
-    assert checked_resolutions == [("high", True), ("low", False)]
+    # Resume checks both high-resolution availability and its aligned range.
+    assert checked_resolutions == [("high", True), ("high", True), ("low", False)]
 
 
 def test_multitrack_h3_selflift_resumes_after_saved_passthrough(
@@ -7349,7 +7553,6 @@ def test_project_timing_keeps_native_nodes_and_inputs(monkeypatch):
     assert {node["class_type"] for node in tagged} == {
         "SamplerCustomAdvanced",
         "VAEEncode",
-        "VAEEncodeAudio",
         "VAEDecode",
         "VAEDecodeAudio",
     }
@@ -7358,10 +7561,8 @@ def test_project_timing_keeps_native_nodes_and_inputs(monkeypatch):
     assert all(label.startswith("timing-demo / ") for label in labels)
     assert any("first_pass_sample_0" in label for label in labels)
     assert any("second_pass_sample_0" in label for label in labels)
-    assert any("hires_context_1_video_encode" in label for label in labels)
-    assert any("hires_context_1_audio_encode" in label for label in labels)
-    assert any("low_context_1_video_encode" in label for label in labels)
-    assert any("low_context_1_audio_encode" in label for label in labels)
+    assert any("first_pass_reencode_1" in label for label in labels)
+    assert not any("_context_1_" in label for label in labels)
 
     monkeypatch.setattr(
         module._project_module,
@@ -7434,7 +7635,8 @@ def test_locked_media_preserves_source_span_in_both_passes(
         if n["class_type"] == "easy h3ContextMediaTrim"
         and not n["inputs"].get("phase_align_video_encode")
     ]
-    assert len(trims) == (4 if sampling == "dual" else 2)
+    direct_count = (2 if continuity == "shot" else 1) if track_type == "audio" and duration == 124 else 0
+    assert len(trims) == (4 - direct_count if sampling == "dual" else 2)
     assert all(n["inputs"]["output_frames"] == duration for n in trims)
     assert all(
         n["inputs"].get("fit_video_duration", False) is (track_type == "video")
@@ -7451,7 +7653,7 @@ def test_locked_media_preserves_source_span_in_both_passes(
     # Every delivered segment, including the initial shot, supplies fresh context.
     encodes = [n for n in graph.values() if n["class_type"] == "VAEEncode"
                and "hires_context" in n["inputs"]["pixels"][0]]
-    assert len(encodes) == 2
+    assert len(encodes) == 2 - direct_count
 
 
 def test_audio_locked_context_mv_delivers_exact_timeline_spans(monkeypatch):
@@ -7709,3 +7911,27 @@ def test_minimax_prompt_override_node_has_complete_chinese_localization():
     assert translation["inputs"]["video_track_lock"]["name"] == "视频轨锁定"
     assert translation["inputs"]["audio_track_lock"]["name"] == "音频轨锁定"
     assert translation["outputs"] == {"0": {"name": "提示词覆盖"}}
+
+
+@pytest.mark.parametrize("valid_end, reuse", [(39, True), (38, False)])
+def test_joint_artifact_reuses_only_aligned_render_context(monkeypatch, tmp_path, valid_end, reuse):
+    module = _load_minimax_node(monkeypatch)
+    project_dir = tmp_path / "easy_media" / "projects" / "demo"
+    project_dir.mkdir(parents=True)
+    staged = project_dir / ".staging_video_0.mp4"
+    staged.write_bytes(b"video")
+    full = _h3_context_latent(video_steps=17)
+    tail = module.extract_direct_context_latent(full, 39, 22)
+    module.EasyH3ProjectArtifact.execute(
+        project_name="demo", project_save="new", segment_index=0, context_latent=tail,
+        video_path=f"output/{staged.relative_to(tmp_path)}", render_latent=full,
+        tracks_info=_h3_project_inputs()["tracks_info"][0], render_valid_frames=valid_end,
+        joint_metadata=json.dumps({"sampling_mode": "single", "direct_latent_context_extractable": True}),
+    )
+    segment = json.loads((project_dir / "project.json").read_text())["segments"]["0"]
+    generation = segment["generations"][str(segment["active_generation"])]
+    assert ("context_latent" not in generation) == reuse
+    assert bool(list(project_dir.glob("context_latent_*.safetensors"))) != reuse
+    restored = module.EasyH3ProjectContextLatentLoad.execute("demo", 0).values[0]
+    for actual, expected in zip(restored["samples"].unbind(), tail["samples"].unbind()):
+        torch.testing.assert_close(actual, expected)

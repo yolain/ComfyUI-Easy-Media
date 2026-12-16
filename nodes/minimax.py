@@ -38,9 +38,11 @@ from ..utils.h3_ref2va import CODEC_NODE_ID, REFERENCE_BRIDGE_NODE_ID, Ref2VAOpt
 from ..utils.h3_project import (
     choose_h3_generation,
     compact_h3_task_segments,
+    H3_CONTEXT_OVERLAP_OPTIONS,
     h3_context_latent_filename,
     h3_artifact_file_sha256,
     h3_latent_stream_summary,
+    h3_render_context_source,
     h3_vae_fingerprint,
     load_h3_latent,
     matching_h3_parent_render_hash,
@@ -1111,7 +1113,7 @@ def get_minimax_h3_fallback_nodes() -> list[type[io.ComfyNode]]:
 # Conditioning logic is based on
 # https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context.
 class EasyMiniMaxH3MotionContextHard(io.ComfyNode):
-    """Apply native H3 context with a short hard video boundary anchor."""
+    """Apply native H3 context with a hard video boundary anchor."""
 
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -1120,9 +1122,9 @@ class EasyMiniMaxH3MotionContextHard(io.ComfyNode):
             display_name="Easy MiniMax H3 Motion Context Hard",
             category=CATEGORY_MINIMAX,
             description=(
-                "Keep Motion Context 0.4 native video/audio keyframes while "
-                "hard-pinning only the final five video frames. Audio remains "
-                "generative so locked speech can drive fresh lip motion."
+                "Use native Motion Context guides and hold the final five "
+                "video frames by default. When Joint Decode holds the full "
+                "video prefix, keep the audio guides without adding duplicate video guides."
             ),
             inputs=[
                 io.Conditioning.Input("conditioning"),
@@ -1171,6 +1173,10 @@ class EasyMiniMaxH3MotionContextHard(io.ComfyNode):
                     advanced=True,
                     tooltip="Use the previous project's saved Geiru audio handoff with masked hold.",
                 ),
+                io.Boolean.Input(
+                    "hold_full_video_prefix", default=False, optional=True, advanced=True,
+                    tooltip="Hold the full inherited video prefix for compatible Joint Decode clips. Preserve the audio lock and skip duplicate video guides.",
+                ),
             ],
             outputs=[
                 io.Conditioning.Output("conditioning"),
@@ -1192,6 +1198,7 @@ class EasyMiniMaxH3MotionContextHard(io.ComfyNode):
         video_anchor_only: bool = True,
         masked_hold: bool = False,
         geiru_drop: bool = False,
+        hold_full_video_prefix: bool = False,
     ) -> io.NodeOutput:
         if masked_hold:
             output, trim_frames, hard_latent = apply_masked_motion_context(
@@ -1211,6 +1218,7 @@ class EasyMiniMaxH3MotionContextHard(io.ComfyNode):
                     context_latent=context_latent,
                     context_length=context_length,
                     anchor_length=str(REENCODED_ANCHOR_FRAMES),
+                    **({"hold_full_video_prefix": True} if hold_full_video_prefix else {}),
                 )
             )
             return io.NodeOutput(output, trim_frames, hard_latent)
@@ -1485,23 +1493,24 @@ class EasyH3ProjectContextLatentLoad(io.ComfyNode):
                 io.Int.Input("segment_index", min=0),
                 io.Combo.Input(
                     "resolution",
-                    options=["high", "low", "checkpoint"],
+                    options=["high", "low", "checkpoint", "render_anchor"],
                     default="high",
                 ),
+                io.Int.Input("render_context_frames", min=0, default=0, optional=True),
             ],
             outputs=[io.Latent.Output("context_latent")],
             not_idempotent=True,
         )
 
     @classmethod
-    def _latent_path(
+    def _latent_source(
         cls,
         project_name: str,
         segment_index: int,
         resolution: str = "high",
-    ) -> Path:
-        if resolution not in {"high", "low", "checkpoint"}:
-            raise ValueError("resolution must be 'high', 'low', or 'checkpoint'")
+    ) -> tuple[Path, int]:
+        if resolution not in {"high", "low", "checkpoint", "render_anchor"}:
+            raise ValueError("Invalid H3 project latent resolution.")
         safe_name = safe_h3_project_name(project_name)
         output_dir = Path(folder_paths.get_output_directory()).resolve()
         project_dir = output_dir / "easy_media" / "projects" / safe_name
@@ -1512,6 +1521,9 @@ class EasyH3ProjectContextLatentLoad(io.ComfyNode):
             generation = str(int(segment["active_generation"]))
             generation_data = segment["generations"][generation]
             filename = h3_context_latent_filename(generation_data, resolution)
+            frames = generation_data.get("render_context_frames", 0) if resolution == "high" and not filename else 0
+            if frames:
+                filename = generation_data.get("render_latent")
             if not filename:
                 raise KeyError(f"{resolution} context latent")
         except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
@@ -1527,24 +1539,57 @@ class EasyH3ProjectContextLatentLoad(io.ComfyNode):
             raise ValueError("H3 context latent path escaped the project directory") from error
         if not latent_path.is_file():
             raise FileNotFoundError(f"H3 context latent was not found: {latent_path}")
-        return latent_path
+        return latent_path, frames
 
     @classmethod
     def fingerprint_inputs(
         cls, project_name: str, segment_index: int, resolution: str = "high",
-    ) -> tuple[str, int, int, int] | float:
+        render_context_frames: int = 0,
+    ) -> tuple[Any, ...] | float:
         try:
-            path = cls._latent_path(project_name, segment_index, resolution)
+            if not render_context_frames:
+                path, render_context_frames = cls._latent_source(project_name, segment_index, resolution)
+            if render_context_frames:
+                source = h3_render_context_source(project_name, segment_index, render_context_frames)
+                if source is None:
+                    return float("nan")
+                path, valid_end, render_hash, geiru_drop = source
+                context_signature = (valid_end, render_hash, geiru_drop)
+            else:
+                context_signature = ()
             stat = path.stat()
         except FileNotFoundError:
             return float("nan")
-        return str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size
+        return str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size, *context_signature
 
     @classmethod
     def execute(
         cls, project_name: str, segment_index: int, resolution: str = "high",
+        render_context_frames: int = 0,
     ) -> io.NodeOutput:
-        return io.NodeOutput(load_h3_latent(cls._latent_path(project_name, segment_index, resolution)))
+        if not render_context_frames:
+            path, render_context_frames = cls._latent_source(project_name, segment_index, resolution)
+        if render_context_frames:
+            if resolution != "high":
+                raise ValueError("The full H3 render latent can only restore high-resolution context.")
+            source = h3_render_context_source(project_name, segment_index, render_context_frames)
+            if source is None:
+                raise FileNotFoundError(
+                    f"Segment {segment_index + 1} has no compatible H3 render latent for "
+                    f"{render_context_frames}-frame context."
+                )
+            path, valid_end, render_hash, geiru_drop = source
+            if h3_artifact_file_sha256(path) != render_hash:
+                raise ValueError(f"H3 render latent {path.name} changed. Regenerate or restore that segment.")
+            return io.NodeOutput(extract_direct_context_latent(
+                load_h3_latent(path), valid_end, render_context_frames, geiru_drop=geiru_drop,
+            ))
+        if resolution == "render_anchor":
+            from safetensors import safe_open
+
+            with safe_open(path, framework="pt", device="cpu") as source:
+                return io.NodeOutput({"samples": source.get_slice("samples.0")[:, :, :1]})
+        return io.NodeOutput(load_h3_latent(path))
 
 
 class EasyH3ConditioningCache(io.ComfyNode):
@@ -3073,17 +3118,6 @@ class EasyH3ProjectArtifact(io.ComfyNode):
             target_render_latent = None
             render_latent_hash = None
             render_latent_streams = None
-            with log_stage_time(
-                "MultiTrack Project", f"{safe_name} / segment {segment_index} / save_latent_high",
-                synchronize=synchronize_execution_device,
-            ):
-                high_context = (
-                    context_latent if sampling_pass == "first" else
-                    trim_motion_context_latent(context_latent, context_length=context_length or "22")
-                )
-                save_h3_latent(high_context, staging / target_context_latent.name)
-            artifacts[target_context_latent] = staging / target_context_latent.name
-
             if context_latent_low is not None:
                 target_context_latent_low = project_dir / f"context_latent_low_{int(segment_index)}_{generation}.safetensors"
                 with log_stage_time(
@@ -3117,6 +3151,28 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 render_latent_hash = h3_artifact_file_sha256(staged_render)
                 artifacts[target_render_latent] = staged_render
 
+            # Only an aligned final AV span can reproduce the delivered tail.
+            render_context_frames = min(int(context_length or 22), int(parsed_joint.get("valid_frame_end_exclusive") or 0))
+            reuse_render = (
+                target_render_latent is not None and render_valid_frames is not None
+                and sampling_pass == "single" and parsed_joint.get("sampling_mode") == "single"
+                and parsed_joint.get("direct_latent_context_extractable") is True
+                and parsed_joint.get("video_cut_aligned") is True
+                and render_latent_streams is not None and len(render_latent_streams) >= 2
+                and render_context_frames in H3_CONTEXT_OVERLAP_OPTIONS
+            )
+            if not reuse_render:
+                with log_stage_time(
+                    "MultiTrack Project", f"{safe_name} / segment {segment_index} / save_latent_high",
+                    synchronize=synchronize_execution_device,
+                ):
+                    high_context = (
+                        context_latent if sampling_pass == "first" else
+                        trim_motion_context_latent(context_latent, context_length=context_length or "22")
+                    )
+                    save_h3_latent(high_context, staging / target_context_latent.name)
+                artifacts[target_context_latent] = staging / target_context_latent.name
+
             manifest.update(
                 {
                     "version": 2,
@@ -3143,7 +3199,8 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 versions = {}
                 segment_manifest["generations"] = versions
             generation_manifest = {
-                "context_latent": target_context_latent.name,
+                **({"render_context_frames": render_context_frames} if reuse_render else
+                   {"context_latent": target_context_latent.name}),
                 ("audio" if audio_only else "video"): target_media.name,
                 "continuity_mode": continuity_mode,
                 "seed": int(seed),
@@ -3185,7 +3242,7 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                     if isinstance(parent_versions, dict):
                         parent_manifest = parent_versions.get(str(prev_active))
             protected = {
-                "context_latent", "context_latent_low", "video", "audio", "render_latent",
+                "render_context_frames", "context_latent", "context_latent_low", "video", "audio", "render_latent",
                 "render_latent_hash", "parent_segment_index", "parent_generation_id", "parent_render_latent_hash",
                 "continuity_mode",
             }
@@ -3220,6 +3277,7 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 segment_manifest["task_mode"] = task_mode
             segment_manifest["updated_at"] = time.time()
             obsolete = {
+                target_context_latent,
                 *project_dir.glob(f"video_{int(segment_index)}_{generation}.*"),
                 *project_dir.glob(f"audio_{int(segment_index)}_{generation}.*"),
                 project_dir / f"locked_audio_{int(segment_index)}_{generation}.wav",

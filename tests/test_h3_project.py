@@ -173,6 +173,17 @@ def test_compact_project_tasks_keep_only_modes_and_index():
     )
 
 
+@pytest.mark.parametrize("mode", ["context", "context_drift"])
+def test_joint_context_enables_previous_generated_task_without_mutating_input(mode):
+    info = _tracks_info()
+    first, second = info["tracks"][0]["segments"]
+    second["content"].update(continuity_mode=mode, joint_decode=True)
+    assert all(item["joint_decode"] for item in compact_h3_task_segments(info))
+    assert not first["content"].get("joint_decode")
+    first["content"]["task_mode"] = "passthrough"
+    assert "joint_decode" not in compact_h3_task_segments(info)[0]
+
+
 def test_compact_project_tasks_migrate_context_swap_mode():
     info = _tracks_info()
     info["tracks"][0]["segments"][1]["content"]["continuity_mode"] = (
@@ -1087,12 +1098,12 @@ def test_h3_context_overlap_and_joint_decode_validation_and_snapshot():
         h3_joint_decode_enabled,
     )
 
-    assert H3_CONTEXT_OVERLAP_OPTIONS == (22, 39, 56, 73, 90)
+    assert H3_CONTEXT_OVERLAP_OPTIONS == (5, 22, 39, 56, 73, 90)
     assert h3_context_overlap_frames(None) == 22
     assert h3_context_overlap_frames({}) == 22
     for value in H3_CONTEXT_OVERLAP_OPTIONS:
         assert h3_context_overlap_frames({"context_overlap_frames": value}) == value
-    for invalid in (5, 21, 30, 107, True, "39", 22.0):
+    for invalid in (1, 21, 30, 107, True, "39", 22.0):
         with pytest.raises(ValueError, match="context_overlap_frames"):
             h3_context_overlap_frames({"context_overlap_frames": invalid})
 

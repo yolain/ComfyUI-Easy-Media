@@ -113,6 +113,58 @@ def _make_av_latent(video_steps: int, audio_ticks: int, *, fill_offset: float = 
 # --- DEC-01: Phase-aligned chain grouping & stitching ---
 
 
+def test_sampling_detail_metadata_is_reported_without_changing_decode_cache(tmp_path):
+    clip = _clip(tmp_path, 0)
+    options = dict(width=64, height=64, fps=24.0)
+    baseline = plan_joint_decode_groups("demo", [clip], **options)
+    setting = {"first_segment_index": 0, "tail_noise": 0.02}
+    experiment = plan_joint_decode_groups("demo", [replace(clip, context_detail=setting)], **options)
+    assert baseline.groups[0].cache_key == experiment.groups[0].cache_key
+    assert "context_detail" not in baseline.to_report()["groups"][0]
+    assert experiment.to_report()["groups"][0]["context_detail"] == [{"segment_index": 0, **setting}]
+
+
+@pytest.mark.parametrize(("overlap", "hold_full_prefix"), [(5, True), (22, False), (22, True)])
+def test_locked_audio_chain_verifies_entire_video_prefix(tmp_path, overlap, hold_full_prefix):
+    from utils.h3_project import h3_artifact_file_sha256, matching_h3_parent_render_hash
+
+    parent = _clip(tmp_path, 0, duration=175, continuity="shot", audio_locked=True)
+    child = _clip(
+        tmp_path, 1, t_start=175, duration=153, valid_start=overlap, overlap=overlap,
+        parent_seg=0, parent_gen=1, audio_locked=True,
+    )
+    parent_video = torch.arange(24 * 52 * 4 * 4, dtype=torch.float32).reshape(1, 24, 52, 4, 4)
+    parent_audio = torch.zeros(1, 32, 2, 292)
+    safetensors.torch.save_file({"samples.0": parent_video, "samples.1": parent_audio}, parent.render_latent_path)
+    parent = replace(parent, render_latent_hash=h3_artifact_file_sha256(parent.render_latent_path))
+    current_video = torch.zeros_like(parent_video)
+    prefix_steps = child.valid_start_video_step
+    copied_steps = prefix_steps if hold_full_prefix else 2
+    current_video[:, :, prefix_steps - copied_steps:prefix_steps] = parent_video[:, :, -copied_steps:]
+    current_audio = torch.ones_like(parent_audio)
+
+    verified = matching_h3_parent_render_hash(
+        tmp_path,
+        {
+            "joint_decode": True, "video_cut_aligned": True,
+            "render_latent": parent.render_latent_path.name, "render_latent_hash": parent.render_latent_hash,
+            "valid_end_video_step": parent.valid_end_video_step,
+        },
+        {"audio_source": "locked", "valid_start_video_step": prefix_steps},
+        {"samples": (current_video, current_audio)},
+    )
+    assert bool(verified) is hold_full_prefix
+    plan = plan_joint_decode_groups(
+        "demo", [parent, replace(child, parent_render_latent_hash=verified or "")],
+        width=64, height=64, fps=24.0,
+    )
+    if hold_full_prefix:
+        assert [group.mode for group in plan.groups] == ["joint_chain"]
+    else:
+        assert [group.mode for group in plan.groups] == ["formal_vae_halo", "formal_vae_halo"]
+        assert "unverified_overlap_prefix" in plan.groups[1].break_reasons
+
+
 def test_dec01_two_segment_124_plus_124_stitches_into_one_chain(tmp_path):
     c0 = _clip(tmp_path, 0, t_start=0, duration=124, continuity="shot", valid_start=0, valid_end=124, aligned=True)
     c1 = _clip(
@@ -215,6 +267,32 @@ def test_dec02_non_grid_valid_end_146_breaks_chain_into_formal_vae_halo(tmp_path
     assert stitched_c.crop_start_frame == 22
     assert stitched_c.crop_end_frame == 146
     assert stitched_c.total_valid_frames == 124
+
+
+def test_unverified_prefix_uses_parent_history_without_replacing_the_child_prefix(tmp_path):
+    parent = _clip(tmp_path, 0, t_start=0, duration=124, continuity="shot", audio_locked=True)
+    child = replace(_clip(
+        tmp_path, 1, t_start=124, duration=119, parent_seg=0, parent_gen=1,
+        valid_start=22, overlap=22, audio_locked=True,
+    ), parent_render_latent_hash="")
+    plan = plan_joint_decode_groups("demo", [parent, child], width=64, height=64, fps=24)
+    group = plan.groups[1]
+    assert group.mode == "formal_vae_halo"
+    assert group.break_reasons == ("unverified_overlap_prefix",)
+    assert group.leading_video_context == parent
+    assert group.leading_video_steps == 30
+
+    parent_latent = _make_av_latent(37, 207)
+    child_latent = _make_av_latent(42, 235, fill_offset=100)
+    stitched = stitch_joint_group_latents(group, [child_latent], leading_video_latent=parent_latent)
+    assert torch.equal(stitched.video[:, :, :30], parent_latent["samples"][0][:, :, :30])
+    assert torch.equal(stitched.video[:, :, 30:], child_latent["samples"][0])
+    assert (stitched.crop_start_frame, stitched.crop_end_frame) == (124, 243)
+    assert stitched.audio is None
+
+    other_parent = replace(parent, render_latent_hash="changed")
+    updated = plan_joint_decode_groups("demo", [other_parent, child], width=64, height=64, fps=24)
+    assert group.cache_key != updated.groups[1].cache_key
 
 
 def test_dec02_breaks_on_shot_drift_lineage_trim_and_missing_render_latent(tmp_path):
@@ -467,7 +545,8 @@ def test_loader02_unconnected_joint_combine_returns_empty_lazy_and_raises_clean_
         validate_official_decoders({"vae": _TinyTAE()}, needs_audio_vae=False)
 
 
-def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch, tmp_path):
+@pytest.mark.parametrize("fast_loader", [False, True])
+def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch, tmp_path, fast_loader):
     from test_minimax_node import _load_minimax_node
 
     module = _load_minimax_node(monkeypatch)
@@ -562,6 +641,11 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
         "10": {"class_type": "easy modelLoaderPack", "inputs": {"vae": ["9", 0]}},
         "20": {"class_type": "easy multitrackProjectVideoCombine", "inputs": {"model_loader": ["10", 0]}},
     }
+    if fast_loader:
+        prompt["9"] = {"class_type": "fast h3Loader", "inputs": {"VAE": vae_file.name, "音频VAE": "None"}}
+        prompt["11"] = {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["9", 0]}}
+        prompt["12"] = {"class_type": "fast h3VRAMOptimization", "inputs": {"模型加载器": ["11", 0]}}
+        prompt["10"] = {"class_type": "fast modelSparseAttention", "inputs": {"模型加载器": ["12", 0]}}
     module.EasyMultiTrackProjectVideoCombine.hidden = types.SimpleNamespace(
         unique_id="20", prompt=prompt, extra_pnginfo=None
     )
@@ -605,6 +689,15 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
     assert audio_calls == 1
     report2 = json.loads(report_path.read_text(encoding="utf-8"))
     assert report2["results"][0]["status"] == "cache_hit"
+
+    if fast_loader:
+        # The same verified files can be resolved elsewhere in the graph
+        # before Combine sees them, with a different runtime fingerprint.
+        module.EasyMultiTrackProjectVideoCombine.execute(
+            "joint-combine", {"project_name": "joint-combine", "clips": []},
+            model_loader={"vae": _OfficialVideoVAE("v2"), "audio_vae": _OfficialAudioVAE()},
+        )
+        assert vae_calls == audio_calls == 1
 
     # 4) Damaged nonempty cache files must miss, even with the same size.
     data = {"project_name": "joint-combine", "clips": []}
@@ -655,9 +748,10 @@ def test_loader04_locked_audio_joint_combine_does_not_require_audio_vae(monkeypa
 
     merged_segments_log: list[list[dict]] = []
 
-    def _fake_merge(segments, total_length, fps, width, height, *, on_progress):
+    def _fake_merge(segments, total_length, fps, width, height, *, on_progress, video_copy_groups):
         on_progress(total_length)
         merged_segments_log.append(segments)
+        assert video_copy_groups == [(Path(segments[0]["source"]), total_length)]
         out = tmp_path / "merged_locked.mp4"
         out.write_bytes(b"merged")
         return str(out)
@@ -708,6 +802,7 @@ def test_loader04_locked_audio_joint_combine_does_not_require_audio_vae(monkeypa
     assert segs[0]["source"] == segs[1]["source"]
     assert segs[0]["source_start_frame"] == 0
     assert segs[1]["source_start_frame"] == 22
+    assert segs[1]["audio_source_start_frame"] == 0
     assert segs[0]["audio_locked"] is True
     assert segs[0]["audio_source"].endswith("audio_0_1.wav")
     assert segs[1]["audio_source"].endswith("audio_1_1.wav")
@@ -759,6 +854,23 @@ def test_upstream_loader_signature_tracks_nested_subgraph_changes():
     assert sig_a != sig_b
     assert compute_upstream_loader_signature(prompt_a, "3") == sig_a
     assert compute_upstream_loader_signature({"3": {"class_type": "x", "inputs": {}}}, "3") == ""
+
+
+def test_verified_fast_h3_signature_rejects_remote_loader_and_unknown_weights():
+    prompt = {
+        "1": {"class_type": "fast h3Loader", "inputs": {"VAE": "v.safetensors", "音频VAE": "a.safetensors"}},
+        "2": {"class_type": "easy multitrackProjectVideoCombine", "inputs": {"model_loader": ["1", 0]}},
+    }
+    weights = {"v.safetensors": "v-checksum", "a.safetensors": "a-checksum"}
+    signature = compute_upstream_loader_signature(prompt, "2", verify_vae_file=weights.get)
+    assert signature
+    weights["a.safetensors"] = "other-a-checksum"
+    assert compute_upstream_loader_signature(prompt, "2", verify_vae_file=weights.get) != signature
+    weights.pop("a.safetensors")
+    assert not compute_upstream_loader_signature(prompt, "2", verify_vae_file=weights.get)
+    prompt["1"]["inputs"].update({"开始加载": ["3", 0], "音频VAE": "None"})
+    prompt["3"] = {"class_type": "fast telaConfig", "inputs": {}}
+    assert not compute_upstream_loader_signature(prompt, "2", verify_vae_file=weights.get)
 
 
 def test_encode_decoded_group_to_mp4_real_ffmpeg_streams_rgb_and_audio(tmp_path):

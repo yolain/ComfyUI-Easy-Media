@@ -86,6 +86,7 @@ class JointClipDescriptor:
     audio_vae_id: str = ""
     preview_decoder: str = ""
     geiru_drop: bool = False
+    context_detail: dict[str, Any] = field(default_factory=dict)
 
     @property
     def duration_frames(self) -> int:
@@ -119,6 +120,13 @@ class JointDecodeGroup:
     content_key: str = ""
     cache_key: str = ""
     cache_payload: dict[str, Any] = field(default_factory=dict)
+    leading_video_context: JointClipDescriptor | None = None
+
+    @property
+    def leading_video_steps(self) -> int:
+        if self.leading_video_context is None:
+            return 0
+        return self.leading_video_context.valid_end_video_step - self.clips[0].valid_start_video_step
 
     @property
     def timeline_start_frame(self) -> int:
@@ -177,6 +185,16 @@ class JointDecodePlan:
                     "total_frames": group.total_frames,
                     "needs_audio_vae": group.needs_audio_vae,
                     "break_reasons": list(group.break_reasons),
+                    "leading_video_context_segment": (
+                        group.leading_video_context.segment_index if group.leading_video_context else None
+                    ),
+                    "leading_video_context_frames": h3_pixel_frames(group.leading_video_steps),
+                    **({
+                        "context_detail": [
+                            {"segment_index": clip.segment_index, **clip.context_detail}
+                            for clip in group.clips if clip.context_detail
+                        ],
+                    } if any(clip.context_detail for clip in group.clips) else {}),
                     "cache_key": group.cache_key,
                 }
                 for group in self.groups
@@ -196,6 +214,59 @@ class StitchedGroupLatent:
     audio_crop_start_sample: int
     audio_crop_end_sample: int
     total_valid_frames: int
+
+
+def _verified_upstream_vae_files(
+    prompt: dict[str, Any], link: Any, verify_vae_file: Callable[[str], str],
+) -> dict[str, str] | None:
+    model_only_wrappers = {
+        "fast modelSparseAttention", "fast h3VRAMOptimization", "fast lorasLoader", "fast lorasLoaderV2",
+    }
+    visited: set[str] = set()
+    while isinstance(link, (list, tuple)) and len(link) == 2 and link[1] == 0:
+        node_id = str(link[0])
+        if node_id in visited:
+            return None
+        visited.add(node_id)
+        loader = prompt.get(node_id)
+        loader_inputs = loader.get("inputs") if isinstance(loader, dict) else None
+        if not isinstance(loader_inputs, dict):
+            return None
+        kind = loader.get("class_type")
+        if kind in model_only_wrappers:
+            link = loader_inputs.get("模型加载器")
+            continue
+
+        filenames: dict[str, Any] = {}
+        if kind == "fast h3Loader":
+            # A connected start input may select a remote backend.
+            if loader_inputs.get("开始加载") is not None:
+                return None
+            filenames = {"vae": loader_inputs.get("VAE"), "audio_vae": loader_inputs.get("音频VAE")}
+        elif kind == "easy modelLoaderPack":
+            for name in ("vae", "audio_vae"):
+                upstream = loader_inputs.get(name)
+                if name == "audio_vae" and upstream is None:
+                    continue
+                if not (isinstance(upstream, (list, tuple)) and len(upstream) == 2 and upstream[1] == 0):
+                    return None
+                vae_node = prompt.get(str(upstream[0]), {})
+                if not isinstance(vae_node, dict) or vae_node.get("class_type") != "VAELoader":
+                    return None
+                vae_inputs = vae_node.get("inputs")
+                filenames[name] = vae_inputs.get("vae_name") if isinstance(vae_inputs, dict) else None
+        else:
+            return None
+
+        verified: dict[str, str] = {}
+        for name, filename in filenames.items():
+            if name == "audio_vae" and filename in (None, "None"):
+                continue
+            if not isinstance(filename, str) or not (digest := verify_vae_file(filename)):
+                return None
+            verified[name] = digest
+        return verified
+    return None
 
 
 def compute_upstream_loader_signature(
@@ -221,26 +292,10 @@ def compute_upstream_loader_signature(
 
     vae_files: dict[str, str] = {}
     if verify_vae_file is not None:
-        loader = prompt.get(str(link[0]), {})
-        if not isinstance(loader, dict) or loader.get("class_type") != "easy modelLoaderPack" or link[1] != 0:
+        verified = _verified_upstream_vae_files(prompt, link, verify_vae_file)
+        if verified is None:
             return ""
-        loader_inputs = loader.get("inputs", {})
-        if not isinstance(loader_inputs, dict):
-            return ""
-        for name in ("vae", "audio_vae"):
-            upstream = loader_inputs.get(name)
-            if name == "audio_vae" and upstream is None:
-                continue
-            if not (isinstance(upstream, (list, tuple)) and len(upstream) == 2 and upstream[1] == 0):
-                return ""
-            vae_node = prompt.get(str(upstream[0]), {})
-            if not isinstance(vae_node, dict) or vae_node.get("class_type") != "VAELoader":
-                return ""
-            vae_inputs = vae_node.get("inputs", {})
-            filename = vae_inputs.get("vae_name") if isinstance(vae_inputs, dict) else None
-            if not isinstance(filename, str) or not (identity := verify_vae_file(filename)):
-                return ""
-            vae_files[name] = identity
+        vae_files = verified
 
     visited: dict[str, int] = {}
     canonical_nodes: list[dict[str, Any]] = []
@@ -321,8 +376,6 @@ def _check_chain_stitch_compatibility(
         or curr.valid_start_video_step != h3_steps_for_frames(curr.actual_overlap_frames)
     ):
         return False, f"unsupported_overlap:{curr.actual_overlap_frames}"
-    if not curr.parent_render_latent_hash or curr.parent_render_latent_hash != prev.render_latent_hash:
-        return False, "unverified_overlap_prefix"
     prev_sig = prev.video_stream_signature()
     curr_sig = curr.video_stream_signature()
     if prev_sig is not None and curr_sig is not None and prev_sig != curr_sig:
@@ -335,6 +388,8 @@ def _check_chain_stitch_compatibility(
         return False, f"audio_source_mismatch:{prev.audio_source}->{curr.audio_source}"
     if curr.needs_generated_audio and prev.audio_vae_id and curr.audio_vae_id and prev.audio_vae_id != curr.audio_vae_id:
         return False, "audio_vae_mismatch"
+    if not curr.parent_render_latent_hash or curr.parent_render_latent_hash != prev.render_latent_hash:
+        return False, "unverified_overlap_prefix"
     return True, ""
 
 
@@ -350,6 +405,7 @@ def _build_group_cache_payload(
     target_audio_vae_id: str,
     upstream_loader_signature: str,
     impl_version: str,
+    leading_video_context: JointClipDescriptor | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     if mode == "passthrough_video":
         return "", "", {}
@@ -390,6 +446,13 @@ def _build_group_cache_payload(
             for clip in clips
         ],
     }
+    if leading_video_context is not None:
+        content_payload["leading_video_context"] = {
+            "segment_index": leading_video_context.segment_index,
+            "generation_id": leading_video_context.generation_id,
+            "render_latent_hash": leading_video_context.render_latent_hash,
+            "video_steps": leading_video_context.valid_end_video_step - clips[0].valid_start_video_step,
+        }
     content_encoded = json.dumps(content_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     content_key = hashlib.sha256(content_encoded).hexdigest()
     payload: dict[str, Any] = {
@@ -422,9 +485,10 @@ def plan_joint_decode_groups(
 
     active_joint: list[JointClipDescriptor] = []
     active_reasons: list[str] = []
+    leading_video_context: JointClipDescriptor | None = None
 
     def _flush_joint() -> None:
-        nonlocal active_joint, active_reasons
+        nonlocal active_joint, active_reasons, leading_video_context
         if not active_joint:
             return
         mode: GroupMode = "joint_chain" if len(active_joint) >= 2 else "formal_vae_halo"
@@ -443,6 +507,7 @@ def plan_joint_decode_groups(
             target_audio_vae_id=target_audio_vae_id,
             upstream_loader_signature=upstream_loader_signature,
             impl_version=impl_version,
+            leading_video_context=leading_video_context,
         )
         group_index = len(groups)
         groups.append(
@@ -455,10 +520,12 @@ def plan_joint_decode_groups(
                 content_key=content_key,
                 cache_key=cache_key,
                 cache_payload=cache_payload,
+                leading_video_context=leading_video_context,
             )
         )
         active_joint = []
         active_reasons = []
+        leading_video_context = None
 
     for clip in clips:
         if not clip.joint_decode:
@@ -496,7 +563,19 @@ def plan_joint_decode_groups(
         if can_stitch:
             active_joint.append(clip)
         else:
+            previous = active_joint[-1]
             _flush_joint()
+            if (
+                reason == "unverified_overlap_prefix"
+                and previous.timeline_end_frame == clip.timeline_start_frame
+                and previous.valid_end_video_step > clip.valid_start_video_step
+                and previous.video_stream_signature() is not None
+                and previous.video_stream_signature() == clip.video_stream_signature()
+                and previous.video_vae_id
+                and previous.video_vae_id == clip.video_vae_id
+                and previous.render_latent_hash
+            ):
+                leading_video_context = previous
             active_joint = [clip]
             active_reasons = [reason] if reason else []
 
@@ -555,6 +634,7 @@ def stitch_joint_group_latents(
     fps_den: int = 1,
     sample_rate: int = H3_AUDIO_SAMPLE_RATE,
     audio_hz: int = AUDIO_HZ,
+    leading_video_latent: dict[str, Any] | None = None,
 ) -> StitchedGroupLatent:
     """Stitch a ``formal_vae_halo`` or ``joint_chain`` group into continuous AV latents."""
     if not group.clips or len(loaded_latents) != len(group.clips):
@@ -673,6 +753,25 @@ def stitch_joint_group_latents(
                         cumulative_ticks += end_tick - prefix_ticks
             stitched_audio = torch.cat(audio_parts, dim=-1)
 
+    if group.leading_video_context is not None:
+        if leading_video_latent is None:
+            raise ValueError(f"Group {group.group_id} is missing its leading video context")
+        parent_video, _ = extract_av_streams(leading_video_latent)
+        steps = group.leading_video_steps
+        if (
+            steps <= 0 or steps % H3_TOKENS_PER_CHUNK or steps > parent_video.shape[2]
+            or parent_video.shape[:2] != stitched_video.shape[:2]
+            or parent_video.shape[3:] != stitched_video.shape[3:]
+            or parent_video.dtype != stitched_video.dtype
+        ):
+            raise ValueError(f"Group {group.group_id} has incompatible leading video context")
+        # Keep the child's sampled prefix intact. Only the earlier parent frames
+        # warm the decoder, and none of those frames are delivered.
+        stitched_video = torch.cat((parent_video[:, :, :steps], stitched_video), dim=2)
+        leading_frames = h3_pixel_frames(steps)
+        crop_start_frame += leading_frames
+        crop_end_frame += leading_frames
+
     return StitchedGroupLatent(
         video=stitched_video,
         audio=stitched_audio,
@@ -711,7 +810,7 @@ def validate_official_decoders(
         )
     if _is_preview_only_vae(vae):
         raise ValueError(
-            "禁止使用 TAE/预览解码器作为联合解码的正式 Video VAE，请提供官方 Video VAE。"
+            "禁止使用 TAE/预览解码器作为后(联合)解码的正式 Video VAE，请提供官方 Video VAE。"
         )
 
     audio_vae = model_loader.get("audio_vae")

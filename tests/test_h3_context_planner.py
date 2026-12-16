@@ -19,6 +19,7 @@ from modules.motion_context.planner import (
     DEFAULT_OVERLAP_FRAMES,
     H3_SINGLE_WINDOW_MAX_FRAMES,
     SUPPORTED_OVERLAP_FRAMES,
+    align_h3_context_chain,
     h3_audio_sample_range,
     h3_audio_tick_range,
     h3_context_extra_generation_frames,
@@ -62,6 +63,33 @@ def _av_latent(video_steps: int, *, height: int = 2, width: int = 2) -> dict:
     return {"samples": _NestedTensor((video, audio))}
 
 
+def test_align_h3_context_chain_snaps_absolute_cuts_and_keeps_its_ending():
+    assert align_h3_context_chain([10, 134, 258, 382, 506], [0, 22, 39, 22], geiru_drop=True) == [
+        10, 134, 253, 389, 506,
+    ]
+    assert align_h3_context_chain([0, 124, 128], [0, 22], geiru_drop=True) == [0, 124, 128]
+    assert align_h3_context_chain([0, 123, 124], [0, 22], geiru_drop=True) is None
+
+
+def test_drift_chain_can_fill_the_window_without_a_geiru_tail():
+    cuts = [0, 124, 464]
+    assert align_h3_context_chain(cuts, [0, 22], geiru_drop=True) is None
+    assert align_h3_context_chain(
+        cuts, [0, 22], geiru_drop=True, continuity_modes=["shot", "context_drift"],
+    ) == cuts
+
+
+def test_align_h3_context_chain_snaps_free_ending_and_respects_upper_limit():
+    boundaries = [0, 288, 360, 456, 576]
+    overlaps = [0, 22, 22, 22]
+    assert align_h3_context_chain(boundaries, overlaps, geiru_drop=True, terminal_end_limit=592) == [
+        0, 294, 362, 464, 583,
+    ]
+    assert align_h3_context_chain(boundaries, overlaps, geiru_drop=True, terminal_end_limit=576) == [
+        0, 294, 362, 464, 566,
+    ]
+
+
 def test_context_sample_span_uses_available_history_and_enforces_window_limit(monkeypatch):
     from test_minimax_node import _load_minimax_node
 
@@ -79,6 +107,7 @@ def test_context_sample_span_uses_available_history_and_enforces_window_limit(mo
 @pytest.mark.parametrize(
     "overlap,expected_steps,expected_extra,expected_sampled",
     [
+        (5, 2, 17, 141),
         (22, 7, 34, 158),
         (39, 12, 51, 175),
         (56, 17, 68, 192),
@@ -522,9 +551,9 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
         assert plan.groups[0].clips[1].video_stream_signature() == ((1, 24, 2, 2), "float32")
 
 
-@pytest.mark.parametrize(("mode", "joint_decode"), [("single", True), ("dual", True), ("single", False)])
+@pytest.mark.parametrize(("mode", "joint_decode"), [("single", True), ("dual", True), ("single", False), ("dual", False)])
 @pytest.mark.parametrize("audio_locked", [False, True])
-def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_decode(
+def test_multitrack_project_graph_copies_aligned_context_tails_with_or_without_joint_decode(
     monkeypatch, tmp_path, mode, joint_decode, audio_locked,
 ):
     from test_minimax_node import _Clip, _Vae, _h3_sampling_mode, _load_minimax_node
@@ -612,14 +641,14 @@ def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_d
 
     if not joint_decode:
         assert not any(name.startswith("joint_proxy_decode_") for name in by_id)
-        assert by_id["decode_video_1"]["class_type"] == "VAEDecode"
-        assert by_id["hires_context_1_video_encode"]["class_type"] == "VAEEncode"
-        assert "direct_extract" not in by_id["trim_hires_context_latent_1"]["inputs"]
-        valid_frames = by_id["context_length_1"]["inputs"]["valid_frames"]
-        if audio_locked:
-            assert valid_frames == 119
-        else:
-            assert isinstance(valid_frames, list)
+        for index, frames in enumerate((124, 119, 136)):
+            assert by_id[f"decode_video_{index}"]["class_type"] == "VAEDecode"
+            assert by_id[f"motion_context_trim_{index}"]["inputs"]["output_frames"] == frames
+            assert f"hires_context_{index}_video_encode" not in by_id
+            assert by_id[f"trim_hires_context_latent_{index}"]["inputs"]["direct_extract"] is True
+            if mode == "dual":
+                assert f"low_context_video_decode_{index}" not in by_id
+                assert by_id[f"trim_low_context_latent_{index}"]["inputs"]["direct_extract"] is True
         return
 
     assert "joint_proxy_decode_0" in by_id
@@ -690,9 +719,9 @@ def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_d
             assert motion["context_latent"] == parent["context_latent"]
 
 
-@pytest.mark.parametrize("audio_locked", [False, True])
-def test_multitrack_project_graph_uses_official_vae_fallback_for_non_grid_context_boundary(
-    monkeypatch, tmp_path, audio_locked,
+@pytest.mark.parametrize(("audio_locked", "joint_decode"), [(False, True), (False, False), (True, True)])
+def test_multitrack_project_graph_snaps_free_ending_and_falls_back_for_locked_non_grid_cuts(
+    monkeypatch, tmp_path, audio_locked, joint_decode,
 ):
     from test_minimax_node import _Clip, _Vae, _load_minimax_node
 
@@ -761,6 +790,8 @@ def test_multitrack_project_graph_uses_official_vae_fallback_for_non_grid_contex
                 {"start_frame": 0, "end_frame": 372, "content": {"media_type": "audio"}},
             ],
         })
+    for task in tracks_info["tracks"][0]["segments"]:
+        task["content"]["joint_decode"] = joint_decode
     output = module.EasyMultiTrackProject.execute(
         tracks_info=[tracks_info],
         model_loader=[{"model": _H3Model(), "clip": _Clip(), "vae": _Vae(), "audio_vae": _Vae(), "preview_vae": object()}],
@@ -774,18 +805,36 @@ def test_multitrack_project_graph_uses_official_vae_fallback_for_non_grid_contex
     )
     by_id = {key.rsplit(".", 1)[-1]: value for key, value in output.expand.items()}
 
+    if not joint_decode:
+        assert by_id["motion_context_trim_1"]["inputs"]["output_frames"] == 119
+        assert by_id["motion_context_trim_2"]["inputs"]["output_frames"] == 136
+        assert "hires_context_1_video_encode" not in by_id
+        assert "hires_context_2_video_encode" not in by_id
+        assert json.loads(by_id["artifact_2"]["inputs"]["joint_metadata"])["context_timeline_range"] == [243, 379]
+        return
+
     # Seg0 is grid-aligned (124 % 17 == 5) -> direct latent extract, no official VAE decode
     assert "joint_context_video_decode_0" not in by_id
     assert by_id["trim_hires_context_latent_0"]["inputs"]["direct_extract"] is True
 
-    # Seg1 has valid_end=146 (non-grid!) and Seg2 needs context -> official VAEDecode fallback (NEVER TAE) for context!
-    assert "joint_context_video_decode_1" in by_id
-    assert by_id["joint_context_video_decode_1"]["class_type"] == "VAEDecode"
-    assert "joint_proxy_decode_1" in by_id
-    assert "render_latent" in by_id["artifact_1"]["inputs"]
-    meta1 = json.loads(by_id["artifact_1"]["inputs"]["joint_metadata"])
-    assert meta1["video_cut_aligned"] is False
-    assert meta1["valid_frame_end_exclusive"] == 146
+    if audio_locked:
+        # Locked cuts stay at 124, 248 and 372.
+        fallback_index, valid_end = 1, 146
+    else:
+        # Snap both the internal cut and the free ending.
+        assert "joint_context_video_decode_1" not in by_id
+        assert "joint_context_video_decode_2" not in by_id
+        assert by_id["joint_proxy_decode_1"]["inputs"]["output_frames"] == 119
+        assert by_id["joint_proxy_decode_2"]["inputs"]["output_frames"] == 136
+        meta = json.loads(by_id["artifact_2"]["inputs"]["joint_metadata"])
+        assert meta["video_cut_aligned"] is True
+        assert meta["timeline_end_frame_exclusive"] == 379
+        return
+    assert by_id[f"joint_context_video_decode_{fallback_index}"]["class_type"] == "VAEDecode"
+    meta = json.loads(by_id[f"artifact_{fallback_index}"]["inputs"]["joint_metadata"])
+    assert meta["video_cut_aligned"] is False
+    assert meta["valid_frame_end_exclusive"] == valid_end
+    assert meta["timeline_end_frame_exclusive"] == 248
 
 
 def test_multitrack_project_resume_rejects_insufficient_saved_context_frames(
@@ -825,6 +874,7 @@ def test_multitrack_project_resume_rejects_insufficient_saved_context_frames(
                     "1": {
                         "video": "video_0_1.mp4",
                         "context_latent": "context_latent_0_1.safetensors",
+                        "context_timeline_range": [0, 124],
                     }
                 },
             }

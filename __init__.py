@@ -137,6 +137,8 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3FirstPassCheckpoint,
             EasyH3ContextPrompt,
             EasyH3ContextSampleSpan,
+            EasyH3FirstVideoToken,
+            EasyH3ContextDetail,
             EasyH3WindowConditioning,
             EasyMultiTrackProject,
             EasyMultiTrackProjectVideoCombine,

@@ -752,7 +752,7 @@ def _reencoded_anchor_av_latent(
     context_frames: int,
     anchor_frames: int = REENCODED_ANCHOR_FRAMES,
 ) -> dict[str, Any]:
-    """Hard-pin a short re-encoded video anchor at the end of a soft prefix."""
+    """Hard-pin video context while preserving the target audio and its mask."""
     context_steps = _steps_for_frames(int(context_frames))
     anchor_video_steps = _steps_for_frames(int(anchor_frames))
     if context_steps is None or anchor_video_steps is None:
@@ -814,8 +814,8 @@ def _reencoded_anchor_av_latent(
         )
     )
     LOGGER.info(
-        "Re-encoded video anchor: soft context=%d frames, hard anchor=%d frames "
-        "(video steps=%d:%d); audio remains generative",
+        "Video context: prefix=%d frames, hard hold=%d frames "
+        "(video steps=%d:%d); audio and its mask are preserved",
         context_frames,
         anchor_frames,
         anchor_start,
@@ -849,8 +849,10 @@ def apply_reencoded_anchor_motion_context(
     context_latent: dict[str, Any],
     context_length: int | str = "22",
     anchor_length: int | str = str(REENCODED_ANCHOR_FRAMES),
+    *,
+    hold_full_video_prefix: bool = False,
 ) -> tuple[Any, int, dict[str, Any]]:
-    """Use long native Motion Context with a short immutable video anchor."""
+    """Use native Motion Context with a short anchor or a fully held video prefix."""
     output, trim_frames = apply_motion_context(
         conditioning=conditioning,
         vae=vae,
@@ -858,20 +860,26 @@ def apply_reencoded_anchor_motion_context(
         context_length=context_length,
         audio_context_length=0,
         context_latent=context_latent,
+        include_video_context=not hold_full_video_prefix,
     )
     video_keyframes, audio_keyframes = _native_keyframe_stats(output)
-    if video_keyframes < 1 or audio_keyframes < 1:
+    if audio_keyframes < 1 or (not hold_full_video_prefix and video_keyframes < 1):
         raise RuntimeError(
             "easy h3 anchor context requires Motion Context 0.4.0+ native "
             "video/audio keyframes and ComfyUI 0.34.0+; got "
             f"video_keyframes={video_keyframes}, audio_keyframes={audio_keyframes}"
         )
-    anchored = _reencoded_anchor_av_latent(
-        latent,
-        _video_anchor_from_context_latent(context_latent, int(anchor_length)),
-        context_frames=int(trim_frames),
-        anchor_frames=int(anchor_length),
-    )
+    if hold_full_video_prefix:
+        anchored = _reencoded_anchor_av_latent(
+            latent, context_latent, context_frames=trim_frames, anchor_frames=trim_frames,
+        )
+    else:
+        anchored = _reencoded_anchor_av_latent(
+            latent,
+            _video_anchor_from_context_latent(context_latent, int(anchor_length)),
+            context_frames=int(trim_frames),
+            anchor_frames=int(anchor_length),
+        )
     return output, trim_frames, anchored
 
 
@@ -1070,6 +1078,8 @@ def apply_motion_context(
     context_latent: dict[str, Any] | None = None,
     audio_vae: Any | None = None,
     context_audio: dict[str, Any] | None = None,
+    *,
+    include_video_context: bool = True,
 ) -> tuple[Any, int]:
     """Attach previous-clip video/audio tails to MiniMax H3 conditioning."""
     target_video = _video_from_latent(latent)
@@ -1110,7 +1120,10 @@ def apply_motion_context(
         )
 
     _ensure_native_layout()
-    if source_kind == "latent":
+    if not include_video_context:
+        # A fully held video prefix already supplies these frames to the denoiser.
+        blocks, offsets, span = [], [], pinned_frames
+    elif source_kind == "latent":
         blocks, offsets, span = _video_tail_from_latent(
             context_latent,
             pinned_frames,
@@ -1176,8 +1189,7 @@ def apply_motion_context(
         keyframes.append(audio_keyframe)
     output = _replace_head_keyframes(conditioning, span, target_frames, keyframes)
     LOGGER.info(
-        "Pinned %d H3 frames as %d blocks; trim=%d, audio=%d frames/%d steps",
-        pinned_frames,
+        "H3 native context: %d video guide blocks; prefix=%d frames; audio=%d frames/%d steps",
         len(blocks),
         span,
         audio_frames,

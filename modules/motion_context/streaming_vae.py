@@ -473,7 +473,7 @@ def iter_decode_video_streaming(
         raise MemoryError(
             f"当前 Video VAE ({type(_unwrap_first_stage(vae)).__name__}) 不支持原生流式解码，"
             f"整段解码预计需要 {est_gib:.2f} GiB 内存（超过安全预算 {budget_gib:.2f} GiB）。"
-            "请切换为官方原生 MiniMaxH3VideoVAE 或缩短连续联合解码链长度。"
+            "请切换为官方原生 MiniMaxH3VideoVAE 或缩短连续后(联合)解码链长度。"
         )
 
     with torch.no_grad():
