@@ -689,6 +689,16 @@ def _load_minimax_node(monkeypatch):
     planner_module = importlib.util.module_from_spec(planner_spec)
     monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.planner", planner_module)
     planner_spec.loader.exec_module(planner_module)
+    streaming_vae_spec = importlib.util.spec_from_file_location(
+        "easy_media.modules.motion_context.streaming_vae",
+        root / "modules" / "motion_context" / "streaming_vae.py",
+    )
+    assert streaming_vae_spec is not None and streaming_vae_spec.loader is not None
+    streaming_vae_module = importlib.util.module_from_spec(streaming_vae_spec)
+    monkeypatch.setitem(
+        sys.modules, "easy_media.modules.motion_context.streaming_vae", streaming_vae_module
+    )
+    streaming_vae_spec.loader.exec_module(streaming_vae_module)
     joint_decode_spec = importlib.util.spec_from_file_location(
         "easy_media.modules.motion_context.joint_decode",
         root / "modules" / "motion_context" / "joint_decode.py",

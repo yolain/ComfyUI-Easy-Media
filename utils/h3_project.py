@@ -2080,11 +2080,13 @@ def compose_h3_project_video(
                 upstream_loader_signature=upstream_loader_signature,
                 frame_count=stitched.total_valid_frames,
             )
+            streaming_mode = jd.detect_video_vae_streaming_mode(vae)
             del stitched
             group_results.append({
                 "group_id": group.group_id,
                 "mode": group.mode,
                 "status": "decoded",
+                "video_streaming_mode": streaming_mode,
                 "output": group_mp4.name,
                 "break_reasons": list(group.break_reasons),
             })

@@ -26,6 +26,11 @@ from .planner import (
     h3_pixel_frames,
     h3_steps_for_frames,
 )
+from .streaming_vae import (
+    DEFAULT_GENERIC_DECODE_BUDGET_BYTES,
+    detect_video_vae_streaming_mode,
+    iter_decode_video_streaming,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -837,20 +842,20 @@ def iter_decode_video_chunks(
     *,
     crop_start_frame: int = 0,
     crop_end_frame: int | None = None,
+    max_generic_buffer_bytes: int = DEFAULT_GENERIC_DECODE_BUDGET_BYTES,
 ) -> Iterator[torch.Tensor]:
     """Yield cropped ``uint8`` ``[chunk_t, H, W, 3]`` video chunks from the official VAE.
 
-    Uses ``vae.decode`` by default; Phase 4 plugs native bounded-memory
-    ``MiniMaxH3VideoVAE`` temporal/noncausal streaming ahead of this fallback.
+    Uses bounded-memory native ``MiniMaxH3VideoVAE`` temporal/noncausal streaming
+    whenever supported, with a guarded fallback to ``vae.decode`` for generic VAEs.
     """
-    with torch.no_grad():
-        decoded = vae.decode(video_latent)
-    frames = _normalize_decoded_video_chunk_to_uint8(decoded)
-    start = max(0, int(crop_start_frame))
-    end = frames.shape[0] if crop_end_frame is None else min(frames.shape[0], int(crop_end_frame))
-    if end <= start:
-        return
-    yield frames[start:end].contiguous()
+    yield from iter_decode_video_streaming(
+        vae,
+        video_latent,
+        crop_start_frame=crop_start_frame,
+        crop_end_frame=crop_end_frame,
+        max_generic_buffer_bytes=max_generic_buffer_bytes,
+    )
 
 
 def _write_cropped_audio_wav(
