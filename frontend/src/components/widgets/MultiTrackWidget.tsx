@@ -22,6 +22,7 @@ import {
   deleteSegmentsWithLinkedTasks,
   deleteSegmentWithLinkedTasks,
   distributeMultiTrackSegmentsEvenly,
+  formatJointTaskLabel,
   getContextWindowTasks,
   getMultiTrackTrackHeight,
   getReferenceSampleRate,
@@ -189,8 +190,28 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
     [data, resolutionInput.format],
   )
   const hasWindowTasks = windowTasks.some((task) => task.isChild)
+  const taskSegmentsById = useMemo(() => {
+    const map = new Map<string, (typeof data.tracks)[number]['segments'][number]>()
+    for (const track of data.tracks) {
+      if (track.type !== 'task') continue
+      for (const segment of track.segments) map.set(segment.id, segment)
+    }
+    return map
+  }, [data.tracks])
   const windowTaskLabels = hasWindowTasks ? new Map([...windowTasks].reverse().map((task) => [task.id, task.label])) : undefined
-  const windowMarkerLabels = hasWindowTasks ? new Map(windowTasks.map((task) => [task.end, task.label])) : undefined
+  const hasJointMarkerLabels = windowTasks.some((task) => {
+    const segment = taskSegmentsById.get(task.id)
+    return segment?.content.joint_decode === true && (segment.content.task_mode ?? 'default') !== 'passthrough'
+  })
+  const windowMarkerLabels = hasWindowTasks || hasJointMarkerLabels
+    ? new Map(windowTasks.map((task) => {
+        const segment = taskSegmentsById.get(task.id)
+        const joint = segment?.content.joint_decode === true && (segment.content.task_mode ?? 'default') !== 'passthrough'
+        const baseLabel = hasWindowTasks ? task.label : String(task.segmentNumber).padStart(2, '0')
+        const formatted = String(formatJointTaskLabel(baseLabel, joint, (key, params) => translate(locale, key, params)))
+        return [task.end, formatted]
+      }))
+    : undefined
   // React's wheel listener can be passive; cancel native scrolling before moving the timeline.
   // useLayoutEffect attaches the non-passive listener before paint so the very first wheel
   // gesture on the timeline is intercepted rather than falling through to native scroll.

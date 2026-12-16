@@ -54,6 +54,8 @@ H3_FRAME_REMAINDER = 5
 H3_CONTEXT_WINDOW_MODE = "context_window"
 H3_CONTEXT_WINDOW_DEFAULT_OVERLAP = 39
 H3_CONTEXT_WINDOW_DEFAULT_CONTINUATION = 70
+H3_CONTEXT_OVERLAP_OPTIONS = (22, 39, 56, 73, 90)
+H3_DEFAULT_CONTEXT_OVERLAP_FRAMES = 22
 H3_PROJECT_VERSION_LIMIT = 10
 _PROJECT_NAME_PATTERN = re.compile(r"[^\w\-. ()\u3400-\u9fff]+", re.UNICODE)
 _WINDOWS_RESERVED_PROJECT_NAMES = {
@@ -429,6 +431,38 @@ def minimax_frame_count(
     return H3_FRAME_REMAINDER + max(0, grid_index) * H3_FRAME_STEP
 
 
+def h3_context_overlap_frames(content: dict[str, Any] | None) -> int:
+    """Validate and return the configured Motion Context overlap frame count."""
+    if not isinstance(content, dict):
+        return H3_DEFAULT_CONTEXT_OVERLAP_FRAMES
+    raw = content.get("context_overlap_frames")
+    if raw is None:
+        return H3_DEFAULT_CONTEXT_OVERLAP_FRAMES
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(
+            "context_overlap_frames must be one of "
+            f"{list(H3_CONTEXT_OVERLAP_OPTIONS)}, got {raw!r}"
+        )
+    if raw not in H3_CONTEXT_OVERLAP_OPTIONS:
+        raise ValueError(
+            "context_overlap_frames must be one of "
+            f"{list(H3_CONTEXT_OVERLAP_OPTIONS)}, got {raw}"
+        )
+    return raw
+
+
+def h3_joint_decode_enabled(content: dict[str, Any] | None) -> bool:
+    """Validate and return whether joint AV latent decoding is enabled for a task."""
+    if not isinstance(content, dict):
+        return False
+    raw = content.get("joint_decode")
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise ValueError(f"joint_decode must be a boolean, got {raw!r}")
+    return raw
+
+
 def h3_context_window_settings(content: dict[str, Any]) -> dict[str, int]:
     """Read group-wide sampling options from the starting task."""
     return {
@@ -578,14 +612,45 @@ def compact_h3_task_segments(info: dict[str, Any]) -> list[dict[str, Any]]:
         content = task.get("content", {}) if isinstance(task, dict) else {}
         if not isinstance(content, dict):
             content = {}
-        compact.append({
+        continuity_mode = (
+            H3_CONTEXT_WINDOW_MODE
+            if len(group) > 1
+            else _h3_continuity_mode(content.get("continuity_mode", "shot"))
+        )
+        task_mode = str(content.get("task_mode", "default"))
+        # Validate explicit fields on every member even when unused by the current mode.
+        overlap_frames = h3_context_overlap_frames(content)
+        joint_decode = any(
+            h3_joint_decode_enabled(
+                member.get("task", {}).get("content", {})
+                if isinstance(member.get("task"), dict)
+                else None
+            )
+            for _, member in group
+        )
+        for _, member in group[1:]:
+            member_content = (
+                member.get("task", {}).get("content", {})
+                if isinstance(member.get("task"), dict)
+                else None
+            )
+            h3_context_overlap_frames(member_content)
+        item: dict[str, Any] = {
             "index": index,
-            "continuity_mode": H3_CONTEXT_WINDOW_MODE if len(group) > 1 else _h3_continuity_mode(
-                content.get("continuity_mode", "shot")
-            ),
-            "task_mode": str(content.get("task_mode", "default")),
+            "continuity_mode": continuity_mode,
+            "task_mode": task_mode,
             "audio_locked": any(h3_locked_audio_track(member, info) is not None for _, member in group),
-        })
+        }
+        if (
+            index > 0
+            and task_mode.lower() != "passthrough"
+            and continuity_mode in {"context", "context_drift"}
+            and content.get("context_overlap_frames") is not None
+        ):
+            item["context_overlap_frames"] = overlap_frames
+        if joint_decode and task_mode.lower() != "passthrough":
+            item["joint_decode"] = True
+        compact.append(item)
         if source_index != index:
             compact[-1]["source_task_index"] = source_index
         if len(group) > 1:
@@ -1302,6 +1367,11 @@ def _h3_project_data(
                     segment.get("continuity_mode", "shot"),
                 )),
                 **(
+                    {"joint_decode": True}
+                    if candidate.get("joint_decode") is True
+                    else {}
+                ),
+                **(
                     {
                         "locked_audio_path": _project_child_path(
                             project_dir,
@@ -1330,6 +1400,11 @@ def _h3_project_data(
             "source_frame_count": active_file["source_frame_count"],
             "updated_at": float(segment.get("updated_at", 0) or 0),
             "continuity_mode": active_file["continuity_mode"],
+            **(
+                {"joint_decode": True}
+                if active_file.get("joint_decode") is True or task_segment.get("joint_decode") is True
+                else {}
+            ),
             "audio_locked": task_segment.get("audio_locked") is True,
             "enabled": True,
             "video_files": video_files,
@@ -1351,8 +1426,14 @@ def _h3_project_data(
     }
 
 
-def compose_h3_project_video(project_name: Any, project_data: Any = None) -> Path:
+def compose_h3_project_video(
+    project_name: Any,
+    project_data: Any = None,
+    *,
+    model_loader: Any | None = None,
+) -> Path:
     """Compose the selected H3 clips into a temporary video for downstream nodes."""
+    del model_loader
     from .video import merge_video_track_with_ffmpeg
 
     output_dir = Path(folder_paths.get_output_directory()).resolve()

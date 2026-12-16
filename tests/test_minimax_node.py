@@ -2855,11 +2855,17 @@ def test_multitrack_h3_project_render_schema_uses_project_data_widget(monkeypatc
     assert not getattr(schema, "is_output_node", False)
     assert inputs["project_name"].kwargs["force_input"] is True
     assert "project_data" in inputs
-    assert schema.hidden == ["UNIQUE_ID", "EXTRA_PNGINFO"]
+    assert inputs["model_loader"].kwargs["optional"] is True
+    assert inputs["model_loader"].kwargs["lazy"] is True
+    assert schema.hidden == ["UNIQUE_ID", "EXTRA_PNGINFO", "PROMPT"]
     assert [output.name for output in schema.outputs] == [
         "VIDEO",
         "FILENAME_PREFIX",
     ]
+    assert module.EasyMultiTrackProjectVideoCombine.check_lazy_status(
+        "demo",
+        {"project_name": "demo", "clips": []},
+    ) == []
 
 
 def test_multitrack_h3_project_render_returns_video_and_filename_prefix(monkeypatch):

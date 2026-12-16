@@ -2788,8 +2788,17 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
             inputs=[
                 io.String.Input("project_name", force_input=True),
                 TYPE_PROJECT_DATA.Input("project_data"),
+                TYPE_FAST_MODEL_LOADER.Input(
+                    "model_loader",
+                    optional=True,
+                    lazy=True,
+                    tooltip=(
+                        "Optional model loader providing official Video/Audio VAEs "
+                        "when the project contains uncached joint-decode segments."
+                    ),
+                ),
             ],
-            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
+            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo, io.Hidden.prompt],
             outputs=[
                 io.Video.Output("VIDEO"),
                 io.String.Output("FILENAME_PREFIX"),
@@ -2798,7 +2807,22 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, project_name: str, project_data: Any) -> io.NodeOutput:
+    def check_lazy_status(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> list[str]:
+        del project_name, project_data, model_loader
+        return []
+
+    @classmethod
+    def execute(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> io.NodeOutput:
         data = project_data
         if isinstance(data, str):
             try:
@@ -2821,7 +2845,11 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         if not auto_combine:
             blocker = ExecutionBlocker(None)
             return io.NodeOutput(blocker, blocker)
-        composed_path = compose_h3_project_video(safe_name, data)
+        composed_path = (
+            compose_h3_project_video(safe_name, data)
+            if model_loader is None
+            else compose_h3_project_video(safe_name, data, model_loader=model_loader)
+        )
         return io.NodeOutput(
             InputImpl.VideoFromFile(str(composed_path)),
             h3_project_filename_prefix(safe_name),

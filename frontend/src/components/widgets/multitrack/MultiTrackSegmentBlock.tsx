@@ -15,7 +15,7 @@ import { AudioWaveform } from '@/components/widgets/timeline/AudioWaveform'
 import { mediaContentToViewUrl } from '@/lib/media-url'
 import { activeTaskImages } from '@/lib/task-image-utils'
 import { useT } from '@/lib/i18n'
-import { formatMultiTrackTime, getMultiTrackTaskModeLabel, getReferenceSampleRate, getReferenceVideoSample } from '@/lib/multitrack-utils'
+import { formatJointTaskLabel, formatMultiTrackTime, getMultiTrackTaskModeLabel, getReferenceSampleRate, getReferenceVideoSample } from '@/lib/multitrack-utils'
 import { getSegmentTrackPresentation } from '@/lib/multitrack-segment-style'
 import { captureVideoPosterFrame } from '@/lib/video-utils'
 import type { SubtitleRecognitionMethod } from '@/lib/subtitle-recognition'
@@ -169,7 +169,11 @@ export function MultiTrackSegmentBlock({
   const label = trackType === 'task'
     ? showTaskIndex
       ? t('multitrackSegment.taskLabel', {
-          n: taskLabel ?? segmentIndex + 1,
+          n: formatJointTaskLabel(
+            taskLabel ?? segmentIndex + 1,
+            segment.content.joint_decode === true && (segment.content.task_mode ?? 'default') !== 'passthrough',
+            t,
+          ),
           mode: taskModeLabel,
         })
       : taskModeLabel

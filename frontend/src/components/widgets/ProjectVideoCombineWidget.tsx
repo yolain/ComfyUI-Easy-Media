@@ -15,7 +15,7 @@ import { useProjectDemoPlayback } from '@/hooks/use-project-demo-playback'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, translate } from '@/lib/i18n'
 import { addMediaRevision, mediaContentToViewUrl } from '@/lib/media-url'
-import { formatMultiTrackTime } from '@/lib/multitrack-utils'
+import { formatJointTaskLabel, formatMultiTrackTime } from '@/lib/multitrack-utils'
 import { projectDemoMediaUrl, type ProjectDemoClip } from '@/lib/project-demo'
 import { cn } from '@/lib/utils'
 import { CompareVideo } from '@/components/widgets/compareVideoWidget'
@@ -124,6 +124,38 @@ function pruneExternalPromptConnections(
     )
   }
   return value
+}
+
+function upstreamPromptNodeIds(
+  allOutput: Record<string, { inputs?: Record<string, unknown> }>,
+  startValue: unknown,
+  graphNodeIds: Set<string>,
+): Set<string> {
+  const result = new Set<string>()
+  const pending: unknown[] = [startValue]
+  while (pending.length > 0) {
+    const current = pending.shift()
+    if (
+      Array.isArray(current)
+      && current.length === 2
+      && (typeof current[0] === 'string' || typeof current[0] === 'number')
+      && typeof current[1] === 'number'
+      && graphNodeIds.has(String(current[0]))
+    ) {
+      const originId = String(current[0])
+      if (result.has(originId)) continue
+      result.add(originId)
+      const originInputs = allOutput[originId]?.inputs
+      if (originInputs) pending.push(...Object.values(originInputs))
+      continue
+    }
+    if (Array.isArray(current)) {
+      pending.push(...current)
+    } else if (current && typeof current === 'object') {
+      pending.push(...Object.values(current))
+    }
+  }
+  return result
 }
 
 function downstreamNodeIds(node: ProjectNode): Set<string> {
@@ -790,23 +822,31 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
       }
       setIsCombining(true)
       const prompt = await app.graphToPrompt()
-      const keepIds = downstreamNodeIds(node as ProjectNode)
+      const combineNodeId = String((node as ProjectNode).id ?? '')
+      const downstreamIds = downstreamNodeIds(node as ProjectNode)
       const allOutput = prompt.output as Record<string, { inputs?: Record<string, unknown> }>
       const graphNodeIds = promptGraphNodeIds(node as ProjectNode, prompt.workflow, allOutput)
+      const loaderUpstreamIds = upstreamPromptNodeIds(
+        allOutput,
+        allOutput[combineNodeId]?.inputs?.model_loader,
+        graphNodeIds,
+      )
+      const keepIds = new Set([...downstreamIds, ...loaderUpstreamIds])
       const filteredOutput = Object.fromEntries(
         Object.entries(allOutput).filter(([nodeId]) => keepIds.has(nodeId)).map(([nodeId, apiNode]) => {
           const prunedInputs = pruneExternalPromptConnections(apiNode.inputs ?? {}, keepIds, graphNodeIds)
           const inputs = prunedInputs === DROP_PROMPT_INPUT
             ? {}
             : prunedInputs as Record<string, unknown>
-          if (nodeId === String((node as ProjectNode).id ?? '')) {
+          if (nodeId === combineNodeId) {
             inputs.project_name = projectName
             inputs.project_data = JSON.stringify({ ...data, auto_combine: true })
           }
           return [nodeId, { ...apiNode, inputs }]
         }),
       )
-      if (Object.keys(filteredOutput).length < 2) throw new Error(t('projectVideoCombine.connectSaveNode'))
+      const remainingDownstream = [...downstreamIds].filter((nodeId) => nodeId in filteredOutput)
+      if (remainingDownstream.length < 2) throw new Error(t('projectVideoCombine.connectSaveNode'))
       await app.api.queuePrompt(0, { ...prompt, output: filteredOutput as typeof prompt.output })
       app.extensionManager.toast.add({
         severity: 'info',
@@ -1014,7 +1054,11 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                       const blockStyle = { width: `${(clipDuration(clip) / Math.max(total, 1)) * 100}%` }
                       const label = (
                         <div className="flex min-w-0 flex-col items-center leading-tight">
-                          <span className="truncate text-[11px] font-medium">{t('projectVideoCombine.clipLabel', { number: clip.index + 1 })}</span>
+                          <span className="truncate text-[11px] font-medium">
+                            {t('projectVideoCombine.clipLabel', {
+                              number: formatJointTaskLabel(clip.index + 1, clip.joint_decode === true, t),
+                            })}
+                          </span>
                           <span className="truncate text-[9px] text-muted-foreground">
                             {t('projectVideoCombine.clipContinuity', {
                               mode: t(clip.continuity_mode === 'shot'

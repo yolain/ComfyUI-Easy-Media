@@ -1078,3 +1078,42 @@ def test_audio_only_project_combine_reports_unsupported_mode(monkeypatch, tmp_pa
 
     assert (project_dir / "project.json").read_bytes() == original_manifest
     assert not list(project_dir.glob("*.mp4"))
+
+
+def test_h3_context_overlap_and_joint_decode_validation_and_snapshot():
+    from utils.h3_project import (
+        H3_CONTEXT_OVERLAP_OPTIONS,
+        h3_context_overlap_frames,
+        h3_joint_decode_enabled,
+    )
+
+    assert H3_CONTEXT_OVERLAP_OPTIONS == (22, 39, 56, 73, 90)
+    assert h3_context_overlap_frames(None) == 22
+    assert h3_context_overlap_frames({}) == 22
+    for value in H3_CONTEXT_OVERLAP_OPTIONS:
+        assert h3_context_overlap_frames({"context_overlap_frames": value}) == value
+    for invalid in (5, 21, 30, 107, True, "39", 22.0):
+        with pytest.raises(ValueError, match="context_overlap_frames"):
+            h3_context_overlap_frames({"context_overlap_frames": invalid})
+
+    assert h3_joint_decode_enabled(None) is False
+    assert h3_joint_decode_enabled({}) is False
+    assert h3_joint_decode_enabled({"joint_decode": True}) is True
+    with pytest.raises(ValueError, match="joint_decode"):
+        h3_joint_decode_enabled({"joint_decode": "yes"})
+
+    info = _tracks_info()
+    # First segment (shot) keeps joint_decode as chain root but never applies context_overlap_frames
+    info["tracks"][0]["segments"][0]["content"].update(
+        context_overlap_frames=39,
+        joint_decode=True,
+    )
+    info["tracks"][0]["segments"][1]["content"].update(
+        context_overlap_frames=56,
+        joint_decode=True,
+    )
+    compact = compact_h3_task_segments(info)
+    assert "context_overlap_frames" not in compact[0]
+    assert compact[0]["joint_decode"] is True
+    assert compact[1]["context_overlap_frames"] == 56
+    assert compact[1]["joint_decode"] is True

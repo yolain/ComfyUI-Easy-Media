@@ -1281,4 +1281,66 @@ describe('ProjectVideoCombineWidget', () => {
     })))
     expect(props.onChange).not.toHaveBeenCalled()
   })
+
+  it('preserves upstream model_loader subgraph when queueing manual combine without generation nodes', async () => {
+    const { props, api, graphToPrompt } = widgetProps()
+    const nodeWithLoader = {
+      ...props.node,
+      graph: {
+        links: new Map([
+          [7, { origin_id: 3, target_id: 8 }],
+          [8, { origin_id: 5, target_id: 8 }],
+          [9, { origin_id: 8, target_id: 10 }],
+          [12, { origin_id: 4, target_id: 5 }],
+        ]),
+        _nodes: [{ id: 3 }, { id: 4 }, { id: 5 }, { id: 8 }, { id: 10 }],
+      },
+    }
+    graphToPrompt.mockResolvedValue({
+      workflow: { nodes: [{ id: 3 }, { id: 4 }, { id: 5 }, { id: 8 }, { id: 10 }] },
+      output: {
+        '3': { inputs: {}, class_type: 'easy multitrackProject' },
+        '4': { inputs: { vae_name: 'h3.safetensors' }, class_type: 'VAELoader' },
+        '5': { inputs: { vae: ['4', 0] }, class_type: 'easy modelLoaderPack' },
+        '8': {
+          inputs: {
+            project_name: ['3', 0],
+            project_data: JSON.stringify(projectData),
+            model_loader: ['5', 0],
+          },
+          class_type: 'easy multitrackProjectVideoCombine',
+        },
+        '10': {
+          inputs: {
+            input_mode: { input_mode: 'video', video: ['8', 0] },
+            filename_prefix: ['8', 1],
+          },
+          class_type: 'easy saveVideo',
+        },
+      },
+    })
+
+    render(<ProjectVideoCombineWidget {...props} node={nodeWithLoader} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Combine' }))
+
+    await waitFor(() => expect(api.queuePrompt).toHaveBeenCalledTimes(1))
+    const queuedOutput = api.queuePrompt.mock.calls[0][1].output
+    expect(Object.keys(queuedOutput).sort()).toEqual(['10', '4', '5', '8'])
+    expect(queuedOutput['8'].inputs.model_loader).toEqual(['5', 0])
+    expect(queuedOutput['8'].inputs.project_name).toBe('demo')
+  })
+
+  it('displays Joint suffix on clip labels when joint_decode is enabled', () => {
+    const { props } = widgetProps()
+    const jointData = {
+      ...projectData,
+      clips: [
+        { ...projectData.clips[0], index: 0, id: 'segment-0', joint_decode: true },
+        { ...projectData.clips[0], index: 1, id: 'segment-1', joint_decode: false },
+      ],
+    }
+    render(<ProjectVideoCombineWidget {...props} value={jointData} />)
+    expect(screen.getByText('Segment 1 (Joint)')).not.toBeNull()
+    expect(screen.getByText('Segment 2')).not.toBeNull()
+  })
 })

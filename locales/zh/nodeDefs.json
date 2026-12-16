@@ -1625,7 +1625,11 @@
         "name": "项目名称",
         "tooltip": "连接多轨项目节点输出的项目名称。"
       },
-      "project_data": { "name": "项目数据" }
+      "project_data": { "name": "项目数据" },
+      "model_loader": {
+        "name": "模型加载器",
+        "tooltip": "可选的模型加载器。仅在项目包含需要正式 VAE 联合解码且未命中有效缓存的片段时按需加载。"
+      }
     },
     "outputs": {
       "0": { "name": "视频" },

@@ -22,11 +22,13 @@ import {
   frameToSeconds,
   getSegmentDragPlaceholder,
   getSegmentDragPreviewSegments,
+  MULTITRACK_CONTEXT_OVERLAP_OPTIONS,
   MULTITRACK_TASK_MODES,
   mergeSelectedTaskSegments,
   moveSelectedSegments,
   moveSegmentBetweenCompatibleTracks,
   multiTrackDbToLinearGain,
+  normalizeContextOverlapFrames,
   normalizeTrackData,
   parseMultiTrackDurationTimecode,
   parseMultiTrackPreviewResolution,
@@ -2294,5 +2296,79 @@ describe('multitrack utilities', () => {
       { id: 'task-first', start_frame: 3, end_frame: 5 },
       { id: 'task-second', start_frame: 0, end_frame: 3 },
     ])
+  })
+
+  it('validates context_overlap_frames against H3 options and preserves joint_decode across normalize, split, and clone', () => {
+    expect(MULTITRACK_CONTEXT_OVERLAP_OPTIONS).toEqual([22, 39, 56, 73, 90])
+    expect(normalizeContextOverlapFrames(39)).toBe(39)
+    expect(normalizeContextOverlapFrames(90)).toBe(90)
+    expect(normalizeContextOverlapFrames(30)).toBe(22)
+    expect(normalizeContextOverlapFrames(5)).toBe(22)
+    expect(normalizeContextOverlapFrames(107)).toBe(22)
+    expect(normalizeContextOverlapFrames(undefined)).toBe(22)
+
+    const legacy = createDefaultTrackData()
+    legacy.tracks[0].segments = [
+      {
+        id: 'legacy-1',
+        start_frame: 0,
+        end_frame: 120,
+        color: legacy.tracks[0].color,
+        content: { media_type: 'none', task_mode: 'default' },
+      },
+    ]
+    const normalizedLegacy = normalizeTrackData(legacy)
+    expect('context_overlap_frames' in normalizedLegacy.tracks[0].segments[0].content).toBe(false)
+    expect('joint_decode' in normalizedLegacy.tracks[0].segments[0].content).toBe(false)
+
+    const data = createDefaultTrackData()
+    data.tracks[0].segments = [
+      {
+        id: 'seg-1',
+        start_frame: 0,
+        end_frame: 248,
+        color: data.tracks[0].color,
+        content: {
+          media_type: 'none',
+          task_mode: 'default',
+          continuity_mode: 'context',
+          context_overlap_frames: 56,
+          context_window_overlap: 39,
+          joint_decode: true,
+        },
+      },
+      {
+        id: 'seg-2',
+        start_frame: 248,
+        end_frame: 372,
+        color: data.tracks[0].color,
+        content: {
+          media_type: 'none',
+          task_mode: 'default',
+          continuity_mode: 'context',
+          context_overlap_frames: 33,
+          joint_decode: false,
+        },
+      },
+    ]
+
+    const normalized = normalizeTrackData(data)
+    expect(normalized.tracks[0].segments[0].content.context_overlap_frames).toBe(56)
+    expect(normalized.tracks[0].segments[0].content.context_window_overlap).toBe(39)
+    expect(normalized.tracks[0].segments[0].content.joint_decode).toBe(true)
+    expect(normalized.tracks[0].segments[1].content.context_overlap_frames).toBe(22)
+    expect(normalized.tracks[0].segments[1].content.joint_decode).toBe(false)
+
+    const splitResult = splitMultiTrackSegmentByFrames(normalized.tracks[0].segments, 'seg-1', 124)
+    expect(splitResult).not.toBeNull()
+    const splitPieces = splitResult!.segments.filter((seg) => seg.start_frame < 248)
+    expect(splitPieces).toHaveLength(2)
+    expect(splitPieces.every((seg) => seg.content.context_overlap_frames === 56 && seg.content.joint_decode === true)).toBe(true)
+
+    const clonedResult = cloneMultiTrackSegment(normalized.tracks[0].segments, 'seg-1')
+    expect(clonedResult).not.toBeNull()
+    const cloned = clonedResult!.segments.find((seg) => seg.id === clonedResult!.clonedSegmentId)
+    expect(cloned?.content.context_overlap_frames).toBe(56)
+    expect(cloned?.content.joint_decode).toBe(true)
   })
 })
