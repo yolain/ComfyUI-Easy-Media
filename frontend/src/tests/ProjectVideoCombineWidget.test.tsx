@@ -77,6 +77,10 @@ function widgetProps(overrides: Partial<ReactWidgetProps<ProjectData>> = {}) {
     widget: {},
     app: {
       api,
+      queuePrompt: vi.fn(async (number: number, _count: number, partialExecutionTargets: string[]) => {
+        await api.queuePrompt(number, structuredClone(await graphToPrompt()), { partialExecutionTargets })
+        return true
+      }),
       graphToPrompt,
       ui: { settings: { settingsValues: { 'Comfy.Locale': 'en' } } },
       extensionManager: { toast, dialog, workflow },
@@ -754,10 +758,16 @@ describe('ProjectVideoCombineWidget', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Combine' }))
 
     await waitFor(() => expect(api.queuePrompt).toHaveBeenCalledTimes(1))
+    expect(props.app.queuePrompt).toHaveBeenCalledWith(0, 1, ['10'])
     expect(graphToPrompt).toHaveBeenCalledTimes(1)
     const queued = api.queuePrompt.mock.calls[0][1]
     expect(Object.keys(queued.output)).toEqual(['8', '10'])
-    expect(JSON.parse(queued.output['8'].inputs.project_data)).toEqual(projectData)
+    const request = JSON.parse(queued.output['8'].inputs.project_data)
+    expect(request).toEqual({ ...projectData, manual_request_id: expect.any(String) })
+    fireEvent.click(screen.getByRole('button', { name: 'Combine' }))
+    await waitFor(() => expect(api.queuePrompt).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(api.queuePrompt.mock.calls[1][1].output['8'].inputs.project_data).manual_request_id)
+      .not.toBe(request.manual_request_id)
     expect(queued.output['10'].inputs).toEqual({ video: ['8', 0], filename_prefix: ['8', 1] })
   })
 

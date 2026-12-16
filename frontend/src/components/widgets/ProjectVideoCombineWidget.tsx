@@ -1,3 +1,4 @@
+import { uuid } from '@/lib/uuid'
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, Film, Loader2, Maximize2, Minimize2, Pause, Play, RefreshCw, Trash2, Volume2, VolumeX, ZoomOut } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -847,37 +848,65 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     const projectName = data.project_name || 'default'
     try {
       const queue = await app.api.getQueue()
-      if (queue.Running.length > 0 || queue.Pending.length > 0) {
+      if (queue.Running.length > 0 || queue.Pending.length > 0 || Reflect.get(app, 'processingQueue')) {
         throw new Error(t('projectVideoCombine.queueBusy'))
       }
       setIsCombining(true)
-      const prompt = await app.graphToPrompt()
       const combineNodeId = String((node as ProjectNode).id ?? '')
       const downstreamIds = downstreamNodeIds(node as ProjectNode)
-      const allOutput = prompt.output as Record<string, { inputs?: Record<string, unknown> }>
-      const graphNodeIds = promptGraphNodeIds(node as ProjectNode, prompt.workflow, allOutput)
-      const loaderUpstreamIds = upstreamPromptNodeIds(
-        allOutput,
-        allOutput[combineNodeId]?.inputs?.model_loader,
-        graphNodeIds,
-      )
-      const keepIds = new Set([...downstreamIds, ...loaderUpstreamIds])
-      const filteredOutput = Object.fromEntries(
-        Object.entries(allOutput).filter(([nodeId]) => keepIds.has(nodeId)).map(([nodeId, apiNode]) => {
-          const prunedInputs = pruneExternalPromptConnections(apiNode.inputs ?? {}, keepIds, graphNodeIds)
-          const inputs = prunedInputs === DROP_PROMPT_INPUT
-            ? {}
-            : prunedInputs as Record<string, unknown>
-          if (nodeId === combineNodeId) {
-            inputs.project_name = projectName
-            inputs.project_data = JSON.stringify({ ...data, auto_combine: true })
-          }
-          return [nodeId, { ...apiNode, inputs }]
-        }),
-      )
-      const remainingDownstream = [...downstreamIds].filter((nodeId) => nodeId in filteredOutput)
-      if (remainingDownstream.length < 2) throw new Error(t('projectVideoCombine.connectSaveNode'))
-      await app.api.queuePrompt(0, { ...prompt, output: filteredOutput as typeof prompt.output })
+      const targets = [...downstreamIds].filter((id) => id !== combineNodeId)
+      if (!targets.length) throw new Error(t('projectVideoCombine.connectSaveNode'))
+
+      // The native queue registers the job with the active workflow so executed
+      // events update Save Video. Filter only our partial submission at the API boundary.
+      const workflow = app.extensionManager.workflow.activeWorkflow
+      const original = app.api.queuePrompt
+      let submitted = false
+      const submit: typeof original = async (number, prompt, options) => {
+        const requested = options?.partialExecutionTargets
+        if (requested?.length !== targets.length || requested.some((id, index) => id !== targets[index])) {
+          return original.call(app.api, number, prompt, options)
+        }
+        if (workflow !== app.extensionManager.workflow.activeWorkflow || submitted) {
+          throw new Error(t('projectVideoCombine.queueBusy'))
+        }
+        const allOutput = prompt.output as Record<string, { inputs?: Record<string, unknown> }>
+        const graphNodeIds = promptGraphNodeIds(node as ProjectNode, prompt.workflow, allOutput)
+        const loaderUpstreamIds = upstreamPromptNodeIds(
+          allOutput,
+          allOutput[combineNodeId]?.inputs?.model_loader,
+          graphNodeIds,
+        )
+        const keepIds = new Set([...downstreamIds, ...loaderUpstreamIds])
+        const filteredOutput = Object.fromEntries(
+          Object.entries(allOutput).filter(([nodeId]) => keepIds.has(nodeId)).map(([nodeId, apiNode]) => {
+            const prunedInputs = pruneExternalPromptConnections(apiNode.inputs ?? {}, keepIds, graphNodeIds)
+            const inputs = prunedInputs === DROP_PROMPT_INPUT
+              ? {}
+              : prunedInputs as Record<string, unknown>
+            if (nodeId === combineNodeId) {
+              inputs.project_name = projectName
+              inputs.project_data = JSON.stringify({ ...data, auto_combine: true, manual_request_id: uuid() })
+            }
+            return [nodeId, { ...apiNode, inputs }]
+          }),
+        )
+        const remainingDownstream = [...downstreamIds].filter((nodeId) => nodeId in filteredOutput)
+        if (remainingDownstream.length < 2) throw new Error(t('projectVideoCombine.connectSaveNode'))
+        if (!filteredOutput[combineNodeId]) throw new Error(t('projectVideoCombine.connectSaveNode'))
+        prompt.output = filteredOutput as typeof prompt.output
+        const result = await original.call(app.api, number, prompt, options)
+        submitted = true
+        return result
+      }
+      app.api.queuePrompt = submit
+      try {
+        if (!await app.queuePrompt(0, 1, targets) || !submitted) {
+          throw new Error(t('projectVideoCombine.combineFailed'))
+        }
+      } finally {
+        if (app.api.queuePrompt === submit) app.api.queuePrompt = original
+      }
       app.extensionManager.toast.add({
         severity: 'info',
         summary: t('projectVideoCombine.combineQueued'),
