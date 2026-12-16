@@ -12,6 +12,7 @@ from comfy_execution.graph_utils import ExecutionBlocker, GraphBuilder, is_link
 from comfy.utils import ProgressBar
 
 from ..modules.motion_context.core import FPS as H3_NATIVE_FPS, motion_context_frame_count
+from ..modules.motion_context.joint_decode import compute_upstream_loader_signature
 from ..modules.motion_context.planner import (
     h3_context_extra_generation_frames,
     plan_context_span,
@@ -35,6 +36,8 @@ from ..utils.h3_project import (
     h3_joint_decode_enabled,
     h3_locked_audio_track,
     h3_locked_video_track,
+    h3_project_combine_fingerprint,
+    h3_project_combine_needs_model_loader,
     minimax_frame_count,
     h3_project_filename_prefix,
     h3_second_pass_dimensions,
@@ -3088,22 +3091,11 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         )
 
     @classmethod
-    def check_lazy_status(
+    def _parse_combine_project_data(
         cls,
         project_name: str,
         project_data: Any,
-        model_loader: Any | None = None,
-    ) -> list[str]:
-        del project_name, project_data, model_loader
-        return []
-
-    @classmethod
-    def execute(
-        cls,
-        project_name: str,
-        project_data: Any,
-        model_loader: Any | None = None,
-    ) -> io.NodeOutput:
+    ) -> tuple[str, dict[str, Any], bool]:
         data = project_data
         if isinstance(data, str):
             try:
@@ -3116,6 +3108,77 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         safe_name = safe_h3_project_name(project_name)
         if safe_h3_project_name(data.get("project_name")) != safe_name:
             data = {"project_name": safe_name, "clips": []}
+        return safe_name, data, auto_combine
+
+    @classmethod
+    def _upstream_loader_signature(cls) -> str:
+        hidden = getattr(cls, "hidden", None)
+        if hidden is None:
+            return ""
+        prompt = _first_input(getattr(hidden, "prompt", None))
+        unique_id = _first_input(getattr(hidden, "unique_id", None))
+        return compute_upstream_loader_signature(prompt, unique_id, input_name="model_loader")
+
+    @classmethod
+    def fingerprint_inputs(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> str:
+        del model_loader
+        try:
+            safe_name, data, _ = cls._parse_combine_project_data(project_name, project_data)
+        except (TypeError, ValueError):
+            return str(project_name)
+        upstream_sig = cls._upstream_loader_signature()
+        return h3_project_combine_fingerprint(
+            safe_name,
+            data,
+            upstream_loader_signature=upstream_sig,
+        )
+
+    @classmethod
+    def check_lazy_status(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> list[str]:
+        if model_loader is not None:
+            return []
+        try:
+            safe_name, data, auto_combine = cls._parse_combine_project_data(
+                project_name, project_data
+            )
+        except (TypeError, ValueError):
+            return []
+        if not auto_combine:
+            return []
+        hidden = getattr(cls, "hidden", None)
+        # ComfyUI's make_input_strong_link raises NodeInputError if an input
+        # requested by check_lazy_status is not actually connected in prompt.
+        if _hidden_project_input_link(hidden, "model_loader") is None:
+            return []
+        upstream_sig = cls._upstream_loader_signature()
+        if h3_project_combine_needs_model_loader(
+            safe_name,
+            data,
+            upstream_loader_signature=upstream_sig,
+        ):
+            return ["model_loader"]
+        return []
+
+    @classmethod
+    def execute(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> io.NodeOutput:
+        safe_name, data, auto_combine = cls._parse_combine_project_data(
+            project_name, project_data
+        )
         hidden = getattr(cls, "hidden", None)
         send_project_event(
             hidden,
@@ -3126,11 +3189,16 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         if not auto_combine:
             blocker = ExecutionBlocker(None)
             return io.NodeOutput(blocker, blocker)
-        composed_path = (
-            compose_h3_project_video(safe_name, data)
-            if model_loader is None
-            else compose_h3_project_video(safe_name, data, model_loader=model_loader)
-        )
+        upstream_sig = cls._upstream_loader_signature()
+        if model_loader is None and not upstream_sig:
+            composed_path = compose_h3_project_video(safe_name, data)
+        else:
+            composed_path = compose_h3_project_video(
+                safe_name,
+                data,
+                model_loader=model_loader,
+                upstream_loader_signature=upstream_sig,
+            )
         return io.NodeOutput(
             InputImpl.VideoFromFile(str(composed_path)),
             h3_project_filename_prefix(safe_name),

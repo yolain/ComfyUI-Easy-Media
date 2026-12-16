@@ -689,6 +689,14 @@ def _load_minimax_node(monkeypatch):
     planner_module = importlib.util.module_from_spec(planner_spec)
     monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.planner", planner_module)
     planner_spec.loader.exec_module(planner_module)
+    joint_decode_spec = importlib.util.spec_from_file_location(
+        "easy_media.modules.motion_context.joint_decode",
+        root / "modules" / "motion_context" / "joint_decode.py",
+    )
+    assert joint_decode_spec is not None and joint_decode_spec.loader is not None
+    joint_decode_module = importlib.util.module_from_spec(joint_decode_spec)
+    monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.joint_decode", joint_decode_module)
+    joint_decode_spec.loader.exec_module(joint_decode_module)
     drift_control_module = types.ModuleType(
         "easy_media.modules.motion_context.drift_control_av"
     )

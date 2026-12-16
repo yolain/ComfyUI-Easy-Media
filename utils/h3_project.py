@@ -1569,20 +1569,36 @@ def _h3_project_data(
     }
 
 
-def compose_h3_project_video(
+def _optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _joint_decode_module() -> Any:
+    try:
+        from ..modules.motion_context import joint_decode
+    except ImportError:
+        from modules.motion_context import joint_decode
+    return joint_decode
+
+
+def _resolve_h3_combine_clips(
     project_name: Any,
     project_data: Any = None,
-    *,
-    model_loader: Any | None = None,
-) -> Path:
-    """Compose the selected H3 clips into a temporary video for downstream nodes."""
-    del model_loader
-    from .video import merge_video_track_with_ffmpeg
+) -> tuple[Path, dict[str, Any], dict[str, Any], list[Any], int]:
+    """Resolve enabled timeline clips and manifest metadata without loading tensors."""
+    JointClipDescriptor = _joint_decode_module().JointClipDescriptor
 
     output_dir = Path(folder_paths.get_output_directory()).resolve()
-    fresh_data = load_h3_project_data(project_name)
+    project_dir, manifest = _load_h3_manifest(project_name)
+    fresh_data = _h3_project_data(project_name, project_dir, manifest)
     if (fresh_data["width"], fresh_data["height"]) == (32, 32):
         raise ValueError(H3_AUDIO_ONLY_COMBINE_ERROR)
+
     requested = project_data
     if isinstance(requested, str):
         try:
@@ -1618,7 +1634,11 @@ def compose_h3_project_video(
             ),
         ]
 
-    timeline_segments: list[dict[str, Any]] = []
+    raw_segments = manifest.get("segments", {})
+    if not isinstance(raw_segments, dict):
+        raw_segments = {}
+
+    resolved_clips: list[JointClipDescriptor] = []
     cursor = 0
     for clip in requested_clips:
         if not isinstance(clip, dict) or clip.get("enabled") is False:
@@ -1674,32 +1694,423 @@ def compose_h3_project_video(
             raise ValueError(f"H3 project segment {index} has invalid trim frames") from error
         duration = source_end - source_start
         source_path = output_dir / selected_file["file_path"]
-        timeline_segments.append({
-            "source": str(source_path),
-            "start_frame": cursor,
-            "end_frame": cursor + duration,
-            "source_start_frame": source_start,
-            "audio_locked": source_clip.get("audio_locked") is True,
-            **(
-                {
-                    "audio_source": str(
-                        output_dir / selected_file["locked_audio_path"]
-                    )
-                }
-                if source_clip.get("audio_locked") is True
-                and selected_file.get("locked_audio_path")
-                else {}
-            ),
-        })
+        audio_locked = source_clip.get("audio_locked") is True
+        locked_audio_path = (
+            output_dir / selected_file["locked_audio_path"]
+            if audio_locked and selected_file.get("locked_audio_path")
+            else None
+        )
+
+        # Match the selected video file back to its manifest generation entry.
+        seg_entry = raw_segments.get(str(index), {})
+        generations = seg_entry.get("generations", {}) if isinstance(seg_entry, dict) else {}
+        selected_gen_id = _frame_value(
+            seg_entry.get("active_generation") if isinstance(seg_entry, dict) else 0, 0
+        )
+        generation: dict[str, Any] = {}
+        selected_file_name = str(selected_file.get("file_name", source_path.name))
+        if isinstance(generations, dict):
+            matched_gen = next(
+                (
+                    (gen_key, gen_val)
+                    for gen_key, gen_val in generations.items()
+                    if isinstance(gen_val, dict) and str(gen_val.get("video", "")) == selected_file_name
+                ),
+                None,
+            )
+            if matched_gen is not None:
+                selected_gen_id = _frame_value(matched_gen[0], selected_gen_id)
+                generation = matched_gen[1]
+            else:
+                active_gen = generations.get(str(selected_gen_id))
+                if isinstance(active_gen, dict):
+                    generation = active_gen
+
+        joint_decode = generation.get("joint_decode") is True
+        render_latent_name = generation.get("render_latent")
+        render_latent_path: Path | None = None
+        if isinstance(render_latent_name, str) and render_latent_name:
+            try:
+                render_latent_path = _project_child_path(project_dir, render_latent_name)
+            except (FileNotFoundError, ValueError):
+                render_latent_path = None
+        render_latent_hash = str(generation.get("render_latent_hash", "") or "")
+        if not render_latent_hash and render_latent_path is not None and render_latent_path.is_file():
+            render_latent_hash = h3_latent_file_sha256(render_latent_path)
+        raw_summary = generation.get("render_latent_summary")
+        raw_streams = raw_summary.get("streams", ()) if isinstance(raw_summary, dict) else ()
+        render_latent_streams = tuple(
+            stream for stream in raw_streams if isinstance(stream, dict)
+        )
+        continuity_mode = _h3_continuity_mode(
+            generation.get(
+                "continuity_mode",
+                selected_file.get("continuity_mode", source_clip.get("continuity_mode", "shot")),
+            )
+        )
+        valid_frame_start = _frame_value(generation.get("valid_frame_start"), 0)
+        valid_frame_end_exclusive = _frame_value(
+            generation.get("valid_frame_end_exclusive"),
+            valid_frame_start + source_count,
+        )
+        audio_source = str(
+            generation.get("audio_source")
+            or ("locked" if audio_locked else "generated")
+        )
+        has_windows = bool(generation.get("has_windows")) or bool(
+            generation.get("window_members")
+        )
+
+        resolved_clips.append(
+            JointClipDescriptor(
+                segment_index=index,
+                generation_id=selected_gen_id,
+                timeline_start_frame=cursor,
+                timeline_end_frame=cursor + duration,
+                source_start_frame=source_start,
+                source_end_frame=source_end,
+                source_frame_count=source_count,
+                video_path=source_path,
+                locked_audio_path=locked_audio_path,
+                audio_locked=audio_locked,
+                joint_decode=joint_decode,
+                continuity_mode=continuity_mode,
+                has_windows=has_windows,
+                sampling_mode=str(generation.get("sampling_mode", "single") or "single"),
+                render_latent_path=render_latent_path,
+                render_latent_hash=render_latent_hash,
+                render_latent_streams=render_latent_streams,
+                parent_segment_index=_optional_int(generation.get("parent_segment_index")),
+                parent_generation_id=_optional_int(generation.get("parent_generation_id")),
+                valid_frame_start=valid_frame_start,
+                valid_frame_end_exclusive=valid_frame_end_exclusive,
+                requested_overlap_frames=_frame_value(generation.get("requested_overlap_frames"), 0),
+                actual_overlap_frames=_frame_value(generation.get("actual_overlap_frames"), 0),
+                valid_start_video_step=_frame_value(generation.get("valid_start_video_step"), 0),
+                valid_end_video_step=_frame_value(generation.get("valid_end_video_step"), 0),
+                video_cut_aligned=bool(generation.get("video_cut_aligned", False)),
+                audio_source=audio_source,
+                video_vae_id=str(generation.get("video_vae_id", "") or ""),
+                audio_vae_id=str(generation.get("audio_vae_id", "") or ""),
+                preview_decoder=str(generation.get("preview_decoder", "") or ""),
+                geiru_drop=bool(generation.get("geiru_drop", False)),
+            )
+        )
         cursor += duration
 
-    if not timeline_segments:
+    return project_dir, manifest, fresh_data, resolved_clips, cursor
+
+
+def plan_h3_project_joint_decode(
+    project_name: Any,
+    project_data: Any = None,
+    *,
+    upstream_loader_signature: str = "",
+    target_video_vae_id: str = "",
+    target_audio_vae_id: str = "",
+) -> tuple[Path, Any]:
+    """Build a metadata-only ``JointDecodePlan`` for the selected project clips."""
+    plan_joint_decode_groups = _joint_decode_module().plan_joint_decode_groups
+
+    project_dir, _, fresh_data, resolved_clips, _ = _resolve_h3_combine_clips(
+        project_name, project_data
+    )
+    plan = plan_joint_decode_groups(
+        safe_h3_project_name(project_name),
+        resolved_clips,
+        width=int(fresh_data["width"]),
+        height=int(fresh_data["height"]),
+        fps=float(fresh_data["frame_rate"]),
+        target_video_vae_id=target_video_vae_id,
+        target_audio_vae_id=target_audio_vae_id,
+        upstream_loader_signature=upstream_loader_signature,
+    )
+    return project_dir, plan
+
+
+def h3_project_combine_needs_model_loader(
+    project_name: Any,
+    project_data: Any = None,
+    *,
+    upstream_loader_signature: str = "",
+) -> bool:
+    """Return True iff combining requires executing the lazy ``model_loader``."""
+    lookup_joint_group_cache = _joint_decode_module().lookup_joint_group_cache
+
+    try:
+        project_dir, plan = plan_h3_project_joint_decode(
+            project_name,
+            project_data,
+            upstream_loader_signature=upstream_loader_signature,
+        )
+    except (FileNotFoundError, TypeError, ValueError):
+        return False
+    if plan.errors or not plan.needs_model_loader:
+        return False
+    for group in plan.groups:
+        if group.mode == "passthrough_video":
+            continue
+        if not upstream_loader_signature:
+            return True
+        cached = lookup_joint_group_cache(
+            project_dir,
+            group,
+            expected_upstream_signature=upstream_loader_signature,
+        )
+        if cached is None:
+            return True
+    return False
+
+
+def h3_project_combine_fingerprint(
+    project_name: Any,
+    project_data: Any = None,
+    *,
+    upstream_loader_signature: str = "",
+) -> str:
+    """Compute a fast cache-invalidation fingerprint for project video combine."""
+    safe_name = safe_h3_project_name(project_name)
+    manifest_mtime = 0
+    manifest_size = 0
+    try:
+        manifest_path = h3_project_directory(safe_name) / "project.json"
+        if manifest_path.is_file():
+            stat = manifest_path.stat()
+            manifest_mtime = stat.st_mtime_ns
+            manifest_size = stat.st_size
+    except (OSError, ValueError):
+        pass
+    payload = {
+        "project_name": safe_name,
+        "manifest_mtime": manifest_mtime,
+        "manifest_size": manifest_size,
+        "upstream_loader_signature": upstream_loader_signature,
+        "project_data": (
+            project_data
+            if isinstance(project_data, str)
+            else json.dumps(project_data, sort_keys=True, ensure_ascii=False)
+            if isinstance(project_data, dict)
+            else ""
+        ),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _clip_to_timeline_segment(clip: Any) -> dict[str, Any]:
+    return {
+        "source": str(clip.video_path),
+        "start_frame": clip.timeline_start_frame,
+        "end_frame": clip.timeline_end_frame,
+        "source_start_frame": clip.source_start_frame,
+        "audio_locked": clip.audio_locked,
+        **(
+            {"audio_source": str(clip.locked_audio_path)}
+            if clip.audio_locked and clip.locked_audio_path is not None
+            else {}
+        ),
+    }
+
+
+def compose_h3_project_video(
+    project_name: Any,
+    project_data: Any = None,
+    *,
+    model_loader: Any | None = None,
+    upstream_loader_signature: str = "",
+) -> Path:
+    """Compose the selected H3 clips into a temporary video for downstream nodes."""
+    jd = _joint_decode_module()
+    MISSING_LOADER_ERROR = jd.MISSING_LOADER_ERROR
+    encode_decoded_group_to_mp4 = jd.encode_decoded_group_to_mp4
+    iter_decode_audio_halo = jd.iter_decode_audio_halo
+    iter_decode_video_chunks = jd.iter_decode_video_chunks
+    joint_cache_paths = jd.joint_cache_paths
+    lookup_joint_group_cache = jd.lookup_joint_group_cache
+    plan_joint_decode_groups = jd.plan_joint_decode_groups
+    save_joint_group_cache_metadata = jd.save_joint_group_cache_metadata
+    stitch_joint_group_latents = jd.stitch_joint_group_latents
+    validate_official_decoders = jd.validate_official_decoders
+    write_joint_decode_report = jd.write_joint_decode_report
+    from .video import merge_video_track_with_ffmpeg
+
+    project_dir, _, fresh_data, resolved_clips, cursor = _resolve_h3_combine_clips(
+        project_name, project_data
+    )
+    if not resolved_clips:
         raise ValueError("At least one enabled H3 project clip is required for rendering")
     width = int(fresh_data["width"])
     height = int(fresh_data["height"])
     frame_rate = float(fresh_data["frame_rate"])
     if width <= 0 or height <= 0:
         raise ValueError("H3 project width and height must be greater than zero")
+
+    has_joint_clips = any(clip.joint_decode for clip in resolved_clips)
+    if not has_joint_clips:
+        timeline_segments = [_clip_to_timeline_segment(clip) for clip in resolved_clips]
+        temporary = merge_video_track_with_ffmpeg(
+            timeline_segments,
+            cursor,
+            frame_rate,
+            width,
+            height,
+        )
+        if temporary is None:
+            raise RuntimeError("FFmpeg could not compose the H3 project video")
+        return Path(temporary)
+
+    safe_name = safe_h3_project_name(project_name)
+    initial_plan = plan_joint_decode_groups(
+        safe_name,
+        resolved_clips,
+        width=width,
+        height=height,
+        fps=frame_rate,
+        upstream_loader_signature=upstream_loader_signature,
+    )
+    if initial_plan.errors:
+        raise ValueError("\n".join(initial_plan.errors))
+
+    vae = None
+    audio_vae = None
+    real_video_vae_id = ""
+    real_audio_vae_id = ""
+    active_plan = initial_plan
+    if model_loader is not None:
+        vae, audio_vae, real_video_vae_id, real_audio_vae_id = validate_official_decoders(
+            model_loader,
+            needs_audio_vae=initial_plan.needs_audio_vae,
+            vae_fingerprint_fn=h3_vae_fingerprint,
+        )
+        active_plan = plan_joint_decode_groups(
+            safe_name,
+            resolved_clips,
+            width=width,
+            height=height,
+            fps=frame_rate,
+            target_video_vae_id=real_video_vae_id,
+            target_audio_vae_id=real_audio_vae_id,
+            upstream_loader_signature=upstream_loader_signature,
+        )
+
+    fps_num = max(1, round(frame_rate))
+    timeline_segments: list[dict[str, Any]] = []
+    group_results: list[dict[str, Any]] = []
+
+    for group in active_plan.groups:
+        if group.mode == "passthrough_video":
+            for clip in group.clips:
+                timeline_segments.append(_clip_to_timeline_segment(clip))
+            group_results.append({
+                "group_id": group.group_id,
+                "mode": group.mode,
+                "status": "passthrough",
+            })
+            continue
+
+        cached_mp4 = lookup_joint_group_cache(
+            project_dir,
+            group,
+            expected_video_vae_id=real_video_vae_id,
+            expected_audio_vae_id=real_audio_vae_id,
+            expected_upstream_signature=(
+                "" if real_video_vae_id else upstream_loader_signature
+            ),
+        )
+        if cached_mp4 is not None:
+            if real_video_vae_id and upstream_loader_signature:
+                save_joint_group_cache_metadata(
+                    project_dir,
+                    group,
+                    video_vae_id=real_video_vae_id,
+                    audio_vae_id=real_audio_vae_id,
+                    upstream_loader_signature=upstream_loader_signature,
+                    frame_count=group.total_frames,
+                )
+            group_mp4 = cached_mp4
+            group_results.append({
+                "group_id": group.group_id,
+                "mode": group.mode,
+                "status": "cache_hit",
+                "output": group_mp4.name,
+                "break_reasons": list(group.break_reasons),
+            })
+        else:
+            if vae is None:
+                raise ValueError(MISSING_LOADER_ERROR)
+            loaded_latents = [
+                load_h3_latent(clip.render_latent_path)
+                for clip in group.clips
+                if clip.render_latent_path is not None
+            ]
+            stitched = stitch_joint_group_latents(
+                group,
+                loaded_latents,
+                fps_num=fps_num,
+                fps_den=1,
+            )
+            del loaded_latents
+            target_mp4, _ = joint_cache_paths(project_dir, group.cache_key)
+            video_chunks = iter_decode_video_chunks(
+                vae,
+                stitched.video,
+                crop_start_frame=stitched.crop_start_frame,
+                crop_end_frame=stitched.crop_end_frame,
+            )
+            audio_chunks = (
+                iter_decode_audio_halo(audio_vae, stitched.audio)
+                if group.needs_audio_vae and stitched.audio is not None and audio_vae is not None
+                else None
+            )
+            group_mp4 = encode_decoded_group_to_mp4(
+                video_chunks,
+                destination=target_mp4,
+                fps=frame_rate,
+                expected_frames=stitched.total_valid_frames,
+                audio_chunks=audio_chunks,
+                audio_crop_start_sample=stitched.audio_crop_start_sample,
+                audio_crop_end_sample=stitched.audio_crop_end_sample,
+            )
+            save_joint_group_cache_metadata(
+                project_dir,
+                group,
+                video_vae_id=real_video_vae_id,
+                audio_vae_id=real_audio_vae_id,
+                upstream_loader_signature=upstream_loader_signature,
+                frame_count=stitched.total_valid_frames,
+            )
+            del stitched
+            group_results.append({
+                "group_id": group.group_id,
+                "mode": group.mode,
+                "status": "decoded",
+                "output": group_mp4.name,
+                "break_reasons": list(group.break_reasons),
+            })
+
+        if group.clips[0].audio_locked:
+            group_offset = 0
+            for clip in group.clips:
+                timeline_segments.append({
+                    "source": str(group_mp4),
+                    "start_frame": clip.timeline_start_frame,
+                    "end_frame": clip.timeline_end_frame,
+                    "source_start_frame": group_offset,
+                    "audio_locked": True,
+                    "audio_source": str(clip.locked_audio_path or clip.video_path),
+                })
+                group_offset += clip.duration_frames
+        else:
+            timeline_segments.append({
+                "source": str(group_mp4),
+                "start_frame": group.timeline_start_frame,
+                "end_frame": group.timeline_end_frame,
+                "source_start_frame": 0,
+                "audio_locked": False,
+            })
+
+    write_joint_decode_report(project_dir, active_plan, group_results=group_results)
 
     temporary = merge_video_track_with_ffmpeg(
         timeline_segments,
