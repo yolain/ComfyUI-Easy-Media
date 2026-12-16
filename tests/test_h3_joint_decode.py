@@ -487,7 +487,8 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
 
     merged_calls: list[list[dict]] = []
 
-    def _fake_merge(segments, total_length, fps, width, height):
+    def _fake_merge(segments, total_length, fps, width, height, *, on_progress):
+        on_progress(total_length)
         merged_calls.append(segments)
         out = tmp_path / f"merged_{len(merged_calls)}.mp4"
         out.write_bytes(b"merged-mp4")
@@ -654,7 +655,8 @@ def test_loader04_locked_audio_joint_combine_does_not_require_audio_vae(monkeypa
 
     merged_segments_log: list[list[dict]] = []
 
-    def _fake_merge(segments, total_length, fps, width, height):
+    def _fake_merge(segments, total_length, fps, width, height, *, on_progress):
+        on_progress(total_length)
         merged_segments_log.append(segments)
         out = tmp_path / "merged_locked.mp4"
         out.write_bytes(b"merged")

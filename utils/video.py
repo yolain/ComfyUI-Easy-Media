@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import urllib.request
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -427,6 +428,8 @@ def merge_video_track_with_ffmpeg(
     width: int,
     height: int,
     resize_method: str | None = None,
+    *,
+    on_progress: Callable[[int], None] | None = None,
 ) -> str | None:
     """Compose file-backed segments on a black full-length timeline."""
     ffmpeg = get_ffmpeg_path("ffmpeg")
@@ -600,9 +603,10 @@ def merge_video_track_with_ffmpeg(
         output_path,
     ])
     try:
-        result = subprocess.run(
-            command, capture_output=True, timeout=_FFMPEG_TIMEOUT_SECONDS,
-        )
+        if on_progress is None:
+            result = subprocess.run(command, capture_output=True, timeout=_FFMPEG_TIMEOUT_SECONDS)
+        else:
+            result = _run_ffmpeg_merge_with_progress(command, on_progress)
     except subprocess.TimeoutExpired as exc:
         try:
             os.unlink(output_path)
@@ -630,6 +634,32 @@ def merge_video_track_with_ffmpeg(
     except OSError:
         pass
     return None
+
+
+def _run_ffmpeg_merge_with_progress(
+    command: list[str], on_progress: Callable[[int], None],
+) -> subprocess.CompletedProcess[bytes]:
+    def read_frames(output: io.BufferedReader) -> None:
+        for line in output:
+            key, _, value = line.strip().partition(b"=")
+            if key == b"frame" and value.strip().isdigit():
+                on_progress(int(value))
+
+    command = [command[0], "-progress", "pipe:1", "-nostats", *command[1:]]
+    with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=stderr,
+    ) as process, ThreadPoolExecutor(max_workers=1) as pool:
+        assert process.stdout is not None
+        reader = pool.submit(read_frames, process.stdout)
+        try:
+            process.wait(timeout=_FFMPEG_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+            raise
+        reader.result()
+        stderr.seek(0)
+        return subprocess.CompletedProcess(command, process.returncode, b"", stderr.read())
 
 
 def get_ffmpeg_path(name: str = "ffmpeg") -> str | None:

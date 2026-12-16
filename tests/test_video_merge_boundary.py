@@ -287,6 +287,7 @@ def test_video_merge_clones_the_last_frame_when_source_decodes_two_frames_short(
     )
     assert create_result.returncode == 0, create_result.stderr.decode(errors="replace")
 
+    progress_frames = []
     output = module.merge_video_track_with_ffmpeg(
         [{
             "source": str(source),
@@ -298,9 +299,11 @@ def test_video_merge_clones_the_last_frame_when_source_decodes_two_frames_short(
         frame_rate=24,
         width=64,
         height=64,
+        on_progress=progress_frames.append,
     )
 
     assert output is not None
+    assert progress_frames[-1] == 24
     decode_result = subprocess.run(
         [
             shutil.which("ffmpeg"),

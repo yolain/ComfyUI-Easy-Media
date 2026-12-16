@@ -101,6 +101,38 @@ beforeEach(() => {
 })
 
 describe('ProjectVideoCombineWidget', () => {
+  it('labels the joint preview while leaving a regular preview unlabeled', () => {
+    const { props } = widgetProps()
+    const { rerender } = render(<ProjectVideoCombineWidget {...props} />)
+    const label = 'Quick preview (decoded on combine)'
+    expect(screen.queryByText(label)).toBeNull()
+    rerender(<ProjectVideoCombineWidget {...props} value={{
+      ...projectData, clips: [{ ...projectData.clips[0], joint_decode: true }],
+    }} />)
+    expect(screen.getByText(label)).toBeTruthy()
+  })
+
+  it('shows scoped decode and merge progress and clears it upon completion', () => {
+    const { props, events } = widgetProps()
+    render(<ProjectVideoCombineWidget {...props} />)
+    const sendProgress = (stage: string, percent: number | null, nodeId = '8') => act(() => {
+      events.dispatchEvent(new CustomEvent('easy-media.project.combine-progress', {
+        detail: { workflow_id: 'workflow-a', project_name: 'demo', node_id: nodeId, stage, percent },
+      }))
+    })
+    sendProgress('decoding', 25, '9')
+    expect(screen.queryByRole('progressbar')).toBeNull()
+    sendProgress('audio', null)
+    expect(screen.getByRole('progressbar', { name: 'Decoding audio' }).hasAttribute('aria-valuenow')).toBe(false)
+    sendProgress('decoding', 25)
+    expect(screen.getByRole('progressbar', { name: 'Decoding video' }).getAttribute('aria-valuenow')).toBe('25')
+    sendProgress('merging', 75)
+    expect(screen.getByRole('progressbar', { name: 'Combining video' }).getAttribute('aria-valuenow')).toBe('75')
+    expect((screen.getByRole('button', { name: 'Combine' }) as HTMLButtonElement).disabled).toBe(true)
+    sendProgress('finished', null)
+    expect(screen.queryByRole('progressbar')).toBeNull()
+  })
+
   it('accepts typed addresses in the node while the saved playlist loads', async () => {
     const { props, api } = widgetProps()
     let finishLoad!: (response: Response) => void

@@ -9,7 +9,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from copy import deepcopy
 from functools import lru_cache
@@ -1613,11 +1613,7 @@ def _h3_project_data(
                     "continuity_mode",
                     segment.get("continuity_mode", "shot"),
                 )),
-                **(
-                    {"joint_decode": True}
-                    if candidate.get("joint_decode") is True
-                    else {}
-                ),
+                "joint_decode": candidate.get("joint_decode") is True,
                 **(
                     {
                         "locked_audio_path": _project_child_path(
@@ -2046,6 +2042,7 @@ def compose_h3_project_video(
     *,
     model_loader: Any | None = None,
     upstream_loader_signature: str = "",
+    on_progress: Callable[[str, float | None], None] | None = None,
 ) -> Path:
     """Compose the selected H3 clips into a temporary video for downstream nodes."""
     jd = _joint_decode_module()
@@ -2073,19 +2070,21 @@ def compose_h3_project_video(
     if width <= 0 or height <= 0:
         raise ValueError("H3 project width and height must be greater than zero")
 
-    has_joint_clips = any(clip.joint_decode for clip in resolved_clips)
-    if not has_joint_clips:
-        timeline_segments = [_clip_to_timeline_segment(clip) for clip in resolved_clips]
+    def merge_timeline(timeline_segments: list[dict[str, Any]]) -> Path:
+        progress_kwargs = {}
+        if on_progress is not None:
+            on_progress("merging", 0.0)
+            progress_kwargs["on_progress"] = lambda frames: on_progress("merging", min(1.0, frames / cursor))
         temporary = merge_video_track_with_ffmpeg(
-            timeline_segments,
-            cursor,
-            frame_rate,
-            width,
-            height,
+            timeline_segments, cursor, frame_rate, width, height, **progress_kwargs,
         )
         if temporary is None:
             raise RuntimeError("FFmpeg could not compose the H3 project video")
         return Path(temporary)
+
+    has_joint_clips = any(clip.joint_decode for clip in resolved_clips)
+    if not has_joint_clips:
+        return merge_timeline([_clip_to_timeline_segment(clip) for clip in resolved_clips])
 
     safe_name = safe_h3_project_name(project_name)
     initial_plan = plan_joint_decode_groups(
@@ -2126,6 +2125,17 @@ def compose_h3_project_video(
     fps_ratio = Fraction(str(frame_rate)).limit_denominator(100_000)
     timeline_segments: list[dict[str, Any]] = []
     group_results: list[dict[str, Any]] = []
+    decode_frames = sum(group.total_frames for group in active_plan.groups if group.mode != "passthrough_video")
+    decoded_frames = 0
+
+    def with_decode_progress(chunks: Iterable[torch.Tensor], start_frame: int) -> Iterator[torch.Tensor]:
+        assert on_progress is not None
+        frames = start_frame
+        on_progress("decoding", frames / decode_frames)
+        for chunk in chunks:
+            yield chunk
+            frames += int(chunk.shape[0])
+            on_progress("decoding", min(1.0, frames / decode_frames))
 
     for group in active_plan.groups:
         if group.mode == "passthrough_video":
@@ -2168,6 +2178,8 @@ def compose_h3_project_video(
         else:
             if vae is None:
                 raise ValueError(MISSING_LOADER_ERROR)
+            if on_progress is not None:
+                on_progress("decoding", decoded_frames / decode_frames)
             loaded_latents = [
                 load_h3_latent(clip.render_latent_path)
                 for clip in group.clips
@@ -2192,6 +2204,10 @@ def compose_h3_project_video(
                 if group.needs_audio_vae and stitched.audio is not None and audio_vae is not None
                 else None
             )
+            if on_progress is not None:
+                if audio_chunks is not None:
+                    on_progress("audio", None)
+                video_chunks = with_decode_progress(video_chunks, decoded_frames)
             group_mp4 = encode_decoded_group_to_mp4(
                 video_chunks,
                 destination=target_mp4,
@@ -2219,6 +2235,7 @@ def compose_h3_project_video(
                 "output": group_mp4.name,
                 "break_reasons": list(group.break_reasons),
             })
+        decoded_frames += group.total_frames
 
         if group.clips[0].audio_locked:
             group_offset = 0
@@ -2243,16 +2260,7 @@ def compose_h3_project_video(
 
     write_joint_decode_report(project_dir, active_plan, group_results=group_results)
 
-    temporary = merge_video_track_with_ffmpeg(
-        timeline_segments,
-        cursor,
-        frame_rate,
-        width,
-        height,
-    )
-    if temporary is None:
-        raise RuntimeError("FFmpeg could not compose the H3 project video")
-    return Path(temporary)
+    return merge_timeline(timeline_segments)
 
 
 def h3_project_filename_prefix(project_name: Any) -> str:

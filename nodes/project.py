@@ -58,7 +58,7 @@ from ..utils.h3_project import (
 )
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
-from ..utils.project_events import notify_multitrack_project_refresh, send_project_event
+from ..utils.project_events import notify_multitrack_project_refresh, project_event_sender, send_project_event
 from ..utils.project_memory import (
     BOUNDARY_META,
     SEGMENT_META,
@@ -3249,16 +3249,33 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         if not auto_combine:
             blocker = ExecutionBlocker(None)
             return io.NodeOutput(blocker, blocker)
-        upstream_sig = cls._upstream_loader_signature()
-        if model_loader is None and not upstream_sig:
-            composed_path = compose_h3_project_video(safe_name, data)
-        else:
+        send_progress = project_event_sender(hidden)
+        last_progress: tuple[str, int | None] | None = None
+
+        def report(stage: str, fraction: float | None) -> None:
+            nonlocal last_progress
+            percent = round(fraction * 100) if fraction is not None else None
+            if last_progress == (stage, percent):
+                return
+            last_progress = (stage, percent)
+            send_progress(
+                "easy-media.project.combine-progress",
+                node_id=str(getattr(hidden, "unique_id", "")), project_name=safe_name,
+                stage=stage, percent=percent,
+            )
+
+        report("preparing", None)
+        try:
+            upstream_sig = cls._upstream_loader_signature()
             composed_path = compose_h3_project_video(
                 safe_name,
                 data,
                 model_loader=model_loader,
                 upstream_loader_signature=upstream_sig,
+                on_progress=report,
             )
+        finally:
+            report("finished", None)
         return io.NodeOutput(
             InputImpl.VideoFromFile(str(composed_path)),
             h3_project_filename_prefix(safe_name),

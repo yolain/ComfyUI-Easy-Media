@@ -2910,12 +2910,12 @@ def test_multitrack_h3_project_render_returns_video_and_filename_prefix(monkeypa
     module = _load_minimax_node(monkeypatch)
     compose_calls = []
     notifications = []
-    monkeypatch.setattr(
-        module._project_module,
-        "compose_h3_project_video",
-        lambda project_name, data: compose_calls.append((project_name, data))
-        or Path("/temp/demo.mp4"),
-    )
+    def compose(project_name, data, *, on_progress, **kwargs):
+        compose_calls.append((project_name, data))
+        on_progress("merging", 0.5)
+        return Path("/temp/demo.mp4")
+
+    monkeypatch.setattr(module._project_module, "compose_h3_project_video", compose)
     _set_project_workflow(module.EasyMultiTrackProjectVideoCombine)
     server = sys.modules["server"].PromptServer.instance
     server.send_sync = lambda *args: notifications.append(args)
@@ -2928,11 +2928,18 @@ def test_multitrack_h3_project_render_returns_video_and_filename_prefix(monkeypa
     assert output.values[0].path == "/temp/demo.mp4"
     assert output.values[1] == "easy_media/projects/demo/out/demo"
     assert compose_calls == [("demo", {"project_name": "demo", "clips": []})]
-    assert notifications == [(
+    assert notifications[0] == (
         "easy-media.project.selected",
         {"node_id": "17", "project_name": "demo", "workflow_id": "workflow-a"},
         "client-a",
-    )]
+    )
+    assert notifications[1:] == [
+        ("easy-media.project.combine-progress", {
+            "node_id": "17", "project_name": "demo", "workflow_id": "workflow-a",
+            "stage": stage, "percent": percent,
+        }, "client-a")
+        for stage, percent in [("preparing", None), ("merging", 50), ("finished", None)]
+    ]
 
 
 def test_project_video_combine_blocks_both_outputs_when_auto_combine_is_disabled(monkeypatch):
