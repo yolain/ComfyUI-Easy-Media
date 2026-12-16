@@ -849,21 +849,20 @@ def _graph_node(output, class_type):
     )
 
 
-@pytest.mark.parametrize("anchor,noise,start,joint,overlap", [
-    (False, 0.0, 1, True, 22),
-    (True, 0.0, 1, True, 22),
-    (False, 0.02, 1, True, 22),
-    (True, 0.02, 1, True, 22),
-    (True, 0.02, 3, True, 22),
-    (True, 0.02, 1, False, 22),
-    (False, 0.0, 2, True, 5),
+@pytest.mark.parametrize("anchor,start,joint,overlap", [
+    (True, 1, True, 22),
+    (True, 3, True, 22),
+    (True, 1, False, 22),
+    (False, 2, True, 5),
 ])
-def test_joint_context_detail_wires_single_pass_locked_audio(monkeypatch, anchor, noise, start, joint, overlap):
+def test_joint_context_detail_wires_single_pass_locked_audio(monkeypatch, anchor, start, joint, overlap):
     module = _load_minimax_node(monkeypatch)
-    monkeypatch.setattr(module._project_module, "has_h3_context_latent", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        module._project_module, "has_h3_context_latent",
+        lambda *args, **kwargs: anchor or kwargs.get("resolution") != "render_anchor",
+    )
     inputs = _h3_project_inputs(
         sampling_mode=_h3_sampling_mode("single"), seed=[42], segment_start_number=[start],
-        context_first_segment_anchor=[anchor], context_tail_noise=[noise],
     )
     info = inputs["tracks_info"][0]
     cuts = [0, 175, 328, 481, 634]
@@ -883,14 +882,14 @@ def test_joint_context_detail_wires_single_pass_locked_audio(monkeypatch, anchor
     })
     graph = module.EasyMultiTrackProject.execute(**inputs).expand
     details = {node_id: node["inputs"] for node_id, node in graph.items() if node["class_type"] == "easy h3ContextDetail"}
-    expected = list(range(max(1, start - 1), 4)) if joint and (anchor or noise) else []
+    expected = list(range(max(1, start - 1), 4)) if joint else []
     assert [int(node_id.rsplit("_", 1)[-1]) for node_id in details] == expected
     if anchor and expected:
         assert len({tuple(detail["root_anchor"]) for detail in details.values()}) == 1
     for (node_id, detail), index in zip(details.items(), expected):
         assert detail["masked_hold"] is True
         assert detail["seed"] == 42 + index
-        assert detail["tail_noise"] == noise
+        assert detail["tail_noise"] == 0.02
         motion = graph[detail["latent"][0]]
         assert motion["class_type"] == "easy MiniMaxH3MotionContextHard"
         assert motion["inputs"]["hold_full_video_prefix"] is True
@@ -913,7 +912,7 @@ def test_joint_context_detail_wires_single_pass_locked_audio(monkeypatch, anchor
         metadata = json.loads(artifact["inputs"]["joint_metadata"])
         assert metadata["audio_source"] == "locked"
         assert metadata["hold_full_video_prefix"] is True
-        assert metadata["context_detail"] == {"tail_noise": noise, **({"first_segment_index": 0} if anchor else {})}
+        assert metadata["context_detail"] == {"tail_noise": 0.02, **({"first_segment_index": 0} if anchor else {})}
     for index in range(max(1, start - 1), 4):
         motion = next(node for key, node in graph.items() if key.endswith(f"hard_motion_context_{index}"))
         assert motion["inputs"].get("hold_full_video_prefix", False) is joint
@@ -1983,8 +1982,6 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
         "upscale_model",
         "enabled_tiling",
         "ref2va_mode",
-        "context_first_segment_anchor",
-        "context_tail_noise",
     ]
     for name in (
         "sampler",
@@ -2043,8 +2040,8 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
     assert inputs["segment_start_number"].kwargs["default"] == 1
     assert inputs["segment_start_number"].kwargs["min"] == 1
     assert inputs["segment_count"].kwargs["default"] == -1
-    assert inputs["context_first_segment_anchor"].kwargs["default"] is False
-    assert inputs["context_tail_noise"].kwargs["default"] == 0.0
+    assert "context_first_segment_anchor" not in inputs
+    assert "context_tail_noise" not in inputs
     assert [output.name for output in schema.outputs] == [
         "PROJECT_NAME",
         "LOCKED_AUDIO",
@@ -3275,7 +3272,6 @@ def test_multitrack_h3_project_has_matching_chinese_localization():
         "enabled_tiling",
         "tile_count",
         "ref2va_mode", "enable_codecopsd", "vlm_bf16", "disable_ref_cache",
-        "context_first_segment_anchor", "context_tail_noise",
         "model_loader_2nd",
         "1st_pass_only",
         "disable_2nd_noise",

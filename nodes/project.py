@@ -1474,15 +1474,6 @@ class EasyMultiTrackProject(io.ComfyNode):
                     tooltip="Enable shared high-resolution H3 spatial tiling.",
                 ),
                 ref2va_input(),
-                io.Boolean.Input(
-                    "context_first_segment_anchor", default=False, optional=True,
-                    tooltip="Experimental. Use the first frame of the same shot as a clean guide for single-pass Joint Decode Context segments at 24 fps.",
-                ),
-                io.Float.Input(
-                    "context_tail_noise", default=0.0, min=0.0, max=H3_CONTEXT_TAIL_NOISE_MAX,
-                    step=0.005, round=0.005, optional=True, extra_dict={"precision": 3},
-                    tooltip="Experimental. Add tapered noise to the held video tail during sampling of single-pass Joint Decode Context segments at 24 fps. Set to 0 to disable.",
-                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.unique_id],
             outputs=[
@@ -1673,12 +1664,9 @@ class EasyMultiTrackProject(io.ComfyNode):
         )
         all_entries = [group[0][1] for group in task_groups]
         supports_native_single_pass = sampling_mode == "single" and fps == H3_NATIVE_FPS and not audio_only
-        first_segment_anchor = bool(_first_input(kwargs.get("context_first_segment_anchor"), False))
-        tail_noise = float(_first_input(kwargs.get("context_tail_noise"), 0.0))
-        if not 0.0 <= tail_noise <= H3_CONTEXT_TAIL_NOISE_MAX:
-            raise ValueError(f"H3 context tail noise must be between 0 and {H3_CONTEXT_TAIL_NOISE_MAX}.")
+        tail_noise = 0.02
         detail_anchor_roots = (
-            _h3_detail_anchor_roots(task_groups, info) if supports_native_single_pass and first_segment_anchor else {}
+            _h3_detail_anchor_roots(task_groups, info) if supports_native_single_pass else {}
         )
         segment_start_number = int(_first_input(kwargs.get("segment_start_number"), 1))
         if segment_start_number < 1:
@@ -1701,10 +1689,10 @@ class EasyMultiTrackProject(io.ComfyNode):
                 safe_project_name, root_index, resolution="render_anchor", output_directory=output_directory,
                 context_timeline_range=aligned_ranges.get(root_index),
             ):
-                raise ValueError(
-                    f"The first-segment anchor for segment {root_index + 1} is unavailable. "
-                    "Generate that segment with Joint Decode or disable the first-segment anchor."
-                )
+                log_node_info(node_name, f"Segment {root_index + 1} has no compatible anchor. Continuing without it.")
+                detail_anchor_roots = {
+                    index: root for index, root in detail_anchor_roots.items() if root != root_index
+                }
         task_layout = compact_h3_task_segments(output_info)
         checkpoint_layout_matches = validate_h3_window_restart(
             safe_project_name, task_layout, segment_start_index, output_directory,
@@ -2523,7 +2511,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     anchor_root = detail_anchor_roots.get(task_index)
                     if (
                         supports_native_single_pass and segment_joint_decode and not has_windows
-                        and continuity_mode == "context" and (anchor_root is not None or tail_noise > 0)
+                        and continuity_mode == "context"
                     ):
                         detail_inputs: dict[str, Any] = {}
                         if anchor_root is not None:
