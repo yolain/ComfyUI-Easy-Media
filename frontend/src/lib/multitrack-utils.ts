@@ -21,7 +21,7 @@ export const MULTITRACK_TASK_MODES = ['default', 'ref', 'edit', 'l2v', 'passthro
 export const MULTITRACK_DEFAULT_TASK_MODE: MultiTrackTaskMode = 'default'
 export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift', 'context_window'] as const
 export const MULTITRACK_DEFAULT_CONTINUITY_MODE: MultiTrackContinuityMode = 'shot'
-export const MULTITRACK_CONTEXT_OVERLAP_OPTIONS = [22, 39, 56, 73, 90] as const
+export const MULTITRACK_CONTEXT_OVERLAP_OPTIONS = [5, 22, 39, 56, 73, 90] as const
 export type MultiTrackContextOverlapFrames = (typeof MULTITRACK_CONTEXT_OVERLAP_OPTIONS)[number]
 export const MULTITRACK_DEFAULT_CONTEXT_OVERLAP_FRAMES: MultiTrackContextOverlapFrames = 22
 export const MULTITRACK_REF_IMAGE_SIZES = ['match', 'max'] as const
@@ -510,6 +510,15 @@ export function normalizeContextOverlapFrames(value: unknown): MultiTrackContext
 
 export function isContextOverlapContinuityMode(mode: MultiTrackContinuityMode | undefined): boolean {
   return mode === 'context' || mode === 'context_drift' || mode === 'context_swap'
+}
+
+export function isJointTask(segment: MultiTrackSegment, next?: MultiTrackSegment): boolean {
+  return segment.content.task_mode !== 'passthrough' && (
+    segment.content.joint_decode === true || (
+      next?.content.joint_decode === true && next.content.task_mode !== 'passthrough'
+      && isContextOverlapContinuityMode(next.content.continuity_mode)
+    )
+  )
 }
 
 export function formatJointTaskLabel(

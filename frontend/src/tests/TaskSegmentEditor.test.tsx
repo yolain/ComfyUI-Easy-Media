@@ -1924,13 +1924,9 @@ describe('TaskSegmentEditor', () => {
       />,
     )
 
-    // First segment disables overlap selector, allows joint decode as new chain root
-    const overlapCombo = screen.getByRole('combobox', { name: 'Overlap (fr)' })
-    expect((overlapCombo as HTMLButtonElement).disabled).toBe(true)
-    const jointSwitch = screen.getByRole('switch', { name: 'Joint decode' })
-    expect(jointSwitch.getAttribute('aria-checked')).toBe('false')
-    fireEvent.click(jointSwitch)
-    expect(onContentChange).toHaveBeenCalledWith({ joint_decode: true })
+    expect(screen.queryByTestId('task-motion-context-controls')).toBeNull()
+
+    expect(screen.getByText('Segment 1 (Joint)')).not.toBeNull()
 
     // Second segment with context mode enables overlap selector and displays Joint label
     onContentChange.mockClear()
@@ -1947,8 +1943,8 @@ describe('TaskSegmentEditor', () => {
     expect(screen.getByText('Segment 2 (Joint)')).not.toBeNull()
 
     fireEvent.click(enabledOverlap)
-    fireEvent.click(screen.getByRole('option', { name: '56' }))
-    expect(onContentChange).toHaveBeenCalledWith({ context_overlap_frames: 56 })
+    fireEvent.click(screen.getByRole('option', { name: '5' }))
+    expect(onContentChange).toHaveBeenCalledWith({ context_overlap_frames: 5 })
   })
 
   it('handles mixed-state bulk edits without overwriting unrelated segment fields', () => {
@@ -1999,7 +1995,6 @@ describe('TaskSegmentEditor', () => {
 
     fireEvent.click(jointSwitch)
     expect(onTrackSegmentsContentChange).toHaveBeenLastCalledWith([
-      { segmentId: 'seg-1', patch: { joint_decode: true } },
       { segmentId: 'seg-2', patch: { joint_decode: true } },
       { segmentId: 'seg-3', patch: { joint_decode: true } },
     ])

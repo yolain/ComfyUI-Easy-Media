@@ -36,6 +36,7 @@ import {
   getSelectedTaskUserPromptPatch,
   getMultiTrackTaskType,
   isContextOverlapContinuityMode,
+  isJointTask,
   MULTITRACK_CONTEXT_OVERLAP_OPTIONS,
   MULTITRACK_CONTINUITY_MODES,
   type getContextWindowTasks,
@@ -289,7 +290,7 @@ export function TaskSegmentEditor({
   const hasMixedContinuity = isBulkEdit && selectedSegments.some((item) => (
     (item.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE) !== continuityMode
   ))
-  const jointDecode = segment.content.joint_decode === true
+  const jointDecode = isJointTask(segment, editableSegments[taskIndex + 1])
   const contextOverlapFrames = normalizeContextOverlapFrames(segment.content.context_overlap_frames)
   const canEditSegmentOverlap = (item: MultiTrackSegment) => (
     item.id !== firstTaskSegmentId
@@ -306,9 +307,11 @@ export function TaskSegmentEditor({
   const hasMixedContextOverlap = overlapTargets.length > 1 && overlapTargets.some((item) => (
     normalizeContextOverlapFrames(item.content.context_overlap_frames) !== displayedContextOverlap
   ))
-  const jointTargets = isBulkEdit
-    ? selectedSegments.filter((item) => (item.content.task_mode ?? 'default') !== 'passthrough')
-    : mode !== 'passthrough' ? [segment] : []
+  const jointTargets = (isBulkEdit ? selectedSegments : [segment]).filter((item) => (
+    canEditSegmentOverlap(item) || (
+      item.content.continuity_mode === 'context_window' && item.content.task_mode !== 'passthrough'
+    )
+  ))
   const hasMixedJointDecode = jointTargets.length > 1 && jointTargets.some((item) => (
     (item.content.joint_decode === true) !== (jointTargets[0].content.joint_decode === true)
   ))

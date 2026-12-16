@@ -33,6 +33,7 @@ type SegmentBlockStyle = CSSProperties & {
 interface MultiTrackSegmentBlockProps {
   trackType: MultiTrackType
   segmentIndex: number
+  jointDecode?: boolean
   taskLabel?: string
   segment: MultiTrackSegment
   totalLength: number
@@ -78,6 +79,7 @@ function segmentRect(segment: MultiTrackSegment, totalLength: number, areaWidth:
 export function MultiTrackSegmentBlock({
   trackType,
   segmentIndex,
+  jointDecode,
   taskLabel,
   segment,
   totalLength,
@@ -171,7 +173,7 @@ export function MultiTrackSegmentBlock({
       ? t('multitrackSegment.taskLabel', {
           n: formatJointTaskLabel(
             taskLabel ?? segmentIndex + 1,
-            segment.content.joint_decode === true && (segment.content.task_mode ?? 'default') !== 'passthrough',
+            jointDecode,
             t,
           ),
           mode: taskModeLabel,

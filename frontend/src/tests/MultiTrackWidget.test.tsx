@@ -591,7 +591,7 @@ describe('MultiTrackWidget', () => {
     const enabled = onChange.mock.lastCall?.[0] as TrackData
     expect(enabled.tracks[0].segments[0].content.joint_decode).toBe(true)
     view.rerender(<MultiTrackWidget {...props} value={enabled} />)
-    expect(screen.getByTestId('task-marker-labels').textContent).toBe('01（联合）')
+    expect(screen.getByTestId('task-marker-labels').textContent).toBe('01（后解）')
 
     fireEvent.click(screen.getByRole('button', { name: 'toggle joint decode' }))
     const disabled = onChange.mock.lastCall?.[0] as TrackData

@@ -2299,11 +2299,11 @@ describe('multitrack utilities', () => {
   })
 
   it('validates context_overlap_frames against H3 options and preserves joint_decode across normalize, split, and clone', () => {
-    expect(MULTITRACK_CONTEXT_OVERLAP_OPTIONS).toEqual([22, 39, 56, 73, 90])
+    expect(MULTITRACK_CONTEXT_OVERLAP_OPTIONS).toEqual([5, 22, 39, 56, 73, 90])
     expect(normalizeContextOverlapFrames(39)).toBe(39)
     expect(normalizeContextOverlapFrames(90)).toBe(90)
     expect(normalizeContextOverlapFrames(30)).toBe(22)
-    expect(normalizeContextOverlapFrames(5)).toBe(22)
+    expect(normalizeContextOverlapFrames(5)).toBe(5)
     expect(normalizeContextOverlapFrames(107)).toBe(22)
     expect(normalizeContextOverlapFrames(undefined)).toBe(22)
 

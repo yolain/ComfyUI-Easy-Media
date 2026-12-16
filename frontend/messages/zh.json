@@ -215,7 +215,7 @@
     "applyPromptToAllDescription": "当前片段中非空的用户提示词将覆盖所有任务片段的对应提示词：A 覆盖 A，B 覆盖 B；未填写的提示词不会修改其他片段已有的内容。",
     "applyPromptToAllConfirm": "确认覆盖",
     "taskNumber": "片段 {n}",
-    "jointTaskSuffix": "{n}（联合）",
+    "jointTaskSuffix": "{n}（后解）",
     "contextOverlapFrames": "重叠帧数",
     "contextOverlapFramesTooltip": "上下文或漂移控制模式继承上一段的 H3 网格重叠帧数（默认 22 帧）。",
     "jointDecode": "启用联合解码",
