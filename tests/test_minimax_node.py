@@ -7075,7 +7075,7 @@ def test_minimax_node_has_complete_chinese_localization():
     assert "重采样" not in translation["description"]
     assert "重采样" not in translation["inputs"]["videos"]["tooltip"]
     assert "任何参考视频" in translation["inputs"]["audio_vae"]["tooltip"]
-    assert "仅缩小，不放大" in translation["inputs"]["ref_image_size"]["tooltip"]
+    assert "均仅缩小" in translation["inputs"]["ref_image_size"]["tooltip"]
     assert "输入后会自动改走参考生视频" in translation["inputs"]["videos"]["tooltip"]
     assert "输入后会自动改走参考生视频" in translation["inputs"]["audios"]["tooltip"]
 

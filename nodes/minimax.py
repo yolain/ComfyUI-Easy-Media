@@ -84,6 +84,13 @@ CANVAS_MULTIPLE = 32
 BASE_SHORT_EDGE = 768
 MAX_PIXELS = 768 * 1344
 REF_IMAGE_SHORT_EDGE = 2048
+REF_IMAGE_SIZE_TOOLTIP = (
+    "Match uses the output pixel count as the limit and preserves aspect ratio. "
+    "Max caps the short edge at 2048 px to retain more subject detail. "
+    "Both modes downscale as needed, then align width and height to multiples of 32 px. "
+    "Reference tokens are used at every sampling step, so larger images can substantially "
+    "increase VRAM use and sampling time."
+)
 FPS = 24
 AUDIO_LATENT_FPS = 40
 MAX_REF_IMAGES = 9
@@ -690,6 +697,7 @@ class MiniMaxH3ReferenceToVideoFallback(io.ComfyNode):
                     "ref_image_size",
                     options=["match", "max"],
                     default="match",
+                    tooltip=REF_IMAGE_SIZE_TOOLTIP,
                 ),
                 io.Autogrow.Input(
                     "ref_images",
@@ -3323,9 +3331,8 @@ class EasyMiniMaxH3ToVideo(io.ComfyNode):
                     options=["match", "max"],
                     default="match",
                     tooltip=(
-                        "When enabled, CodecOPSD sets the reference short edge to 1024–2048 px. "
-                        "Otherwise 'match' limits pixel area to the output size and 'max' caps the short "
-                        "edge at 2048 px. Both native modes only downscale."
+                        f"{REF_IMAGE_SIZE_TOOLTIP} CodecOPSD overrides this setting and adjusts "
+                        "the reference short edge to 1024–2048 px."
                     ),
                 ),
                 ref2va_input(),
