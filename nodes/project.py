@@ -2153,6 +2153,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 requested_overlap_frames=context_source_frames if will_have_context_continuity else None,
                 geiru_drop=geiru_drop,
                 preserve_source_timing=preserve_source_timing,
+                locked_audio_only=has_task_locked_audio and locked_video_track is None,
                 has_windows=has_windows,
                 audio_only=audio_only,
                 fps_num=project_fps.numerator,

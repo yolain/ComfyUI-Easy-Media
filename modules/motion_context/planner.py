@@ -294,6 +294,7 @@ def plan_context_span(
     available_history_frames: int | None = None,
     geiru_drop: bool = False,
     preserve_source_timing: bool = False,
+    locked_audio_only: bool = False,
     has_windows: bool = False,
     audio_only: bool = False,
     fps_num: int = FPS,
@@ -370,9 +371,12 @@ def plan_context_span(
     overlap_steps = 0 if actual_overlap == 0 else (h3_steps_for_frames(actual_overlap) or 0)
     valid_end_step = h3_steps_for_frames(valid_end)
     video_cut_aligned = valid_end_step is not None and valid_end_step % H3_TOKENS_PER_CHUNK == 2
+    # Locking just the audio fixes the delivery length without retiming video frames.
+    native_locked_audio = locked_audio_only and fps_num == FPS * fps_den
     direct_extractable = (
         not audio_only
-        and not preserve_source_timing
+        and not has_windows
+        and (not preserve_source_timing or native_locked_audio)
         and video_cut_aligned
         and valid_end >= DEFAULT_OVERLAP_FRAMES
     )
@@ -404,13 +408,17 @@ def plan_context_span(
         stitch_block_reason = "audio_only_project"
     elif mode == "context_drift":
         stitch_block_reason = "drift_control_modified_prefix"
-    elif preserve_source_timing and not has_windows:
+    elif preserve_source_timing and not has_windows and not native_locked_audio:
         stitch_block_reason = "locked_source_timing_fit"
     elif not video_cut_aligned and uses_context:
         # Note: a segment with non-grid valid_end CAN still be the *final* member of a
         # stitched chain (its tail is pixel-cropped), but cannot hand off a strict
         # phase-0 latent cut to a subsequent segment.
         stitch_block_reason = f"non_grid_valid_end:{valid_end}"
+    elif native_locked_audio and uses_context and not has_windows:
+        # The audio-lock sampler pins a five-frame video anchor, rather than
+        # freezing the entire inherited prefix required for a joint stitch.
+        stitch_block_reason = "locked_audio_anchor_prefix"
 
     return ContextSpanPlan(
         uses_context=uses_context,

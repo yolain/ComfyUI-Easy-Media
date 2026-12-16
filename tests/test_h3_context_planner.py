@@ -166,6 +166,33 @@ def test_planner_root_shot_segments_have_zero_overlap_and_aligned_cut(length):
     assert plan.exceeds_single_window_limit is False
 
 
+@pytest.mark.parametrize(
+    ("locked_audio_only", "has_windows", "fps", "frames", "direct"),
+    [
+        (True, False, 24, 153, True),
+        (True, False, 24, 154, False),
+        (True, True, 24, 153, False),
+        (True, False, 30, 153, False),
+        (False, False, 24, 153, False),
+    ],
+)
+def test_planner_direct_context_respects_locked_media_timing(locked_audio_only, has_windows, fps, frames, direct):
+    plan = plan_context_span(
+        frames,
+        continuity_mode="context",
+        requested_overlap_frames=22,
+        preserve_source_timing=True,
+        locked_audio_only=locked_audio_only,
+        has_windows=has_windows,
+        fps_num=fps,
+    )
+    assert plan.target_valid_frames == frames
+    assert plan.sampled_frames == 192
+    assert plan.direct_latent_context_extractable is direct
+    if direct:
+        assert plan.stitch_block_reason == "locked_audio_anchor_prefix"
+
+
 def test_planner_handles_short_history_snap_and_single_window_limit():
     plan = plan_context_span(
         124,
@@ -496,8 +523,9 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
 
 
 @pytest.mark.parametrize(("mode", "joint_decode"), [("single", True), ("dual", True), ("single", False)])
+@pytest.mark.parametrize("audio_locked", [False, True])
 def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_decode(
-    monkeypatch, tmp_path, mode, joint_decode,
+    monkeypatch, tmp_path, mode, joint_decode, audio_locked,
 ):
     from test_minimax_node import _Clip, _Vae, _h3_sampling_mode, _load_minimax_node
 
@@ -558,6 +586,14 @@ def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_d
             }
         ],
     }
+    if audio_locked:
+        tracks_info["tracks"].append({
+            "type": "audio",
+            "audio_locked": True,
+            "segments": [
+                {"start_frame": 0, "end_frame": 379, "content": {"media_type": "audio"}},
+            ],
+        })
 
     output = module.EasyMultiTrackProject.execute(
         tracks_info=[tracks_info],
@@ -579,7 +615,11 @@ def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_d
         assert by_id["decode_video_1"]["class_type"] == "VAEDecode"
         assert by_id["hires_context_1_video_encode"]["class_type"] == "VAEEncode"
         assert "direct_extract" not in by_id["trim_hires_context_latent_1"]["inputs"]
-        assert isinstance(by_id["context_length_1"]["inputs"]["valid_frames"], list)
+        valid_frames = by_id["context_length_1"]["inputs"]["valid_frames"]
+        if audio_locked:
+            assert valid_frames == 119
+        else:
+            assert isinstance(valid_frames, list)
         return
 
     assert "joint_proxy_decode_0" in by_id
@@ -606,6 +646,17 @@ def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_d
         proxy = by_id[f"joint_proxy_decode_{index}"]["inputs"]
         assert proxy["output_frames"] == frames
         assert proxy["latent"] == artifact["render_latent"]
+        assert proxy["has_locked_audio"] is audio_locked
+        if audio_locked:
+            audio_lock = by_id[f"audio_lock_{index}"]["inputs"]
+            assert audio_lock["audio"] == proxy["locked_audio"]
+            assert expanded[audio_lock["prepend_frames"][0]] is span
+            assert audio_lock["prepend_frames"][1] == 1
+            assert meta["audio_source"] == "locked"
+            assert "masked_hold" not in by_id[f"hard_motion_context_{index}"]["inputs"]
+            preview_audio = by_id[f"save_video_{index}"]["inputs"]["input_mode.audio"]
+            assert expanded[preview_audio[0]]["inputs"] is proxy
+            assert preview_audio[1] == 1
 
         hires = expanded[artifact["context_latent"][0]]["inputs"]
         assert hires["latent"] == artifact["render_latent"]
@@ -613,8 +664,11 @@ def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_d
         end = expanded[hires["valid_end_frames"][0]]["inputs"]
         assert end["values.a"] == frames
         assert end["values.b"] == proxy["trim_frames"]
-        assert hires["geiru_join_frame"] == hires["valid_end_frames"]
-        assert hires["geiru_source"] == artifact["render_latent"]
+        if audio_locked:
+            assert "geiru_source" not in hires
+        else:
+            assert hires["geiru_join_frame"] == hires["valid_end_frames"]
+            assert hires["geiru_source"] == artifact["render_latent"]
 
         motion = by_id[f"hard_motion_context_{index}"]["inputs"]
         parent = by_id[f"artifact_{index - 1}"]["inputs"]
@@ -625,16 +679,20 @@ def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_d
             low_end = expanded[low["valid_end_frames"][0]]["inputs"]
             assert low_end["values.a"] == frames
             assert expanded[low_end["values.b"][0]]["class_type"] == "easy MiniMaxH3MotionContextHard"
-            assert low["geiru_source"] == artifact["render_latent"]
-            assert low["geiru_join_frame"] == hires["valid_end_frames"]
+            if audio_locked:
+                assert "geiru_source" not in low
+            else:
+                assert low["geiru_source"] == artifact["render_latent"]
+                assert low["geiru_join_frame"] == hires["valid_end_frames"]
             assert motion["context_latent"] == parent["context_latent_low"]
             assert by_id[f"hires_continuity_{index}"]["inputs"]["previous_hires_latent"] == parent["context_latent"]
         else:
             assert motion["context_latent"] == parent["context_latent"]
 
 
+@pytest.mark.parametrize("audio_locked", [False, True])
 def test_multitrack_project_graph_uses_official_vae_fallback_for_non_grid_context_boundary(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, audio_locked,
 ):
     from test_minimax_node import _Clip, _Vae, _load_minimax_node
 
@@ -695,6 +753,14 @@ def test_multitrack_project_graph_uses_official_vae_fallback_for_non_grid_contex
         ],
     }
 
+    if audio_locked:
+        tracks_info["tracks"].append({
+            "type": "audio",
+            "audio_locked": True,
+            "segments": [
+                {"start_frame": 0, "end_frame": 372, "content": {"media_type": "audio"}},
+            ],
+        })
     output = module.EasyMultiTrackProject.execute(
         tracks_info=[tracks_info],
         model_loader=[{"model": _H3Model(), "clip": _Clip(), "vae": _Vae(), "audio_vae": _Vae(), "preview_vae": object()}],
