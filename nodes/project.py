@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 import folder_paths
@@ -12,6 +13,11 @@ from comfy_execution.graph_utils import ExecutionBlocker, GraphBuilder, is_link
 from comfy.utils import ProgressBar
 
 from ..modules.motion_context.core import FPS as H3_NATIVE_FPS, motion_context_frame_count
+from ..modules.motion_context.detail import (
+    H3_CONTEXT_TAIL_NOISE_MAX, add_h3_shot_anchor, first_h3_video_token, patch_h3_context_tail_noise,
+)
+from ..modules.motion_context.joint_decode import compute_upstream_loader_signature
+from ..modules.motion_context.planner import H3_FRAME_STEP, align_h3_context_chain, plan_context_span
 from ..utils import instrument_node_timing, log_node_info
 from ..utils.h3_first_pass_cache import h3_first_pass_cache_key, load_h3_first_pass, save_h3_first_pass
 from ..utils.h3_presets import get_h3_preset_keys, load_h3_presets, select_h3_preset
@@ -23,14 +29,21 @@ from ..utils.h3_project import (
     compact_h3_task_segments,
     compose_h3_project_video,
     h3_active_segment_is_passthrough,
+    h3_context_latent_frame_count,
+    h3_context_overlap_frames,
     h3_context_window_groups,
     h3_context_window_length,
     h3_generation_mode,
+    h3_joint_decode_enabled,
     h3_locked_audio_track,
     h3_locked_video_track,
+    h3_project_combine_fingerprint,
+    h3_project_combine_needs_model_loader,
     minimax_frame_count,
     h3_project_filename_prefix,
+    h3_render_context_source,
     h3_second_pass_dimensions,
+    h3_vae_file_identity,
     has_h3_context_latent,
     has_h3_first_pass_checkpoint,
     h3_task_entries,
@@ -49,7 +62,7 @@ from ..utils.h3_project import (
 )
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
-from ..utils.project_events import notify_multitrack_project_refresh, send_project_event
+from ..utils.project_events import notify_multitrack_project_refresh, project_event_sender, send_project_event
 from ..utils.project_memory import (
     BOUNDARY_META,
     SEGMENT_META,
@@ -78,7 +91,6 @@ TYPE_H3_PROJECT_STATIC_DATA = io.Custom(io_type="H3_PROJECT_STATIC_DATA")
 H3_CONTEXT_CONTINUITY_MODES = {"context", "context_drift", "context_swap"}
 H3_DEFAULT_UPSCALE_BY = 1.4
 H3_CONTEXT_SOURCE_FRAMES = 22
-H3_CONTEXT_GENERATION_FRAMES = 34
 
 
 def _first_input(value: Any, default: Any = None) -> Any:
@@ -92,6 +104,85 @@ def _h3_continuity_mode(entry: dict[str, Any]) -> str:
     content = task.get("content", {}) if isinstance(task, dict) else {}
     mode = str(content.get("continuity_mode", "shot")).lower() if isinstance(content, dict) else "shot"
     return "context" if mode == "context_test" else mode
+
+
+def _h3_detail_anchor_roots(
+    groups: list[list[tuple[int, dict[str, Any]]]], info: dict[str, Any],
+) -> dict[int, int]:
+    """Track the clean first shot across adjacent, ordinary joint Context segments."""
+    roots: dict[int, int] = {}
+    root = None
+    previous_end = None
+    for index, group in enumerate(groups):
+        _, entry = group[0]
+        mode = _h3_continuity_mode(entry)
+        content = entry.get("task", {}).get("content", {})
+        if (
+            len(group) != 1 or mode not in {"shot", "context"}
+            or h3_task_is_passthrough(entry) or h3_locked_video_track(entry, info) is not None
+            or not h3_joint_decode_enabled(content)
+        ):
+            root = None
+        elif mode == "shot" or index == 0:
+            root = index
+        elif entry["start_frame"] != previous_end:
+            root = None
+        elif root is not None:
+            roots[index] = root
+        previous_end = entry["end_frame"]
+    return roots
+
+
+def _align_h3_project_context_groups(
+    groups: list[list[tuple[int, dict[str, Any]]]], info: dict[str, Any], *, geiru_drop: bool,
+) -> dict[int, list[int]]:
+    """Apply one timeline plan before selecting a batch or resuming a segment."""
+    aligned_ranges: dict[int, list[int]] = {}
+    chain: list[int] = []
+
+    def align_chain() -> None:
+        if len(chain) < 2:
+            return
+        entries = [groups[index][0][1] for index in chain]
+        boundaries = [entries[0]["start_frame"], *(entry["end_frame"] for entry in entries)]
+        terminal_end_limit = None
+        if chain[-1] == len(groups) - 1:
+            original_end = boundaries[-1]
+            terminal_end_limit = original_end + H3_FRAME_STEP - 1
+            extended = {**entries[-1], "end_frame": terminal_end_limit}
+            if h3_locked_audio_track(extended, info) or h3_locked_video_track(extended, info):
+                terminal_end_limit = original_end
+        cuts = align_h3_context_chain(
+            boundaries,
+            [0, *(h3_context_overlap_frames(entry["task"].get("content")) for entry in entries[1:])],
+            geiru_drop=geiru_drop,
+            terminal_end_limit=terminal_end_limit,
+            continuity_modes=[_h3_continuity_mode(entry) for entry in entries],
+        ) or boundaries
+        for index, start, end in zip(chain, cuts, cuts[1:]):
+            source, entry = groups[index][0]
+            groups[index] = [(source, {**entry, "start_frame": start, "end_frame": end})]
+            aligned_ranges[index] = [start, end]
+
+    for index, group in enumerate(groups):
+        _, entry = group[0]
+        mode = _h3_continuity_mode(entry)
+        eligible = (
+            len(group) == 1
+            and not h3_task_is_passthrough(entry)
+            and h3_locked_audio_track(entry, info) is None
+            and h3_locked_video_track(entry, info) is None
+        )
+        if (
+            eligible and mode in H3_CONTEXT_CONTINUITY_MODES and chain
+            and groups[chain[-1]][0][1]["end_frame"] == entry["start_frame"]
+        ):
+            chain.append(index)
+        else:
+            align_chain()
+            chain = [index] if eligible and (mode == "shot" or (index == 0 and mode in H3_CONTEXT_CONTINUITY_MODES)) else []
+    align_chain()
+    return aligned_ranges
 
 
 def _raw_project_input(value: Any) -> Any:
@@ -316,6 +407,7 @@ def _timed_h3_project_graph(
     timed_types = {
         "SamplerCustomAdvanced",
         "easy h3SamplingPreviewSampler",
+        "easy h3JointProxyDecode",
         "VAEEncode",
         "VAEEncodeAudio",
         "VAEDecode",
@@ -697,6 +789,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                 io.AnyType.Input("refmod_context", optional=True),
                 io.AnyType.Input("window_audio_ranges", optional=True),
                 io.Boolean.Input("window_member", default=False, optional=True),
+                io.Boolean.Input("aligned_timing", default=False, optional=True),
             ],
             outputs=[
                 TYPE_H3_PROJECT_STATIC_DATA.Output("PROJECT_STATIC"),
@@ -736,6 +829,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
         refmod_context: dict[str, Any] | None = None,
         window_audio_ranges: list[tuple[int, int, str]] | None = None,
         window_member: bool = False,
+        aligned_timing: bool = False,
     ) -> io.NodeOutput:
         del previous
         try:
@@ -767,6 +861,7 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                     float(fps),
                     str(generation_mode),
                     window_member,
+                    aligned_timing,
                 )
                 cached_segment = (
                     segment_cache.get(segment_cache_key)
@@ -810,6 +905,8 @@ class EasyH3ProjectStaticPrepare(io.ComfyNode):
                 multitrack_runtime_cache(task_info, create=True)
                 if window_member:
                     task_info["_h3_window_member"] = True
+                if aligned_timing:
+                    task_info["_h3_aligned_task_range"] = (task_start_frame, task_start_frame + task_duration_frames)
                 if generation_mode == "passthrough":
                     task_info["_h3_timeline_video"] = True
                 task_info["_easy_media_cache_status"] = {
@@ -1051,6 +1148,55 @@ class EasyH3ContextPrompt(io.ComfyNode):
         return io.NodeOutput(shift_h3_shot_timestamps(prompt, round(prefix * 1000 / H3_NATIVE_FPS)))
 
 
+class EasyH3ContextSampleSpan(io.ComfyNode):
+    """Size the sampler from the context latent that is actually available."""
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy h3ContextSampleSpan",
+            display_name="H3 Context Sample Span",
+            category="EasyUse/Minimax/dev",
+            is_dev_only=True,
+            inputs=[
+                io.Int.Input("valid_frames", min=1),
+                io.Int.Input("requested_overlap", min=1),
+                io.Latent.Input("context_latent"),
+                io.Latent.Input("hires_context_latent", optional=True),
+                io.String.Input("continuity_mode", default="context"),
+                io.Boolean.Input("preserve_source_timing", default=False),
+                io.Boolean.Input("has_windows", default=False),
+                io.Boolean.Input("geiru_drop", default=False),
+                io.Boolean.Input("audio_only", default=False),
+            ],
+            outputs=[io.Int.Output("sampled_frames"), io.Int.Output("actual_overlap")],
+        )
+
+    @classmethod
+    def execute(
+        cls, valid_frames: int, requested_overlap: int, context_latent: dict[str, Any],
+        hires_context_latent: dict[str, Any] | None = None, continuity_mode: str = "context",
+        preserve_source_timing: bool = False, has_windows: bool = False,
+        geiru_drop: bool = False, audio_only: bool = False,
+    ) -> io.NodeOutput:
+        available = motion_context_frame_count(context_latent, requested_overlap)
+        if hires_context_latent is not None and available != requested_overlap:
+            raise ValueError(
+                f"Dual refinement needs {requested_overlap} saved context frames, but the first pass has {available}. "
+                "Regenerate the preceding segment or lower the overlap."
+            )
+        if hires_context_latent is not None and motion_context_frame_count(hires_context_latent, requested_overlap) != available:
+            raise ValueError("The high-resolution context is shorter than the first pass. Regenerate it or lower the overlap.")
+        plan = plan_context_span(
+            valid_frames, continuity_mode=continuity_mode, requested_overlap_frames=requested_overlap,
+            available_history_frames=available, preserve_source_timing=preserve_source_timing,
+            has_windows=has_windows, geiru_drop=geiru_drop, audio_only=audio_only,
+        )
+        if plan.exceeds_single_window_limit and not audio_only:
+            raise ValueError(f"H3 needs {plan.sampled_frames} frames including context. Shorten the segment or use Context Window.")
+        return io.NodeOutput(plan.sampled_frames, plan.actual_overlap_frames)
+
+
 class EasyH3WindowConditioning(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -1103,6 +1249,59 @@ def _h3_combine_window_conditions(
             conditioning_1=root, conditioning_2=positioned,
         ).out(0)
     return root
+
+
+class EasyH3FirstVideoToken(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy h3FirstVideoToken",
+            display_name="H3 First Video Token",
+            category="EasyUse/MiniMax",
+            inputs=[io.Latent.Input("latent")],
+            outputs=[io.Latent.Output("anchor")],
+        )
+
+    @classmethod
+    def execute(cls, latent: dict[str, Any]) -> io.NodeOutput:
+        return io.NodeOutput(first_h3_video_token(latent))
+
+
+class EasyH3ContextDetail(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy h3ContextDetail",
+            display_name="H3 Context Detail Guidance",
+            category="EasyUse/MiniMax",
+            inputs=[
+                io.Model.Input("model"),
+                io.Conditioning.Input("conditioning"),
+                io.Latent.Input("latent"),
+                io.Int.Input("prefix_frames", min=1),
+                io.Boolean.Input("masked_hold"),
+                io.Int.Input("seed", min=0, max=0xFFFFFFFFFFFFFFFF),
+                io.Float.Input("tail_noise", default=0.0, min=0.0, max=H3_CONTEXT_TAIL_NOISE_MAX),
+                io.Latent.Input("root_anchor", optional=True),
+                io.Int.Input("frames_from_root", default=0, min=0, optional=True),
+            ],
+            outputs=[io.Model.Output("model"), io.Conditioning.Output("conditioning")],
+        )
+
+    @classmethod
+    def execute(
+        cls, model: Any, conditioning: Any, latent: dict[str, Any], prefix_frames: int,
+        masked_hold: bool, seed: int, tail_noise: float = 0.0,
+        root_anchor: dict[str, Any] | None = None, frames_from_root: int = 0,
+    ) -> io.NodeOutput:
+        if root_anchor is not None:
+            conditioning = add_h3_shot_anchor(
+                conditioning, latent, root_anchor, prefix_frames - frames_from_root,
+            )
+        model = patch_h3_context_tail_noise(
+            model, latent, prefix_frames, masked_hold=masked_hold, strength=tail_noise, seed=seed,
+        )
+        return io.NodeOutput(model, conditioning)
 
 
 class EasyMultiTrackProject(io.ComfyNode):
@@ -1458,7 +1657,17 @@ class EasyMultiTrackProject(io.ComfyNode):
         if is_passthrough:
             output_info["_h3_ignore_context_windows"] = True
         task_groups = h3_context_window_groups(output_info)
+        aligned_ranges = (
+            _align_h3_project_context_groups(task_groups, info, geiru_drop=supports_masked_hold)
+            if fps == H3_NATIVE_FPS and not audio_only and not is_passthrough
+            else {}
+        )
         all_entries = [group[0][1] for group in task_groups]
+        supports_native_single_pass = sampling_mode == "single" and fps == H3_NATIVE_FPS and not audio_only
+        tail_noise = 0.02
+        detail_anchor_roots = (
+            _h3_detail_anchor_roots(task_groups, info) if supports_native_single_pass else {}
+        )
         segment_start_number = int(_first_input(kwargs.get("segment_start_number"), 1))
         if segment_start_number < 1:
             raise ValueError("segment_start_number must be at least 1")
@@ -1474,6 +1683,16 @@ class EasyMultiTrackProject(io.ComfyNode):
                 "No H3 task segments are available from segment_start_number."
             )
         output_directory = folder_paths.get_output_directory()
+        detail_root_indices = {detail_anchor_roots[index] for index, _ in selected_entries if index in detail_anchor_roots}
+        for root_index in sorted(detail_root_indices):
+            if root_index < segment_start_index and not has_h3_context_latent(
+                safe_project_name, root_index, resolution="render_anchor", output_directory=output_directory,
+                context_timeline_range=aligned_ranges.get(root_index),
+            ):
+                log_node_info(node_name, f"Segment {root_index + 1} has no compatible anchor. Continuing without it.")
+                detail_anchor_roots = {
+                    index: root for index, root in detail_anchor_roots.items() if root != root_index
+                }
         task_layout = compact_h3_task_segments(output_info)
         checkpoint_layout_matches = validate_h3_window_restart(
             safe_project_name, task_layout, segment_start_index, output_directory,
@@ -1510,6 +1729,17 @@ class EasyMultiTrackProject(io.ComfyNode):
             }
         first_selected_index, first_selected_entry = selected_entries[0]
         first_selected_continuity = _h3_continuity_mode(first_selected_entry)
+        first_selected_content = (
+            first_selected_entry.get("task", {}).get("content", {})
+            if isinstance(first_selected_entry.get("task"), dict)
+            else {}
+        )
+        first_selected_overlap = (
+            h3_context_overlap_frames(first_selected_content)
+            if first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES
+            else H3_CONTEXT_SOURCE_FRAMES
+        )
+        resume_render_context_frames = 0
         if (
             first_selected_index > 0
             and first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES
@@ -1529,6 +1759,42 @@ class EasyMultiTrackProject(io.ComfyNode):
                     "has no active context latent. Generate or restore the "
                     "previous segment first."
                 )
+            if previous_index in aligned_ranges and not has_h3_context_latent(
+                safe_project_name, previous_index, resolution="high", output_directory=output_directory,
+                context_timeline_range=aligned_ranges[previous_index],
+            ):
+                raise ValueError(
+                    f"Segment {previous_index + 1}'s saved context does not match the aligned timeline. "
+                    "Regenerate that segment before continuing."
+                )
+            if first_selected_overlap > H3_CONTEXT_SOURCE_FRAMES:
+                available_context_frames = h3_context_latent_frame_count(
+                    safe_project_name,
+                    previous_index,
+                    resolution="high",
+                    output_directory=folder_paths.get_output_directory(),
+                )
+                if (
+                    available_context_frames is not None
+                    and available_context_frames < first_selected_overlap
+                ):
+                    if supports_native_single_pass and h3_render_context_source(
+                        safe_project_name, previous_index, first_selected_overlap,
+                        output_directory=output_directory, context_timeline_range=aligned_ranges.get(previous_index),
+                    ) is not None:
+                        resume_render_context_frames = first_selected_overlap
+                        log_node_info(
+                            node_name, f"Restoring {first_selected_overlap}-frame context from segment "
+                            f"{previous_index + 1}'s saved render latent.",
+                        )
+                    else:
+                        raise ValueError(
+                            f"Cannot start segment {first_selected_index + 1} with "
+                            f"{first_selected_overlap}-frame overlap: segment "
+                            f"{previous_index + 1} only saved {available_context_frames} "
+                            "context frames. Regenerate the previous segment or lower "
+                            "context_overlap_frames."
+                        )
             previous_is_passthrough = (
                 h3_active_segment_is_passthrough(
                     safe_project_name,
@@ -1559,13 +1825,14 @@ class EasyMultiTrackProject(io.ComfyNode):
                 folder_paths.get_output_directory(),
                 geiru_drop=first_selected_index in geiru_segments,
                 geiru_context_frames=(
-                    H3_CONTEXT_SOURCE_FRAMES if first_selected_index in geiru_segments else 0
+                    first_selected_overlap if first_selected_index in geiru_segments else 0
                 ),
                 require_full_span=(
                     first_selected_index in window_lengths
                     or (first_selected_index > 0 and first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES)
                 ),
                 window_settings=task_layout[first_selected_index].get("window_settings"),
+                **({"context_timeline_range": aligned_ranges[first_selected_index]} if first_selected_index in aligned_ranges else {}),
             ):
                 resume_task_index = first_selected_index
                 log_node_info(
@@ -1728,12 +1995,14 @@ class EasyMultiTrackProject(io.ComfyNode):
 
         previous_hires_context_latent: Any | None = None
         previous_low_context_latent: Any | None = None
+        previous_joint_audio_source: str | None = None
         previous_artifact: Any | None = None
+        detail_anchors: dict[int, Any] = {}
         last_project_output: Any | None = None
         report_step(35)
 
         def prepare_task(
-            task_index: int, entry: dict[str, Any], *, window_member: bool = False,
+            task_index: int, entry: dict[str, Any], *, window_member: bool = False, aligned_timing: bool = False,
         ) -> tuple[Any, Any, Any, str, bool, list[str]]:
             task_type = h3_task_type(entry, info)
             generation_mode = h3_generation_mode(task_type)
@@ -1761,6 +2030,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     task_duration_frames=task_duration_frames, fps=fps,
                     generation_mode="passthrough" if task_is_passthrough else generation_mode,
                     **({"window_member": True} if window_member else {}),
+                    **({"aligned_timing": True} if aligned_timing else {}),
                     **({"refmod_context": refmod_context} if refmod_context is not None else {}),
                     **(
                         {"previous": previous_artifact}
@@ -1792,6 +2062,8 @@ class EasyMultiTrackProject(io.ComfyNode):
                     task_tracks_info["_refmod_context"] = refmod_context
                 if window_member:
                     task_tracks_info["_h3_window_member"] = True
+                if aligned_timing:
+                    task_tracks_info["_h3_aligned_task_range"] = (task_start_frame, task_end_frame)
                 if task_is_passthrough:
                     task_tracks_info["_h3_timeline_video"] = True
                 task_output = graph.node(
@@ -1914,7 +2186,7 @@ class EasyMultiTrackProject(io.ComfyNode):
             fit_locked_video_timing = preserve_source_timing and locked_video_track is not None and not has_windows
             report_segment_step(0.04)
             task_output, task_tracks_info, task_locked_audio, generation_mode, task_is_passthrough, refmod_names = prepare_task(
-                source_index, entry, window_member=has_windows,
+                source_index, entry, window_member=has_windows, aligned_timing=task_index in aligned_ranges,
             )
             base_task_length = task_duration_frames if preserve_source_timing else task_output.out(3)
             if has_windows and has_task_locked_audio:
@@ -1981,6 +2253,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 previous_artifact = last_project_output = artifact.out(0)
                 previous_hires_context_latent = runtime_context_latent
                 previous_low_context_latent = runtime_context_latent
+                previous_joint_audio_source = None
                 segment_nodes.update({
                     node_id: task_index
                     for node_id in graph.nodes.keys() - previous_graph_nodes
@@ -1991,6 +2264,11 @@ class EasyMultiTrackProject(io.ComfyNode):
             geiru_drop = task_index in geiru_segments
             uses_context = continuity_mode in H3_CONTEXT_CONTINUITY_MODES
             uses_swap = continuity_mode in {"context_drift", "context_swap"}
+            entry_content = (
+                entry.get("task", {}).get("content", {})
+                if isinstance(entry.get("task"), dict)
+                else {}
+            )
             aligned_task_length: Any = (
                 minimax_frame_count(base_task_length, round_up=True)
                 if preserve_source_timing
@@ -2001,14 +2279,81 @@ class EasyMultiTrackProject(io.ComfyNode):
                 uses_context
                 and (previous_hires_context_latent is not None or task_index > 0)
             )
-            context_source_frames = H3_CONTEXT_SOURCE_FRAMES
-            if will_have_context_continuity:
-                task_length = graph.node(
-                    "ComfyMathExpression",
-                    id=f"context_length_{task_index}",
-                    expression=f"a + {H3_CONTEXT_GENERATION_FRAMES}",
-                    **{"values.a": task_length},
-                ).out(1)
+            context_source_frames = (
+                h3_context_overlap_frames(entry_content)
+                if uses_context
+                else H3_CONTEXT_SOURCE_FRAMES
+            )
+            next_context_source_frames = H3_CONTEXT_SOURCE_FRAMES
+            if task_index + 1 < len(all_entries):
+                next_entry = all_entries[task_index + 1]
+                if not is_passthrough and not h3_task_is_passthrough(next_entry):
+                    next_mode = _h3_continuity_mode(next_entry)
+                    if next_mode in H3_CONTEXT_CONTINUITY_MODES:
+                        next_content = (
+                            next_entry.get("task", {}).get("content", {})
+                            if isinstance(next_entry.get("task"), dict)
+                            else {}
+                        )
+                        next_context_source_frames = h3_context_overlap_frames(next_content)
+            save_context_frames = max(H3_CONTEXT_SOURCE_FRAMES, next_context_source_frames)
+            joint_requested = any(
+                h3_joint_decode_enabled(
+                    member.get("task", {}).get("content", {})
+                    if isinstance(member.get("task"), dict)
+                    else None
+                )
+                for _, member in group
+            )
+            joint_fallback = None
+            if audio_only:
+                joint_fallback = "audio-only generation"
+            elif fit_locked_video_timing:
+                joint_fallback = "locked video timing"
+            elif first_pass_only and has_second_pass:
+                joint_fallback = "first-pass checkpoint"
+            segment_joint_decode = joint_requested and joint_fallback is None
+            if joint_requested and joint_fallback:
+                log_node_info(node_name, f"Segment {task_index + 1} uses standard delivery for {joint_fallback}.")
+            audio_source = "locked" if has_task_locked_audio else "generated"
+            joint_prefix_hold = (
+                segment_joint_decode and supports_masked_hold and fps == H3_NATIVE_FPS
+                and not has_windows and continuity_mode == "context" and task_index > 0
+                and all_entries[task_index - 1]["end_frame"] == task_start_frame
+                and (
+                    has_h3_context_latent(
+                        safe_project_name, task_index - 1, output_directory=output_directory,
+                        context_timeline_range=aligned_ranges.get(task_index - 1),
+                        joint_prefix_audio_source=audio_source,
+                    )
+                    if previous_hires_context_latent is None else previous_joint_audio_source == audio_source
+                )
+            )
+            use_aligned_timeline = task_index in aligned_ranges
+            if use_aligned_timeline:
+                base_task_length = task_duration_frames
+            planned_valid_frames = (
+                task_duration_frames
+                if preserve_source_timing or use_aligned_timeline
+                else minimax_frame_count(task_duration_frames)
+            )
+            project_fps = Fraction(str(fps)).limit_denominator(100_000)
+            span_plan = plan_context_span(
+                planned_valid_frames,
+                continuity_mode=continuity_mode if will_have_context_continuity else "shot",
+                requested_overlap_frames=context_source_frames if will_have_context_continuity else None,
+                geiru_drop=geiru_drop,
+                preserve_source_timing=preserve_source_timing,
+                locked_audio_only=has_task_locked_audio and locked_video_track is None,
+                hold_full_video_prefix=joint_prefix_hold,
+                has_windows=has_windows,
+                audio_only=audio_only,
+                fps_num=project_fps.numerator,
+                fps_den=project_fps.denominator,
+            )
+            if not will_have_context_continuity and not audio_only and span_plan.exceeds_single_window_limit:
+                raise ValueError(f"Segment {task_index + 1} needs {span_plan.sampled_frames} frames. Shorten it or use Context Window.")
+            actual_overlap: Any = 0
             report_segment_step(0.10)
             if (
                 uses_context
@@ -2022,6 +2367,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     project_name=safe_project_name,
                     segment_index=task_index - 1,
                     resolution="high",
+                    **({"render_context_frames": resume_render_context_frames} if resume_render_context_frames else {}),
                 )
                 previous_hires_context_latent = loaded_hires_context.out(0)
                 if has_second_pass or is_selflift:
@@ -2049,6 +2395,16 @@ class EasyMultiTrackProject(io.ComfyNode):
             )
             prompt = task_output.out(1)
             if has_context_continuity:
+                context_span = graph.node(
+                    "easy h3ContextSampleSpan", id=f"context_length_{task_index}",
+                    valid_frames=base_task_length, requested_overlap=context_source_frames,
+                    context_latent=first_pass_context_latent, continuity_mode=continuity_mode,
+                    preserve_source_timing=preserve_source_timing, has_windows=has_windows,
+                    audio_only=audio_only, geiru_drop=geiru_drop,
+                    **({"hires_context_latent": previous_hires_context_latent} if run_second_pass and has_second_pass else {}),
+                )
+                task_length = context_span.out(0)
+                actual_overlap = context_span.out(1)
                 prompt = graph.node(
                     "easy h3ContextPrompt",
                     id=f"context_prompt_{task_index}",
@@ -2063,7 +2419,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 root_length, minimax_frame_count(root_duration, round_up=True)
                 if has_windows and locked_video_track is not None else aligned_task_length
                 if fit_locked_video_timing else None,
-                cache_by_length=geiru_drop or has_windows, prompt=prompt,
+                cache_by_length=geiru_drop or has_windows or use_aligned_timeline, prompt=prompt,
             )
             first_window_conditions: list[tuple[Any, int, int]] = []
             second_window_conditions: list[tuple[Any, int, int]] = []
@@ -2106,13 +2462,12 @@ class EasyMultiTrackProject(io.ComfyNode):
                     audio=task_locked_audio,
                     remix_strength=1.0,
                     short_audio_mode="silence",
-                    prepend_frames=(
-                        context_source_frames if has_context_continuity else 0
-                    ),
+                    prepend_frames=actual_overlap,
                     frame_rate=fps,
                 ).out(0)
 
             first_pass_sampling_model = model
+            context_detail: dict[str, int | float] = {}
             if has_context_continuity:
                 report_segment_step(0.22)
                 if uses_swap:
@@ -2133,6 +2488,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                     first_pass_context_trim_frames = context_swap.out(2)
                     context_trim_frames = first_pass_context_trim_frames
                 else:
+                    masked_hold = supports_masked_hold and not preserve_source_timing and task_index != resume_task_index
                     motion_context = graph.node(
                         "easy MiniMaxH3MotionContextHard",
                         id=f"hard_motion_context_{task_index}",
@@ -2144,19 +2500,40 @@ class EasyMultiTrackProject(io.ComfyNode):
                         video_transition_steps=4,
                         audio_transition_steps=4,
                         video_anchor_only=not audio_only,
-                        **(
-                            {"masked_hold": True}
-                            if supports_masked_hold
-                            and not preserve_source_timing
-                            and task_index != resume_task_index
-                            else {}
-                        ),
+                        **({"masked_hold": True} if masked_hold else {}),
                         **({"geiru_drop": True} if geiru_drop else {}),
+                        **({"hold_full_video_prefix": True} if joint_prefix_hold and not masked_hold else {}),
                     )
                     positive = motion_context.out(0)
                     first_pass_context_trim_frames = motion_context.out(1)
                     context_trim_frames = first_pass_context_trim_frames
                     initial_latent = motion_context.out(2)
+                    anchor_root = detail_anchor_roots.get(task_index)
+                    if (
+                        supports_native_single_pass and segment_joint_decode and not has_windows
+                        and continuity_mode == "context"
+                    ):
+                        detail_inputs: dict[str, Any] = {}
+                        if anchor_root is not None:
+                            if anchor_root not in detail_anchors:
+                                detail_anchors[anchor_root] = graph.node(
+                                    "easy h3ProjectContextLatentLoad", id=f"load_detail_anchor_{anchor_root}",
+                                    project_name=safe_project_name, segment_index=anchor_root, resolution="render_anchor",
+                                ).out(0)
+                            detail_inputs.update(
+                                root_anchor=detail_anchors[anchor_root],
+                                frames_from_root=task_start_frame - all_entries[anchor_root]["start_frame"],
+                            )
+                            context_detail["first_segment_index"] = anchor_root
+                        context_detail["tail_noise"] = tail_noise
+                        detail = graph.node(
+                            "easy h3ContextDetail", id=f"context_detail_{task_index}",
+                            model=model, conditioning=positive, latent=initial_latent,
+                            prefix_frames=first_pass_context_trim_frames, masked_hold=masked_hold or joint_prefix_hold,
+                            seed=(first_pass_seed + task_index) & 0xFFFFFFFFFFFFFFFF, tail_noise=tail_noise,
+                            **detail_inputs,
+                        )
+                        first_pass_sampling_model, positive = detail.out(0), detail.out(1)
             else:
                 report_segment_step(0.22)
 
@@ -2375,8 +2752,8 @@ class EasyMultiTrackProject(io.ComfyNode):
                         current_hires_latent=upscaled_latent,
                         previous_hires_latent=previous_hires_context_latent,
                         context_length=str(context_source_frames),
-                        video_transition_steps=4,
-                        video_anchor_only=not audio_only,
+                        video_transition_steps=0 if joint_prefix_hold else 4,
+                        video_anchor_only=not audio_only and not joint_prefix_hold,
                         vae=vae,
                     )
                     upscaled_latent = hires_continuity.out(0)
@@ -2458,6 +2835,11 @@ class EasyMultiTrackProject(io.ComfyNode):
             else:
                 report_segment_step(0.71)
 
+            if task_index in detail_root_indices:
+                detail_anchors[task_index] = graph.node(
+                    "easy h3FirstVideoToken", id=f"detail_anchor_{task_index}", latent=final_latent,
+                ).out(0)
+
             low_stage_context_latent = (
                 selflift_low_latent
                 if is_selflift and selflift_low_latent is not None
@@ -2467,6 +2849,11 @@ class EasyMultiTrackProject(io.ComfyNode):
             )
             hires_context_reencoded = False
             low_context_reencoded = False
+            use_direct_context_extract = (
+                span_plan.direct_latent_context_extractable
+                and (segment_joint_decode or use_aligned_timeline or has_task_locked_audio)
+            )
+            joint_preview_decoder: Any | None = None
             if audio_only:
                 output_audio = graph.node(
                     "VAEDecodeAudio",
@@ -2511,6 +2898,155 @@ class EasyMultiTrackProject(io.ComfyNode):
                 saved_media_inputs = {
                     "audio": saved_audio,
                 }
+            elif segment_joint_decode:
+                report_segment_step(0.76)
+                proxy_inputs: dict[str, Any] = {
+                    "latent": final_latent,
+                    "vae": vae,
+                    "audio_vae": audio_vae,
+                    "trim_frames": (
+                        context_trim_frames if context_trim_frames is not None else 0
+                    ),
+                    "output_frames": base_task_length,
+                    "fps": fps,
+                    "pad_audio": has_windows or not has_task_locked_audio,
+                    "fit_video_duration": fit_locked_video_timing,
+                    "native_audio_timing": has_windows,
+                    "has_locked_audio": has_task_locked_audio,
+                }
+                if uses_linked_prepare or preview_vae is not None:
+                    proxy_inputs["preview_vae"] = preview_vae
+                if has_task_locked_audio:
+                    proxy_inputs["locked_audio"] = task_locked_audio
+                proxy_decode = graph.node(
+                    "easy h3JointProxyDecode",
+                    id=f"joint_proxy_decode_{task_index}",
+                    **proxy_inputs,
+                )
+                output_images = proxy_decode.out(0)
+                saved_audio = proxy_decode.out(1)
+                joint_preview_decoder = proxy_decode.out(2)
+                report_segment_step(0.84)
+
+                project_hires_context_latent = final_latent
+                project_low_context_latent = low_stage_context_latent
+                low_delivered_images: Any | None = None
+                if not use_direct_context_extract and (
+                    context_trim_frames is not None or preserve_source_timing or use_aligned_timeline
+                ):
+                    # Rebuild context at the exact delivery cut using the official VAE.
+                    official_images = graph.node(
+                        "VAEDecode",
+                        id=f"joint_context_video_decode_{task_index}",
+                        samples=final_latent,
+                        vae=vae,
+                    ).out(0)
+                    official_audio = graph.node(
+                        "VAEDecodeAudio",
+                        id=f"joint_context_audio_decode_{task_index}",
+                        samples=final_latent,
+                        vae=audio_vae,
+                    ).out(0)
+                    official_trimmed = graph.node(
+                        "easy h3ContextMediaTrim",
+                        id=f"joint_context_trim_{task_index}",
+                        images=official_images,
+                        audio=official_audio,
+                        trim_frames=(
+                            context_trim_frames if context_trim_frames is not None else 0
+                        ),
+                        output_frames=base_task_length,
+                        pad_audio=has_windows or not has_task_locked_audio,
+                        **(
+                            {"fit_video_duration": True}
+                            if fit_locked_video_timing
+                            else {}
+                        ),
+                        fps=fps,
+                        **({"native_audio_timing": True} if has_windows else {}),
+                    )
+                    project_hires_context_latent = _h3_encode_context_media(
+                        graph,
+                        official_trimmed.out(0),
+                        saved_audio if has_windows else official_trimmed.out(1),
+                        vae,
+                        audio_vae,
+                        f"hires_context_{task_index}",
+                        context_frames=save_context_frames,
+                    )
+                    hires_context_reencoded = True
+                    if (has_second_pass and run_second_pass) or (
+                        is_selflift and selflift_low_latent is not None
+                    ):
+                        low_context_images = graph.node(
+                            "VAEDecode",
+                            id=f"low_context_video_decode_{task_index}",
+                            samples=low_stage_context_latent,
+                            vae=vae,
+                        )
+                        low_context_audio = graph.node(
+                            "VAEDecodeAudio",
+                            id=f"low_context_audio_decode_{task_index}",
+                            samples=low_stage_context_latent,
+                            vae=audio_vae,
+                        )
+                        low_context_media = graph.node(
+                            "easy h3ContextMediaTrim",
+                            id=f"low_context_trim_{task_index}",
+                            images=low_context_images.out(0),
+                            audio=low_context_audio.out(0),
+                            trim_frames=(
+                                first_pass_context_trim_frames
+                                if first_pass_context_trim_frames is not None
+                                else 0
+                            ),
+                            output_frames=base_task_length,
+                            **(
+                                {"fit_video_duration": True}
+                                if fit_locked_video_timing
+                                else {}
+                            ),
+                            fps=fps,
+                            **({"native_audio_timing": True} if has_windows else {}),
+                        )
+                        low_delivered_images = low_context_media.out(0)
+                        project_low_context_latent = _h3_encode_context_media(
+                            graph,
+                            low_context_media.out(0),
+                            low_context_media.out(1),
+                            vae,
+                            audio_vae,
+                            f"low_context_{task_index}",
+                            context_frames=save_context_frames,
+                        )
+                        low_context_reencoded = True
+                    else:
+                        project_low_context_latent = project_hires_context_latent
+                        low_context_reencoded = hires_context_reencoded
+                report_segment_step(0.89)
+                saved_video = graph.node(
+                    "easy saveVideo",
+                    id=f"save_video_{task_index}",
+                    input_mode="images+audio",
+                    **{
+                        "input_mode.images": output_images,
+                        "input_mode.audio": saved_audio,
+                        "input_mode.fps": fps,
+                        "output_mode": "hide&save",
+                    },
+                    filename_prefix=(
+                        f"easy_media/projects/{safe_project_name}/"
+                        f".staging_video_{task_index}"
+                    ),
+                )
+                saved_video_end = graph.node(
+                    "easy h3SegmentSaveEnd",
+                    id=f"save_end_{task_index}",
+                    video_path=saved_video.out(1),
+                    project_name=safe_project_name,
+                    segment_index=task_index,
+                )
+                saved_media_inputs = {"video_path": saved_video_end.out(0)}
             else:
                 report_segment_step(0.76)
                 decoded_images = graph.node(
@@ -2528,7 +3064,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 )
                 output_images = decoded_images.out(0)
                 output_audio = decoded_audio.out(0)
-                if context_trim_frames is not None or preserve_source_timing:
+                if context_trim_frames is not None or preserve_source_timing or use_aligned_timeline:
                     report_segment_step(0.84)
                     trimmed = graph.node(
                         "easy h3ContextMediaTrim",
@@ -2575,7 +3111,9 @@ class EasyMultiTrackProject(io.ComfyNode):
                 project_hires_context_latent = final_latent
                 project_low_context_latent = low_stage_context_latent
                 low_delivered_images: Any | None = None
-                if context_trim_frames is not None or preserve_source_timing:
+                if not use_direct_context_extract and (
+                    context_trim_frames is not None or preserve_source_timing or use_aligned_timeline
+                ):
                     # Rebuild continuity from the delivered span after removing
                     # the optional context head and temporal-grid tail.
                     project_hires_context_latent = _h3_encode_context_media(
@@ -2585,6 +3123,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                         vae,
                         audio_vae,
                         f"hires_context_{task_index}",
+                        context_frames=save_context_frames,
                     )
                     hires_context_reencoded = True
                     if (has_second_pass and run_second_pass) or (
@@ -2629,6 +3168,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                             vae,
                             audio_vae,
                             f"low_context_{task_index}",
+                            context_frames=save_context_frames,
                         )
                         low_context_reencoded = True
                     else:
@@ -2663,22 +3203,29 @@ class EasyMultiTrackProject(io.ComfyNode):
 
             saved_hires_context_latent = project_hires_context_latent
             saved_low_context_latent = project_low_context_latent
-            geiru_inputs: dict[str, Any] = {}
-            if geiru_drop and context_trim_frames is not None:
-                join_frame = graph.node(
+            hires_valid_end: Any = span_plan.valid_frame_end_exclusive
+            if context_trim_frames is not None and (use_direct_context_extract or geiru_drop):
+                hires_valid_end = graph.node(
                     "ComfyMathExpression",
-                    id=f"geiru_join_frame_{task_index}",
+                    id=f"{'context_valid_end' if use_direct_context_extract else 'geiru_join_frame'}_{task_index}",
                     expression="a + b",
                     **{"values.a": base_task_length, "values.b": context_trim_frames},
                 ).out(1)
+            geiru_inputs: dict[str, Any] = {}
+            if geiru_drop and context_trim_frames is not None:
                 # Both resolutions inherit the audio that was actually delivered.
-                geiru_inputs = {"geiru_source": final_latent, "geiru_join_frame": join_frame}
+                geiru_inputs = {"geiru_source": final_latent, "geiru_join_frame": hires_valid_end}
             hires_trim_inputs: dict[str, Any] = {
                 "latent": saved_hires_context_latent,
-                "context_length": str(context_source_frames),
+                "context_length": str(save_context_frames),
                 **geiru_inputs,
             }
-            if not audio_only and not hires_context_reencoded:
+            if use_direct_context_extract:
+                hires_trim_inputs.update({
+                    "direct_extract": True,
+                    "valid_end_frames": hires_valid_end,
+                })
+            elif not audio_only and not hires_context_reencoded and not segment_joint_decode:
                 hires_trim_inputs.update({"anchor_images": output_images, "vae": vae})
             runtime_hires_context_latent = graph.node(
                 "easy h3MotionContextLatentTrim",
@@ -2688,10 +3235,26 @@ class EasyMultiTrackProject(io.ComfyNode):
             if has_second_pass or is_selflift:
                 low_trim_inputs: dict[str, Any] = {
                     "latent": saved_low_context_latent,
-                    "context_length": str(context_source_frames),
+                    "context_length": str(save_context_frames),
                     **geiru_inputs,
                 }
-                if not audio_only and not low_context_reencoded:
+                if use_direct_context_extract:
+                    low_valid_end = hires_valid_end
+                    if (
+                        first_pass_context_trim_frames is not None
+                        and first_pass_context_trim_frames != context_trim_frames
+                    ):
+                        low_valid_end = graph.node(
+                            "ComfyMathExpression",
+                            id=f"low_context_valid_end_{task_index}",
+                            expression="a + b",
+                            **{"values.a": base_task_length, "values.b": first_pass_context_trim_frames},
+                        ).out(1)
+                    low_trim_inputs.update({
+                        "direct_extract": True,
+                        "valid_end_frames": low_valid_end,
+                    })
+                elif not audio_only and not low_context_reencoded and not segment_joint_decode:
                     low_anchor_images = low_delivered_images
                     if low_anchor_images is None:
                         if (has_second_pass and run_second_pass) or (
@@ -2723,7 +3286,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 else "single"
             )
             # A pass-two resume needs the full sampled span, while continuity
-            # uses the re-encoded delivered span (also saved as low context).
+            # uses the tail ending at the delivered boundary.
             artifact_inputs: dict[str, Any] = {
                 "project_name": safe_project_name,
                 "project_save": project_save,
@@ -2739,9 +3302,44 @@ class EasyMultiTrackProject(io.ComfyNode):
                 "seed": first_pass_seed,
                 "sampling_pass": completed_sampling_pass,
             }
+            if save_context_frames != H3_CONTEXT_SOURCE_FRAMES:
+                artifact_inputs["context_length"] = str(save_context_frames)
+            timing_metadata = (
+                {"context_timeline_range": aligned_ranges[task_index]} if use_aligned_timeline else {}
+            )
+            if timing_metadata:
+                artifact_inputs["joint_metadata"] = json.dumps(timing_metadata)
+            if segment_joint_decode:
+                joint_meta = {
+                    **timing_metadata,
+                    **span_plan.to_metadata(
+                        timeline_start_frame=task_start_frame,
+                        fps_num=project_fps.numerator,
+                        fps_den=project_fps.denominator,
+                    ),
+                    "schema_version": 2,
+                    "joint_decode": True,
+                    "audio_source": audio_source,
+                    "sampling_mode": sampling_mode,
+                    "has_windows": has_windows,
+                }
+                if context_detail:
+                    joint_meta["context_detail"] = context_detail
+                if joint_prefix_hold:
+                    joint_meta["hold_full_video_prefix"] = True
+                artifact_inputs.update({
+                    "render_latent": final_latent,
+                    "render_trim_frames": context_trim_frames if context_trim_frames is not None else 0,
+                    "render_valid_frames": base_task_length,
+                    "joint_metadata": json.dumps(joint_meta, ensure_ascii=False),
+                    "vae": vae,
+                    "audio_vae": audio_vae,
+                })
+                if joint_preview_decoder is not None:
+                    artifact_inputs["preview_decoder"] = joint_preview_decoder
             if geiru_drop:
                 artifact_inputs["geiru_drop"] = True
-                artifact_inputs["geiru_context_frames"] = context_source_frames
+                artifact_inputs["geiru_context_frames"] = actual_overlap
             if has_second_pass or is_selflift:
                 artifact_inputs["context_latent_low"] = runtime_low_context_latent
             if previous_artifact is not None:
@@ -2756,6 +3354,7 @@ class EasyMultiTrackProject(io.ComfyNode):
             last_project_output = artifact.out(0)
             previous_hires_context_latent = runtime_hires_context_latent
             previous_low_context_latent = runtime_low_context_latent
+            previous_joint_audio_source = audio_source if segment_joint_decode and use_direct_context_extract else None
             segment_nodes.update({
                 node_id: task_index
                 for node_id in graph.nodes.keys() - previous_graph_nodes
@@ -2788,8 +3387,17 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
             inputs=[
                 io.String.Input("project_name", force_input=True),
                 TYPE_PROJECT_DATA.Input("project_data"),
+                TYPE_FAST_MODEL_LOADER.Input(
+                    "model_loader",
+                    optional=True,
+                    lazy=True,
+                    tooltip=(
+                        "Optional model loader providing official Video/Audio VAEs "
+                        "when the project contains uncached joint-decode segments."
+                    ),
+                ),
             ],
-            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
+            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo, io.Hidden.prompt],
             outputs=[
                 io.Video.Output("VIDEO"),
                 io.String.Output("FILENAME_PREFIX"),
@@ -2798,7 +3406,11 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, project_name: str, project_data: Any) -> io.NodeOutput:
+    def _parse_combine_project_data(
+        cls,
+        project_name: str,
+        project_data: Any,
+    ) -> tuple[str, dict[str, Any], bool]:
         data = project_data
         if isinstance(data, str):
             try:
@@ -2811,6 +3423,80 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         safe_name = safe_h3_project_name(project_name)
         if safe_h3_project_name(data.get("project_name")) != safe_name:
             data = {"project_name": safe_name, "clips": []}
+        return safe_name, data, auto_combine
+
+    @classmethod
+    def _upstream_loader_signature(cls) -> str:
+        hidden = getattr(cls, "hidden", None)
+        if hidden is None:
+            return ""
+        prompt = _first_input(getattr(hidden, "prompt", None))
+        unique_id = _first_input(getattr(hidden, "unique_id", None))
+        return compute_upstream_loader_signature(prompt, unique_id, verify_vae_file=h3_vae_file_identity)
+
+    @classmethod
+    def fingerprint_inputs(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> str | float:
+        del model_loader
+        if project_name is None or project_data is None:
+            # ComfyUI does not resolve linked inputs during fingerprinting.
+            return float("NaN")
+        try:
+            safe_name, data, _ = cls._parse_combine_project_data(project_name, project_data)
+        except (TypeError, ValueError):
+            return str(project_name)
+        upstream_sig = cls._upstream_loader_signature()
+        return h3_project_combine_fingerprint(
+            safe_name,
+            data,
+            upstream_loader_signature=upstream_sig,
+        )
+
+    @classmethod
+    def check_lazy_status(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> list[str]:
+        if model_loader is not None:
+            return []
+        try:
+            safe_name, data, auto_combine = cls._parse_combine_project_data(
+                project_name, project_data
+            )
+        except (TypeError, ValueError):
+            return []
+        if not auto_combine:
+            return []
+        hidden = getattr(cls, "hidden", None)
+        # ComfyUI's make_input_strong_link raises NodeInputError if an input
+        # requested by check_lazy_status is not actually connected in prompt.
+        if _hidden_project_input_link(hidden, "model_loader") is None:
+            return []
+        upstream_sig = cls._upstream_loader_signature()
+        if h3_project_combine_needs_model_loader(
+            safe_name,
+            data,
+            upstream_loader_signature=upstream_sig,
+        ):
+            return ["model_loader"]
+        return []
+
+    @classmethod
+    def execute(
+        cls,
+        project_name: str,
+        project_data: Any,
+        model_loader: Any | None = None,
+    ) -> io.NodeOutput:
+        safe_name, data, auto_combine = cls._parse_combine_project_data(
+            project_name, project_data
+        )
         hidden = getattr(cls, "hidden", None)
         send_project_event(
             hidden,
@@ -2821,7 +3507,33 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         if not auto_combine:
             blocker = ExecutionBlocker(None)
             return io.NodeOutput(blocker, blocker)
-        composed_path = compose_h3_project_video(safe_name, data)
+        send_progress = project_event_sender(hidden)
+        last_progress: tuple[str, int | None] | None = None
+
+        def report(stage: str, fraction: float | None) -> None:
+            nonlocal last_progress
+            percent = round(fraction * 100) if fraction is not None else None
+            if last_progress == (stage, percent):
+                return
+            last_progress = (stage, percent)
+            send_progress(
+                "easy-media.project.combine-progress",
+                node_id=str(getattr(hidden, "unique_id", "")), project_name=safe_name,
+                stage=stage, percent=percent,
+            )
+
+        report("preparing", None)
+        try:
+            upstream_sig = cls._upstream_loader_signature()
+            composed_path = compose_h3_project_video(
+                safe_name,
+                data,
+                model_loader=model_loader,
+                upstream_loader_signature=upstream_sig,
+                on_progress=report,
+            )
+        finally:
+            report("finished", None)
         return io.NodeOutput(
             InputImpl.VideoFromFile(str(composed_path)),
             h3_project_filename_prefix(safe_name),

@@ -455,6 +455,12 @@
       }
     }
   },
+  "easy taeLoader": {
+    "display_name": "TAE 加载器",
+    "description": "从 models/vae_approx 加载预览解码器，连接到模型加载器打包的预览 VAE。",
+    "inputs": { "vae_name": { "name": "TAE 模型" } },
+    "outputs": { "0": { "name": "预览 VAE" } }
+  },
   "easy modelLoaderPack": {
     "display_name": "模型加载器打包",
     "description": "将模型组件组合为兼容 FastUse 节点的 FAST_MODEL_LOADER。",
@@ -462,7 +468,8 @@
       "model": { "name": "模型" },
       "clip": { "name": "CLIP" },
       "vae": { "name": "VAE" },
-      "audio_vae": { "name": "音频 VAE" }
+      "audio_vae": { "name": "音频 VAE" },
+      "preview_vae": { "name": "预览 VAE" }
     },
     "outputs": {
       "0": { "name": "模型加载器" }
@@ -1335,7 +1342,7 @@
       "length": { "name": "视频帧数" },
       "ref_image_size": {
         "name": "参考图像尺寸",
-        "tooltip": "参考图像尺寸调整。“match”会将每张参考图像缩放（仅缩小，保持宽高比）至生成图像的像素区域；“max”的短边上限为 2048 像素（仅缩小，不放大），以实现最佳的身份保真度。参考词元会贯穿每个采样步骤，因此“max”的运行速度可能慢几倍。",
+        "tooltip": "匹配生成尺寸（Match）以生成画面像素数为上限，保持宽高比。最大参考尺寸（Max）将短边限制在 2048 像素内，保留更多主体细节。两种模式均仅缩小，宽高再对齐至 32 像素的倍数。参考图 Token 参与每步采样，大图可能显著增加显存占用和耗时。",
         "options": {
           "match": "匹配生成尺寸",
           "max": "最大参考尺寸"
@@ -1368,7 +1375,7 @@
   },
   "easy MiniMaxH3MotionContextHard": {
     "display_name": "简易 MiniMax H3 硬上下文",
-    "description": "保留 Motion Context 0.4 原生视频与音频关键帧，同时只硬锁定最后 5 帧视频；音频保持生成，使锁定语音能够驱动新的口型。",
+    "description": "默认使用 Motion Context 原生引导并硬锁最后 5 帧视频。联合解码硬锁完整视频前缀时，保留音频引导，跳过重复的视频关键帧。",
     "inputs": {
       "conditioning": { "name": "条件" },
       "vae": { "name": "VAE" },
@@ -1385,6 +1392,10 @@
       "geiru_drop": {
         "name": "Geiru 裁尾",
         "tooltip": "配合掩码锁定使用上一片段保存的 Geiru 音频过渡。"
+      },
+      "hold_full_video_prefix": {
+        "name": "硬锁完整视频前缀",
+        "tooltip": "用于可拼接的联合解码片段。完整锁定上一片段继承的视频前缀，跳过重复的视频引导，并保留音频锁定。"
       }
     },
     "outputs": {
@@ -1625,7 +1636,11 @@
         "name": "项目名称",
         "tooltip": "连接多轨项目节点输出的项目名称。"
       },
-      "project_data": { "name": "项目数据" }
+      "project_data": { "name": "项目数据" },
+      "model_loader": {
+        "name": "模型加载器",
+        "tooltip": "可选的模型加载器。仅在项目包含需要正式 VAE 联合解码且未命中有效缓存的片段时按需加载。"
+      }
     },
     "outputs": {
       "0": { "name": "视频" },
@@ -1814,7 +1829,7 @@
       },
       "ref_image_size": {
         "name": "参考图像尺寸",
-        "tooltip": "启用 CodecOPSD 时，参考图短边调整到 1024–2048 像素。官方设置中，match 限制像素总数不超过输出图像，max 限制短边不超过 2048 像素。两种官方设置都仅缩小，不放大。",
+        "tooltip": "匹配生成尺寸（Match）以生成画面像素数为上限，保持宽高比。最大参考尺寸（Max）将短边限制在 2048 像素内，保留更多主体细节。两种模式均仅缩小，宽高再对齐至 32 像素的倍数。参考图 Token 参与每步采样，大图可能显著增加显存占用和耗时。CodecOPSD 启用时接管此设置，短边自动调整至 1024–2048 像素。",
         "options": {
           "match": "匹配生成尺寸",
           "max": "最大参考尺寸"

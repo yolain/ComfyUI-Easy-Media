@@ -2999,6 +2999,11 @@ class MultiTrackTaskOutput(io.ComfyNode):
         task_entries = _multitrack_task_entries(info)
         task_entry_index = min(index, len(task_entries) - 1) if task_entries else -1
         task_entry = task_entries[task_entry_index] if task_entry_index >= 0 else {}
+        aligned_task_range = info.get("_h3_aligned_task_range") if not output_full_timeline else None
+        if aligned_task_range is not None:
+            task_entry = {
+                **task_entry, "start_frame": aligned_task_range[0], "end_frame": aligned_task_range[1],
+            }
         timeline_video = (
             output_full_timeline or info.get("_h3_timeline_video") is True
             or h3_task_is_passthrough(task_entry)
@@ -3024,6 +3029,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
             refmod_uses_track_video,
             info.get("_h3_window_member") is True,
             timeline_video,
+            aligned_task_range,
         )
         can_restore_runtime = (
             isinstance(runtime_cache, dict)
@@ -3085,7 +3091,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                 _multitrack_frame_value(task_entries[task_entry_index + 1].get("start_frame")),
             )
         media_duration_frames = (
-            duration_frames if info.get("_h3_window_member") is True
+            duration_frames if aligned_task_range is not None or info.get("_h3_window_member") is True
             else next_task_start - start_frame if next_task_start is not None else None
         )
         if output_full_timeline:

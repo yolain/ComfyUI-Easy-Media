@@ -1,3 +1,4 @@
+import { uuid } from '@/lib/uuid'
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, Film, Loader2, Maximize2, Minimize2, Pause, Play, RefreshCw, Trash2, Volume2, VolumeX, ZoomOut } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -15,7 +16,7 @@ import { useProjectDemoPlayback } from '@/hooks/use-project-demo-playback'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, translate } from '@/lib/i18n'
 import { addMediaRevision, mediaContentToViewUrl } from '@/lib/media-url'
-import { formatMultiTrackTime } from '@/lib/multitrack-utils'
+import { formatJointTaskLabel, formatMultiTrackTime } from '@/lib/multitrack-utils'
 import { projectDemoMediaUrl, type ProjectDemoClip } from '@/lib/project-demo'
 import { cn } from '@/lib/utils'
 import { CompareVideo } from '@/components/widgets/compareVideoWidget'
@@ -41,6 +42,8 @@ interface ProjectNode {
     _nodes?: Array<{ id?: number | string }>
   }
 }
+
+const COMBINE_PROGRESS_EVENT = 'easy-media.project.combine-progress'
 
 function projectWorkflowId(node: ProjectNode) {
   return node.graph?.rootGraph?.id ?? node.graph?.id
@@ -124,6 +127,38 @@ function pruneExternalPromptConnections(
     )
   }
   return value
+}
+
+function upstreamPromptNodeIds(
+  allOutput: Record<string, { inputs?: Record<string, unknown> }>,
+  startValue: unknown,
+  graphNodeIds: Set<string>,
+): Set<string> {
+  const result = new Set<string>()
+  const pending: unknown[] = [startValue]
+  while (pending.length > 0) {
+    const current = pending.shift()
+    if (
+      Array.isArray(current)
+      && current.length === 2
+      && (typeof current[0] === 'string' || typeof current[0] === 'number')
+      && typeof current[1] === 'number'
+      && graphNodeIds.has(String(current[0]))
+    ) {
+      const originId = String(current[0])
+      if (result.has(originId)) continue
+      result.add(originId)
+      const originInputs = allOutput[originId]?.inputs
+      if (originInputs) pending.push(...Object.values(originInputs))
+      continue
+    }
+    if (Array.isArray(current)) {
+      pending.push(...current)
+    } else if (current && typeof current === 'object') {
+      pending.push(...Object.values(current))
+    }
+  }
+  return result
 }
 
 function downstreamNodeIds(node: ProjectNode): Set<string> {
@@ -221,6 +256,7 @@ function selectProjectVideoFile(clip: ProjectClip, file: ProjectVideoFile): Proj
     source_end_frame: Math.max(sourceStartFrame + 1, Math.min(clip.source_end_frame, sourceFrameCount)),
     source_frame_count: sourceFrameCount,
     continuity_mode: file.continuity_mode ?? clip.continuity_mode,
+    joint_decode: file.joint_decode ?? (file.file_path === clip.file_path && clip.joint_decode === true),
   }
 }
 
@@ -240,6 +276,11 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
   const [isDeleting, setIsDeleting] = useState(false)
   const [deletingFilePath, setDeletingFilePath] = useState<string | null>(null)
   const [isCombining, setIsCombining] = useState(false)
+  const [combineProgress, setCombineProgress] = useState<{
+    projectName: string
+    stage: 'preparing' | 'audio' | 'decoding' | 'merging'
+    percent: number | undefined
+  } | null>(null)
   const [projects, setProjects] = useState<string[]>(['default'])
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null)
   const [previewFilePaths, setPreviewFilePaths] = useState<Record<string, string[]>>({})
@@ -272,6 +313,7 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     : undefined
   const nextUrl = nextClip ? projectClipUrl(nextClip) : null
   const projectName = data.project_name || 'default'
+  const activeProgress = combineProgress?.projectName === projectName ? combineProgress : null
   const playlist = useNodeDemo(node, app.api, projectName)
   const demo = useProjectDemoPlayback(
     data.clips.length === 0 && playlist.clips ? playlist.clips : EMPTY_DEMO,
@@ -305,6 +347,8 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     ? activeSelectedFiles.map(projectVideoFileUrl)
     : []
   const isComparing = compareUrls.length === 2 && compareUrls.every(Boolean)
+  const showQuickPreview = activeSelectedFiles.some((file) => file.joint_decode
+    ?? (file.file_path === active?.clip.file_path && active.clip.joint_decode === true))
 
   function selectClip(clip: ProjectClip) {
     seek(clipStartFrame(data.clips, clip.id))
@@ -601,13 +645,32 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
         void refreshProject(payload.project_name, false)
       }
     }
+    const handleCombineProgress = (event: CustomEvent<unknown>) => {
+      const payload = event.detail
+      if (!matchesProjectWorkflow(node, payload) || (node as ProjectNode).id == null
+        || payload.node_id == null || String(payload.node_id) !== String((node as ProjectNode).id)
+        || typeof payload.project_name !== 'string') return
+      const { stage, percent, project_name: projectName } = payload
+      if (stage === 'finished') {
+        setCombineProgress((current) => current?.projectName === projectName ? null : current)
+      } else if (stage === 'preparing' || stage === 'audio' || stage === 'decoding' || stage === 'merging') {
+        setCombineProgress({
+          projectName, stage,
+          percent: typeof percent === 'number' && Number.isFinite(percent)
+            ? Math.max(0, Math.min(100, percent))
+            : undefined,
+        })
+      }
+    }
     app.api.addEventListener('execution_success', handleSuccess)
     app.api.addCustomEventListener('easy_multitrack_project_refresh', handleProjectEvent)
     app.api.addCustomEventListener('easy-media.project.selected', handleProjectEvent)
+    app.api.addCustomEventListener(COMBINE_PROGRESS_EVENT, handleCombineProgress)
     return () => {
       app.api.removeEventListener('execution_success', handleSuccess)
       app.api.removeCustomEventListener('easy_multitrack_project_refresh', handleProjectEvent)
       app.api.removeCustomEventListener('easy-media.project.selected', handleProjectEvent)
+      app.api.removeCustomEventListener(COMBINE_PROGRESS_EVENT, handleCombineProgress)
     }
   }, [app.api, node, refreshProject])
 
@@ -785,29 +848,65 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
     const projectName = data.project_name || 'default'
     try {
       const queue = await app.api.getQueue()
-      if (queue.Running.length > 0 || queue.Pending.length > 0) {
+      if (queue.Running.length > 0 || queue.Pending.length > 0 || Reflect.get(app, 'processingQueue')) {
         throw new Error(t('projectVideoCombine.queueBusy'))
       }
       setIsCombining(true)
-      const prompt = await app.graphToPrompt()
-      const keepIds = downstreamNodeIds(node as ProjectNode)
-      const allOutput = prompt.output as Record<string, { inputs?: Record<string, unknown> }>
-      const graphNodeIds = promptGraphNodeIds(node as ProjectNode, prompt.workflow, allOutput)
-      const filteredOutput = Object.fromEntries(
-        Object.entries(allOutput).filter(([nodeId]) => keepIds.has(nodeId)).map(([nodeId, apiNode]) => {
-          const prunedInputs = pruneExternalPromptConnections(apiNode.inputs ?? {}, keepIds, graphNodeIds)
-          const inputs = prunedInputs === DROP_PROMPT_INPUT
-            ? {}
-            : prunedInputs as Record<string, unknown>
-          if (nodeId === String((node as ProjectNode).id ?? '')) {
-            inputs.project_name = projectName
-            inputs.project_data = JSON.stringify({ ...data, auto_combine: true })
-          }
-          return [nodeId, { ...apiNode, inputs }]
-        }),
-      )
-      if (Object.keys(filteredOutput).length < 2) throw new Error(t('projectVideoCombine.connectSaveNode'))
-      await app.api.queuePrompt(0, { ...prompt, output: filteredOutput as typeof prompt.output })
+      const combineNodeId = String((node as ProjectNode).id ?? '')
+      const downstreamIds = downstreamNodeIds(node as ProjectNode)
+      const targets = [...downstreamIds].filter((id) => id !== combineNodeId)
+      if (!targets.length) throw new Error(t('projectVideoCombine.connectSaveNode'))
+
+      // The native queue registers the job with the active workflow so executed
+      // events update Save Video. Filter only our partial submission at the API boundary.
+      const workflow = app.extensionManager.workflow.activeWorkflow
+      const original = app.api.queuePrompt
+      let submitted = false
+      const submit: typeof original = async (number, prompt, options) => {
+        const requested = options?.partialExecutionTargets
+        if (requested?.length !== targets.length || requested.some((id, index) => id !== targets[index])) {
+          return original.call(app.api, number, prompt, options)
+        }
+        if (workflow !== app.extensionManager.workflow.activeWorkflow || submitted) {
+          throw new Error(t('projectVideoCombine.queueBusy'))
+        }
+        const allOutput = prompt.output as Record<string, { inputs?: Record<string, unknown> }>
+        const graphNodeIds = promptGraphNodeIds(node as ProjectNode, prompt.workflow, allOutput)
+        const loaderUpstreamIds = upstreamPromptNodeIds(
+          allOutput,
+          allOutput[combineNodeId]?.inputs?.model_loader,
+          graphNodeIds,
+        )
+        const keepIds = new Set([...downstreamIds, ...loaderUpstreamIds])
+        const filteredOutput = Object.fromEntries(
+          Object.entries(allOutput).filter(([nodeId]) => keepIds.has(nodeId)).map(([nodeId, apiNode]) => {
+            const prunedInputs = pruneExternalPromptConnections(apiNode.inputs ?? {}, keepIds, graphNodeIds)
+            const inputs = prunedInputs === DROP_PROMPT_INPUT
+              ? {}
+              : prunedInputs as Record<string, unknown>
+            if (nodeId === combineNodeId) {
+              inputs.project_name = projectName
+              inputs.project_data = JSON.stringify({ ...data, auto_combine: true, manual_request_id: uuid() })
+            }
+            return [nodeId, { ...apiNode, inputs }]
+          }),
+        )
+        const remainingDownstream = [...downstreamIds].filter((nodeId) => nodeId in filteredOutput)
+        if (remainingDownstream.length < 2) throw new Error(t('projectVideoCombine.connectSaveNode'))
+        if (!filteredOutput[combineNodeId]) throw new Error(t('projectVideoCombine.connectSaveNode'))
+        prompt.output = filteredOutput as typeof prompt.output
+        const result = await original.call(app.api, number, prompt, options)
+        submitted = true
+        return result
+      }
+      app.api.queuePrompt = submit
+      try {
+        if (!await app.queuePrompt(0, 1, targets) || !submitted) {
+          throw new Error(t('projectVideoCombine.combineFailed'))
+        }
+      } finally {
+        if (app.api.queuePrompt === submit) app.api.queuePrompt = original
+      }
       app.extensionManager.toast.add({
         severity: 'info',
         summary: t('projectVideoCombine.combineQueued'),
@@ -889,13 +988,33 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                 <Checkbox checked={data.auto_combine} onCheckedChange={(checked) => onChange({ ...data, auto_combine: checked === true })} />
                 {t('projectVideoCombine.autoCombine')}
               </label>
-              <Button type="button" size="sm" className="h-7 gap-1.5 text-xs" disabled={isCombining || deletingFilePath !== null || data.clips.length === 0} onClick={() => void combineProject()}>
-                {isCombining ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
+              <Button type="button" size="sm" className="h-7 gap-1.5 text-xs" disabled={isCombining || activeProgress !== null || deletingFilePath !== null || data.clips.length === 0} onClick={() => void combineProject()}>
+                {isCombining || activeProgress ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
                 {t('projectVideoCombine.combine')}
               </Button>
             </div>
           </div>
 
+          {activeProgress && (
+            <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-xs">
+              <span className="shrink-0">{t(`projectVideoCombine.progress.${activeProgress.stage}`)}</span>
+              <div
+                role="progressbar"
+                aria-label={t(`projectVideoCombine.progress.${activeProgress.stage}`)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={activeProgress.percent}
+                className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted"
+              >
+                {activeProgress.percent === undefined ? (
+                  <div className="h-full w-full animate-pulse rounded-full bg-primary/60" />
+                ) : (
+                  <div className="h-full rounded-full bg-primary" style={{ width: `${activeProgress.percent}%` }} />
+                )}
+              </div>
+              {activeProgress.percent !== undefined && <span className="tabular-nums">{activeProgress.percent}%</span>}
+            </div>
+          )}
           <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-3">
             {isDemo && demoSrc ? (
               <>
@@ -912,7 +1031,6 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                   onEnded={demo.ended}
                   onError={demo.onError}
                 />
-                <span className="pointer-events-none absolute left-3 top-3 rounded bg-background/85 px-2 py-1 text-xs">{t('projectDemo.preview')}</span>
                 {demo.failed && <p role="alert" className="absolute rounded bg-background p-2 text-xs text-destructive">{t('projectDemo.playFailed')}</p>}
               </>
             ) : isComparing ? (
@@ -957,6 +1075,11 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                 />
               ))
             ) : <div className="text-xs text-muted-foreground">{t('projectVideoCombine.emptyPreview')}</div>}
+            {((isDemo && demoSrc) || (activeUrl && showQuickPreview)) && (
+              <span className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-background/85 px-2 py-1 text-xs">
+                {t(isDemo && demoSrc ? 'projectDemo.preview' : 'projectVideoCombine.quickPreview')}
+              </span>
+            )}
           </div>
 
           <div className="grid h-9 shrink-0 grid-cols-[1fr_auto_1fr] items-center border-y border-border px-1 text-[10px]">
@@ -1014,7 +1137,11 @@ export function ProjectVideoCombineWidget({ value, onChange, app, node }: Readon
                       const blockStyle = { width: `${(clipDuration(clip) / Math.max(total, 1)) * 100}%` }
                       const label = (
                         <div className="flex min-w-0 flex-col items-center leading-tight">
-                          <span className="truncate text-[11px] font-medium">{t('projectVideoCombine.clipLabel', { number: clip.index + 1 })}</span>
+                          <span className="truncate text-[11px] font-medium">
+                            {t('projectVideoCombine.clipLabel', {
+                              number: formatJointTaskLabel(clip.index + 1, clip.joint_decode === true, t),
+                            })}
+                          </span>
                           <span className="truncate text-[9px] text-muted-foreground">
                             {t('projectVideoCombine.clipContinuity', {
                               mode: t(clip.continuity_mode === 'shot'
