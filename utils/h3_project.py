@@ -129,6 +129,148 @@ def save_h3_audio(audio: dict[str, Any] | None, path: Path) -> None:
         raise RuntimeError(f"Failed to save H3 audio: {error}") from error
 
 
+def h3_latent_file_sha256(path: Path) -> str:
+    """Compute a streaming SHA-256 digest for a persisted latent safetensors file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def h3_latent_stream_summary(latent: dict[str, Any]) -> dict[str, Any]:
+    """Return JSON-serializable shape and dtype metadata for an H3 AV latent."""
+    samples = latent.get("samples") if isinstance(latent, dict) else None
+    if getattr(samples, "is_nested", False) and hasattr(samples, "unbind"):
+        streams = list(samples.unbind())
+    elif isinstance(samples, (list, tuple)):
+        streams = list(samples)
+    elif isinstance(samples, torch.Tensor):
+        streams = [samples]
+    else:
+        return {"streams": []}
+    return {
+        "streams": [
+            {
+                "shape": [int(dim) for dim in stream.shape],
+                "dtype": str(stream.dtype).removeprefix("torch."),
+            }
+            for stream in streams
+            if isinstance(stream, torch.Tensor)
+        ]
+    }
+
+
+def h3_vae_fingerprint(vae: Any, *, name_hint: str | None = None) -> str:
+    """Return a deterministic, restart-stable fingerprint for a Video or Audio VAE."""
+    if vae is None:
+        return ""
+    model = getattr(vae, "first_stage_model", vae)
+    payload: dict[str, Any] = {
+        "wrapper": type(vae).__name__,
+        "model": type(model).__name__,
+    }
+    if name_hint:
+        payload["name_hint"] = str(name_hint)
+    for attr in (
+        "noncausal",
+        "clip_length",
+        "token_drop",
+        "tokens_chunk_size",
+        "vae_ratio",
+        "vae_ratio_t",
+        "sample_rate",
+        "audio_sample_rate",
+        "output_sample_rate",
+        "hop_length",
+        "samples_per_latent",
+        "latents_per_second",
+    ):
+        value = getattr(model, attr, getattr(vae, attr, None))
+        if isinstance(value, (bool, int, float, str)):
+            payload[attr] = value
+    buffer_sigs: dict[str, str] = {}
+    for buf_name in ("latents_mean", "latents_std"):
+        buf = getattr(model, buf_name, None)
+        if isinstance(buf, torch.Tensor):
+            raw = buf.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes()
+            buffer_sigs[buf_name] = hashlib.sha256(raw).hexdigest()[:16]
+    if buffer_sigs:
+        payload["buffers"] = buffer_sigs
+    if hasattr(model, "state_dict") and callable(model.state_dict):
+        try:
+            params = list(model.named_parameters()) if hasattr(model, "named_parameters") else []
+            if params:
+                first_name, first_param = params[0]
+                last_name, last_param = params[-1]
+                payload["param_summary"] = {
+                    "count": len(params),
+                    "first": [first_name, list(first_param.shape)],
+                    "last": [last_name, list(last_param.shape)],
+                }
+        except Exception:
+            pass
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def h3_render_latent_path(project_dir: Path, generation: dict[str, Any]) -> Path | None:
+    """Return the validated path to a generation's full render_latent, if present."""
+    filename = generation.get("render_latent")
+    if not isinstance(filename, str) or not filename:
+        return None
+    candidate = (project_dir / filename).resolve()
+    try:
+        candidate.relative_to(project_dir.resolve())
+    except ValueError:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def h3_context_latent_frame_count(
+    project_name: Any,
+    segment_index: int,
+    *,
+    resolution: str = "high",
+    output_directory: str | Path | None = None,
+    allow_low_fallback: bool = True,
+) -> int | None:
+    """Return pixel frames stored in the active saved context latent, or None."""
+    from ..modules.motion_context.core import _pixel_frames, _video_from_latent
+
+    safe_name = safe_h3_project_name(project_name)
+    project_dir = (
+        Path(output_directory).resolve() / "easy_media" / "projects" / safe_name
+        if output_directory is not None
+        else h3_project_directory(safe_name)
+    )
+    manifest_path = project_dir / "project.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        segment = manifest["segments"][str(int(segment_index))]
+        generation = str(int(segment["active_generation"]))
+        generation_data = segment["generations"][generation]
+        filename = h3_context_latent_filename(
+            generation_data, resolution, allow_low_fallback=allow_low_fallback,
+        )
+        if not filename:
+            return None
+        latent_path = _project_child_path(project_dir, filename)
+        loaded = load_h3_latent(latent_path)
+        video = _video_from_latent(loaded)
+        return _pixel_frames(int(video.shape[2]))
+    except (
+        FileNotFoundError,
+        KeyError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+    ):
+        return None
+
+
 def save_h3_latent(latent: dict[str, Any], path: Path) -> None:
     """Atomically save the tensor required to resume an H3 context chain."""
     if path.suffix.lower() != ".safetensors":
@@ -732,7 +874,7 @@ def choose_h3_generation(
     """An explicit set of recorded generations opts into saving without recycling a slot."""
     versions: dict[int, float] = {}
     pattern = re.compile(
-        rf"^(?:video|audio|locked_audio|context_latent(?:_low)?|anchor_latent(?:_low)?)_{int(segment_index)}_"
+        rf"^(?:video|audio|locked_audio|render_latent|context_latent(?:_low)?|anchor_latent(?:_low)?)_{int(segment_index)}_"
         r"(\d+)(?:\.[^.]+)?$"
     )
     if project_dir.is_dir():
@@ -1057,6 +1199,7 @@ def clear_h3_project_segments_from(
                 "audio",
                 "locked_audio",
                 "latent",
+                "render_latent",
                 "context_latent",
                 "context_latent_low",
                 "anchor_latent",
@@ -1088,7 +1231,7 @@ def clear_h3_project_segments_from(
         raise RuntimeError(f"Failed to clear project segments: {error}") from error
 
     artifact_pattern = re.compile(
-        r"^\.?(?:video|audio|locked_audio|latent|context_latent|context_latent_low|anchor_latent|anchor_latent_low|staging_video)_"
+        r"^\.?(?:video|audio|locked_audio|latent|render_latent|context_latent|context_latent_low|anchor_latent|anchor_latent_low|staging_video)_"
         r"(\d+)(?:_|\.)"
     )
     for path in project_dir.iterdir():
@@ -1165,7 +1308,7 @@ def delete_h3_project_video(project_name: str, segment_index: int, file_path: st
     if not generation_keys:
         raise ValueError("Video does not belong to this project segment")
 
-    artifact_keys = ("video", "locked_audio", "latent", "context_latent", "context_latent_low")
+    artifact_keys = ("video", "locked_audio", "latent", "render_latent", "context_latent", "context_latent_low")
     artifacts: set[Path] = set()
     for key in generation_keys:
         for field in artifact_keys:

@@ -130,6 +130,7 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3AudioContextLatent,
             EasyH3LockedAudioDurationAlign,
             EasyH3LockedAudioSelect,
+            EasyH3JointProxyDecode,
             EasyH3ProjectArtifact,
             EasyH3ProjectStaticPrepare,
             EasyH3ProjectContextWindows,

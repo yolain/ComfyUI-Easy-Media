@@ -223,7 +223,7 @@ def save_h3_project_videos(
         if isinstance(segment, dict) and isinstance(segment.get("generations"), dict)
         for generation in segment["generations"].values()
         if isinstance(generation, dict)
-        for field in ("video", "context_latent", "context_latent_low")
+        for field in ("video", "render_latent", "context_latent", "context_latent_low")
         if isinstance(generation.get(field), str) and generation[field]
     )
     now = time.time()

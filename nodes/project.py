@@ -12,6 +12,10 @@ from comfy_execution.graph_utils import ExecutionBlocker, GraphBuilder, is_link
 from comfy.utils import ProgressBar
 
 from ..modules.motion_context.core import FPS as H3_NATIVE_FPS, motion_context_frame_count
+from ..modules.motion_context.planner import (
+    h3_context_extra_generation_frames,
+    plan_context_span,
+)
 from ..utils import instrument_node_timing, log_node_info
 from ..utils.h3_first_pass_cache import h3_first_pass_cache_key, load_h3_first_pass, save_h3_first_pass
 from ..utils.h3_presets import get_h3_preset_keys, load_h3_presets, select_h3_preset
@@ -23,9 +27,12 @@ from ..utils.h3_project import (
     compact_h3_task_segments,
     compose_h3_project_video,
     h3_active_segment_is_passthrough,
+    h3_context_latent_frame_count,
+    h3_context_overlap_frames,
     h3_context_window_groups,
     h3_context_window_length,
     h3_generation_mode,
+    h3_joint_decode_enabled,
     h3_locked_audio_track,
     h3_locked_video_track,
     minimax_frame_count,
@@ -316,6 +323,7 @@ def _timed_h3_project_graph(
     timed_types = {
         "SamplerCustomAdvanced",
         "easy h3SamplingPreviewSampler",
+        "easy h3JointProxyDecode",
         "VAEEncode",
         "VAEEncodeAudio",
         "VAEDecode",
@@ -1510,6 +1518,16 @@ class EasyMultiTrackProject(io.ComfyNode):
             }
         first_selected_index, first_selected_entry = selected_entries[0]
         first_selected_continuity = _h3_continuity_mode(first_selected_entry)
+        first_selected_content = (
+            first_selected_entry.get("task", {}).get("content", {})
+            if isinstance(first_selected_entry.get("task"), dict)
+            else {}
+        )
+        first_selected_overlap = (
+            h3_context_overlap_frames(first_selected_content)
+            if first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES
+            else H3_CONTEXT_SOURCE_FRAMES
+        )
         if (
             first_selected_index > 0
             and first_selected_continuity in H3_CONTEXT_CONTINUITY_MODES
@@ -1529,6 +1547,24 @@ class EasyMultiTrackProject(io.ComfyNode):
                     "has no active context latent. Generate or restore the "
                     "previous segment first."
                 )
+            if first_selected_overlap > H3_CONTEXT_SOURCE_FRAMES:
+                available_context_frames = h3_context_latent_frame_count(
+                    safe_project_name,
+                    previous_index,
+                    resolution="high",
+                    output_directory=folder_paths.get_output_directory(),
+                )
+                if (
+                    available_context_frames is not None
+                    and available_context_frames < first_selected_overlap
+                ):
+                    raise ValueError(
+                        f"Cannot start segment {first_selected_index + 1} with "
+                        f"{first_selected_overlap}-frame overlap: segment "
+                        f"{previous_index + 1} only saved {available_context_frames} "
+                        "context frames. Regenerate the previous segment or lower "
+                        "context_overlap_frames."
+                    )
             previous_is_passthrough = (
                 h3_active_segment_is_passthrough(
                     safe_project_name,
@@ -1559,7 +1595,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 folder_paths.get_output_directory(),
                 geiru_drop=first_selected_index in geiru_segments,
                 geiru_context_frames=(
-                    H3_CONTEXT_SOURCE_FRAMES if first_selected_index in geiru_segments else 0
+                    first_selected_overlap if first_selected_index in geiru_segments else 0
                 ),
                 require_full_span=(
                     first_selected_index in window_lengths
@@ -1991,6 +2027,11 @@ class EasyMultiTrackProject(io.ComfyNode):
             geiru_drop = task_index in geiru_segments
             uses_context = continuity_mode in H3_CONTEXT_CONTINUITY_MODES
             uses_swap = continuity_mode in {"context_drift", "context_swap"}
+            entry_content = (
+                entry.get("task", {}).get("content", {})
+                if isinstance(entry.get("task"), dict)
+                else {}
+            )
             aligned_task_length: Any = (
                 minimax_frame_count(base_task_length, round_up=True)
                 if preserve_source_timing
@@ -2001,12 +2042,60 @@ class EasyMultiTrackProject(io.ComfyNode):
                 uses_context
                 and (previous_hires_context_latent is not None or task_index > 0)
             )
-            context_source_frames = H3_CONTEXT_SOURCE_FRAMES
+            context_source_frames = (
+                h3_context_overlap_frames(entry_content)
+                if uses_context
+                else H3_CONTEXT_SOURCE_FRAMES
+            )
+            context_extra_frames = h3_context_extra_generation_frames(context_source_frames)
+            next_context_source_frames = H3_CONTEXT_SOURCE_FRAMES
+            next_needs_context = False
+            if task_index + 1 < len(all_entries):
+                next_entry = all_entries[task_index + 1]
+                if not is_passthrough and not h3_task_is_passthrough(next_entry):
+                    next_mode = _h3_continuity_mode(next_entry)
+                    if next_mode in H3_CONTEXT_CONTINUITY_MODES:
+                        next_needs_context = True
+                        next_content = (
+                            next_entry.get("task", {}).get("content", {})
+                            if isinstance(next_entry.get("task"), dict)
+                            else {}
+                        )
+                        next_context_source_frames = h3_context_overlap_frames(next_content)
+            save_context_frames = max(H3_CONTEXT_SOURCE_FRAMES, next_context_source_frames)
+            segment_joint_decode = (
+                not audio_only
+                and any(
+                    h3_joint_decode_enabled(
+                        member.get("task", {}).get("content", {})
+                        if isinstance(member.get("task"), dict)
+                        else None
+                    )
+                    for _, member in group
+                )
+            )
+            planned_valid_frames = (
+                task_duration_frames
+                if preserve_source_timing
+                else minimax_frame_count(task_duration_frames)
+            )
+            span_plan = plan_context_span(
+                planned_valid_frames,
+                continuity_mode=H3_CONTEXT_WINDOW_MODE if has_windows else continuity_mode,
+                requested_overlap_frames=context_source_frames if will_have_context_continuity else None,
+                geiru_drop=geiru_drop,
+                preserve_source_timing=preserve_source_timing,
+                has_windows=has_windows,
+                audio_only=audio_only,
+                fps_num=max(1, round(fps)),
+                fps_den=1,
+                max_window_frames=None,
+            )
             if will_have_context_continuity:
                 task_length = graph.node(
                     "ComfyMathExpression",
                     id=f"context_length_{task_index}",
-                    expression=f"a + {H3_CONTEXT_GENERATION_FRAMES}",
+                    expression=f"a + {context_extra_frames}",
                     **{"values.a": task_length},
                 ).out(1)
             report_segment_step(0.10)
@@ -2467,6 +2556,8 @@ class EasyMultiTrackProject(io.ComfyNode):
             )
             hires_context_reencoded = False
             low_context_reencoded = False
+            use_direct_context_extract = False
+            joint_preview_decoder: Any | None = None
             if audio_only:
                 output_audio = graph.node(
                     "VAEDecodeAudio",
@@ -2511,6 +2602,159 @@ class EasyMultiTrackProject(io.ComfyNode):
                 saved_media_inputs = {
                     "audio": saved_audio,
                 }
+            elif segment_joint_decode:
+                report_segment_step(0.76)
+                proxy_inputs: dict[str, Any] = {
+                    "latent": final_latent,
+                    "vae": vae,
+                    "audio_vae": audio_vae,
+                    "trim_frames": (
+                        context_trim_frames if context_trim_frames is not None else 0
+                    ),
+                    "output_frames": base_task_length,
+                    "fps": fps,
+                    "pad_audio": has_windows or not has_task_locked_audio,
+                    "fit_video_duration": fit_locked_video_timing,
+                    "native_audio_timing": has_windows,
+                    "has_locked_audio": has_task_locked_audio,
+                }
+                if uses_linked_prepare or preview_vae is not None:
+                    proxy_inputs["preview_vae"] = preview_vae
+                if has_task_locked_audio:
+                    proxy_inputs["locked_audio"] = task_locked_audio
+                proxy_decode = graph.node(
+                    "easy h3JointProxyDecode",
+                    id=f"joint_proxy_decode_{task_index}",
+                    **proxy_inputs,
+                )
+                output_images = proxy_decode.out(0)
+                saved_audio = proxy_decode.out(1)
+                joint_preview_decoder = proxy_decode.out(2)
+                report_segment_step(0.84)
+
+                project_hires_context_latent = final_latent
+                project_low_context_latent = low_stage_context_latent
+                low_delivered_images: Any | None = None
+                if span_plan.direct_latent_context_extractable:
+                    # Exact 17k+5 phase-0 boundary: extract context directly in latent space
+                    # without running Full Video VAE during generation.
+                    use_direct_context_extract = True
+                elif next_needs_context and (context_trim_frames is not None or preserve_source_timing):
+                    # Non-grid cut boundary (e.g. valid_end=146): never use TAE proxy for context.
+                    # Run official Full VAE only to rebuild the phase-aligned context handoff
+                    # while keeping final_latent untouched as render_latent.
+                    official_images = graph.node(
+                        "VAEDecode",
+                        id=f"joint_context_video_decode_{task_index}",
+                        samples=final_latent,
+                        vae=vae,
+                    ).out(0)
+                    official_audio = graph.node(
+                        "VAEDecodeAudio",
+                        id=f"joint_context_audio_decode_{task_index}",
+                        samples=final_latent,
+                        vae=audio_vae,
+                    ).out(0)
+                    official_trimmed = graph.node(
+                        "easy h3ContextMediaTrim",
+                        id=f"joint_context_trim_{task_index}",
+                        images=official_images,
+                        audio=official_audio,
+                        trim_frames=(
+                            context_trim_frames if context_trim_frames is not None else 0
+                        ),
+                        output_frames=base_task_length,
+                        pad_audio=has_windows or not has_task_locked_audio,
+                        **(
+                            {"fit_video_duration": True}
+                            if fit_locked_video_timing
+                            else {}
+                        ),
+                        fps=fps,
+                        **({"native_audio_timing": True} if has_windows else {}),
+                    )
+                    project_hires_context_latent = _h3_encode_context_media(
+                        graph,
+                        official_trimmed.out(0),
+                        saved_audio if has_windows else official_trimmed.out(1),
+                        vae,
+                        audio_vae,
+                        f"hires_context_{task_index}",
+                        context_frames=save_context_frames,
+                    )
+                    hires_context_reencoded = True
+                    if (has_second_pass and run_second_pass) or (
+                        is_selflift and selflift_low_latent is not None
+                    ):
+                        low_context_images = graph.node(
+                            "VAEDecode",
+                            id=f"low_context_video_decode_{task_index}",
+                            samples=low_stage_context_latent,
+                            vae=vae,
+                        )
+                        low_context_audio = graph.node(
+                            "VAEDecodeAudio",
+                            id=f"low_context_audio_decode_{task_index}",
+                            samples=low_stage_context_latent,
+                            vae=audio_vae,
+                        )
+                        low_context_media = graph.node(
+                            "easy h3ContextMediaTrim",
+                            id=f"low_context_trim_{task_index}",
+                            images=low_context_images.out(0),
+                            audio=low_context_audio.out(0),
+                            trim_frames=(
+                                first_pass_context_trim_frames
+                                if first_pass_context_trim_frames is not None
+                                else 0
+                            ),
+                            output_frames=base_task_length,
+                            **(
+                                {"fit_video_duration": True}
+                                if fit_locked_video_timing
+                                else {}
+                            ),
+                            fps=fps,
+                            **({"native_audio_timing": True} if has_windows else {}),
+                        )
+                        low_delivered_images = low_context_media.out(0)
+                        project_low_context_latent = _h3_encode_context_media(
+                            graph,
+                            low_context_media.out(0),
+                            low_context_media.out(1),
+                            vae,
+                            audio_vae,
+                            f"low_context_{task_index}",
+                            context_frames=save_context_frames,
+                        )
+                        low_context_reencoded = True
+                    else:
+                        project_low_context_latent = project_hires_context_latent
+                        low_context_reencoded = hires_context_reencoded
+                report_segment_step(0.89)
+                saved_video = graph.node(
+                    "easy saveVideo",
+                    id=f"save_video_{task_index}",
+                    input_mode="images+audio",
+                    **{
+                        "input_mode.images": output_images,
+                        "input_mode.audio": saved_audio,
+                        "input_mode.fps": fps,
+                        "output_mode": "hide&save",
+                    },
+                    filename_prefix=(
+                        f"easy_media/projects/{safe_project_name}/"
+                        f".staging_video_{task_index}"
+                    ),
+                )
+                saved_video_end = graph.node(
+                    "easy h3SegmentSaveEnd",
+                    id=f"save_end_{task_index}",
+                    video_path=saved_video.out(1),
+                    project_name=safe_project_name,
+                    segment_index=task_index,
+                )
+                saved_media_inputs = {"video_path": saved_video_end.out(0)}
             else:
                 report_segment_step(0.76)
                 decoded_images = graph.node(
@@ -2585,6 +2829,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                         vae,
                         audio_vae,
                         f"hires_context_{task_index}",
+                        context_frames=save_context_frames,
                     )
                     hires_context_reencoded = True
                     if (has_second_pass and run_second_pass) or (
@@ -2629,6 +2874,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                             vae,
                             audio_vae,
                             f"low_context_{task_index}",
+                            context_frames=save_context_frames,
                         )
                         low_context_reencoded = True
                     else:
@@ -2675,10 +2921,16 @@ class EasyMultiTrackProject(io.ComfyNode):
                 geiru_inputs = {"geiru_source": final_latent, "geiru_join_frame": join_frame}
             hires_trim_inputs: dict[str, Any] = {
                 "latent": saved_hires_context_latent,
-                "context_length": str(context_source_frames),
+                "context_length": str(save_context_frames),
                 **geiru_inputs,
             }
-            if not audio_only and not hires_context_reencoded:
+            if use_direct_context_extract:
+                hires_trim_inputs.update({
+                    "direct_extract": True,
+                    "valid_end_frames": span_plan.valid_frame_end_exclusive,
+                    "geiru_drop": geiru_drop,
+                })
+            elif not audio_only and not hires_context_reencoded and not segment_joint_decode:
                 hires_trim_inputs.update({"anchor_images": output_images, "vae": vae})
             runtime_hires_context_latent = graph.node(
                 "easy h3MotionContextLatentTrim",
@@ -2688,10 +2940,16 @@ class EasyMultiTrackProject(io.ComfyNode):
             if has_second_pass or is_selflift:
                 low_trim_inputs: dict[str, Any] = {
                     "latent": saved_low_context_latent,
-                    "context_length": str(context_source_frames),
+                    "context_length": str(save_context_frames),
                     **geiru_inputs,
                 }
-                if not audio_only and not low_context_reencoded:
+                if use_direct_context_extract:
+                    low_trim_inputs.update({
+                        "direct_extract": True,
+                        "valid_end_frames": span_plan.valid_frame_end_exclusive,
+                        "geiru_drop": geiru_drop,
+                    })
+                elif not audio_only and not low_context_reencoded and not segment_joint_decode:
                     low_anchor_images = low_delivered_images
                     if low_anchor_images is None:
                         if (has_second_pass and run_second_pass) or (
@@ -2739,6 +2997,29 @@ class EasyMultiTrackProject(io.ComfyNode):
                 "seed": first_pass_seed,
                 "sampling_pass": completed_sampling_pass,
             }
+            if save_context_frames != H3_CONTEXT_SOURCE_FRAMES:
+                artifact_inputs["context_length"] = str(save_context_frames)
+            if segment_joint_decode:
+                joint_meta = {
+                    **span_plan.to_metadata(
+                        timeline_start_frame=task_start_frame,
+                        fps_num=max(1, round(fps)),
+                        fps_den=1,
+                    ),
+                    "schema_version": 2,
+                    "joint_decode": True,
+                    "audio_source": "locked" if has_task_locked_audio else "generated",
+                    "sampling_mode": sampling_mode,
+                    "has_windows": has_windows,
+                }
+                artifact_inputs.update({
+                    "render_latent": final_latent,
+                    "joint_metadata": json.dumps(joint_meta, ensure_ascii=False),
+                    "vae": vae,
+                    "audio_vae": audio_vae,
+                })
+                if joint_preview_decoder is not None:
+                    artifact_inputs["preview_decoder"] = joint_preview_decoder
             if geiru_drop:
                 artifact_inputs["geiru_drop"] = True
                 artifact_inputs["geiru_context_frames"] = context_source_frames

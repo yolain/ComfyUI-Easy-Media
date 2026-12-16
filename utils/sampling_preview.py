@@ -182,6 +182,44 @@ def decode_preview_frames(
     return [] if pixels is None else _preview_images(pixels, requested_frames)
 
 
+def decode_proxy_video_frames(
+    preview_vae: Any,
+    latent: Any,
+    expected_frames: int,
+) -> torch.Tensor | None:
+    """Decode full-clip proxy frames via TAE into float32 [T, H, W, C] in [0, 1].
+
+    Preserves uint8 (0..255) vs float (0..1) scaling during resampling so uint8
+    tiny VAE outputs never clip to white. Returns None when the preview decoder
+    is unavailable or returns an incompatible tensor.
+    """
+    if preview_vae is None:
+        return None
+    target_frames = max(1, int(expected_frames))
+    raw_samples = latent.get("samples") if isinstance(latent, dict) else latent
+    video = _video_stream(raw_samples)
+    if not isinstance(video, torch.Tensor):
+        return None
+    try:
+        pixels = _decode_preview_pixels(preview_vae, video, target_frames)
+    except Exception as error:
+        print(f"[EasyMedia] Joint proxy TAE decode failed: {error}", flush=True)  # noqa: T201
+        return None
+    if pixels is None or pixels.ndim != 4 or pixels.shape[0] == 0:
+        return None
+    resampled = _resample_pixels(pixels, target_frames)
+    stacked = torch.stack(resampled, dim=0)
+    if stacked.dtype == torch.uint8:
+        output = stacked.to(torch.float32).div_(255.0)
+    else:
+        output = torch.nan_to_num(stacked.to(torch.float32), nan=0.0, posinf=1.0, neginf=0.0).clamp_(0.0, 1.0)
+    if output.shape[-1] == 1:
+        output = output.repeat(1, 1, 1, 3)
+    elif output.shape[-1] == 4:
+        output = output[..., :3]
+    return output.contiguous()
+
+
 def _decode_preview_pixels(
     preview_vae: Any, video: Any, requested_frames: int,
 ) -> torch.Tensor | None:

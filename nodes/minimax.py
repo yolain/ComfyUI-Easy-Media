@@ -24,6 +24,7 @@ from ..modules.motion_context.core import (
     apply_reencoded_anchor_motion_context,
     build_hard_motion_context,
     capture_geiru_audio,
+    extract_direct_context_latent,
     trim_motion_context_latent,
 )
 from ..modules.motion_context.drift_control_av import apply_context_swap_drift_control
@@ -35,6 +36,9 @@ from ..utils.h3_project import (
     choose_h3_generation,
     compact_h3_task_segments,
     h3_context_latent_filename,
+    h3_latent_file_sha256,
+    h3_latent_stream_summary,
+    h3_vae_fingerprint,
     load_h3_latent,
     parse_tracks_info,
     safe_h3_project_name,
@@ -1114,7 +1118,7 @@ class EasyMiniMaxH3MotionContextHard(io.ComfyNode):
                 io.Latent.Input("context_latent"),
                 io.Combo.Input(
                     "context_length",
-                    options=["22", "5", "39", "56"],
+                    options=["22", "5", "39", "56", "73", "90"],
                     default="22",
                     tooltip="Previous-clip video context length in frames.",
                 ),
@@ -1239,7 +1243,7 @@ class EasyMiniMaxH3ContextSwap(io.ComfyNode):
                 io.Sigmas.Input("sigmas"),
                 io.Combo.Input(
                     "context_length",
-                    options=["22", "5", "39", "56"],
+                    options=["22", "5", "39", "56", "73", "90"],
                     default="22",
                 ),
                 io.Int.Input(
@@ -1324,7 +1328,7 @@ class EasyMiniMaxH3HiResContinuity(io.ComfyNode):
                 io.Latent.Input("previous_hires_latent"),
                 io.Combo.Input(
                     "context_length",
-                    options=["22", "5", "39", "56"],
+                    options=["22", "5", "39", "56", "73", "90"],
                     default="22",
                 ),
                 io.Int.Input(
@@ -1389,11 +1393,14 @@ class EasyH3MotionContextLatentTrim(io.ComfyNode):
                 io.Vae.Input("vae", optional=True),
                 io.Combo.Input(
                     "context_length",
-                    options=["5", "22", "39", "56"],
+                    options=["5", "22", "39", "56", "73", "90"],
                     default="22",
                 ),
                 io.Latent.Input("geiru_source", optional=True),
                 io.Int.Input("geiru_join_frame", default=0, min=0, optional=True),
+                io.Boolean.Input("direct_extract", default=False, optional=True),
+                io.Int.Input("valid_end_frames", default=0, min=0, optional=True),
+                io.Boolean.Input("geiru_drop", default=False, optional=True),
             ],
             outputs=[io.Latent.Output("context_latent")],
             is_dev_only=True,
@@ -1408,7 +1415,20 @@ class EasyH3MotionContextLatentTrim(io.ComfyNode):
         vae: Any | None = None,
         geiru_source: dict[str, Any] | None = None,
         geiru_join_frame: int = 0,
+        direct_extract: bool = False,
+        valid_end_frames: int = 0,
+        geiru_drop: bool = False,
     ) -> io.NodeOutput:
+        if direct_extract and int(valid_end_frames) > 0:
+            output = extract_direct_context_latent(
+                latent,
+                int(valid_end_frames),
+                context_length=context_length,
+                geiru_drop=bool(geiru_drop),
+            )
+            if geiru_source is not None and "geiru_audio" not in output:
+                output.update(capture_geiru_audio(geiru_source, geiru_join_frame))
+            return io.NodeOutput(output)
         output = trim_motion_context_latent(latent, context_length=context_length)
         if geiru_source is not None:
             output.update(capture_geiru_audio(geiru_source, geiru_join_frame))
@@ -2742,6 +2762,168 @@ class EasyH3LockedAudioSelect(io.ComfyNode):
         return io.NodeOutput(selected)
 
 
+class EasyH3JointProxyDecode(io.ComfyNode):
+    """Decode a fast TAE proxy video and trimmed audio for joint-decode segments.
+
+    TAE proxy pixels are strictly for preview MP4s and must never feed into
+    Motion Context re-encoding or final joint-decoded exports.
+    """
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy h3JointProxyDecode",
+            display_name="H3 Joint Proxy Decode",
+            category="EasyUse/Minimax/dev",
+            description=(
+                "Internal proxy video/audio decoder for joint-decode project segments."
+            ),
+            inputs=[
+                io.Latent.Input("latent"),
+                io.Vae.Input("vae"),
+                io.Vae.Input("audio_vae"),
+                io.Vae.Input("preview_vae", optional=True),
+                io.Int.Input("trim_frames", default=0, min=0),
+                io.Int.Input("output_frames", default=1, min=1),
+                io.Float.Input("fps", default=24.0, min=1.0, max=240.0, step=0.001),
+                io.Boolean.Input("pad_audio", default=True, optional=True),
+                io.Boolean.Input("fit_video_duration", default=False, optional=True),
+                io.Boolean.Input("native_audio_timing", default=False, optional=True),
+                io.Boolean.Input("has_locked_audio", default=False, optional=True),
+                io.Audio.Input("locked_audio", optional=True),
+            ],
+            outputs=[
+                io.Image.Output("images"),
+                io.Audio.Output("audio"),
+                io.String.Output("preview_decoder"),
+            ],
+            is_dev_only=True,
+        )
+
+    @classmethod
+    def _decode_video_with_official_vae(cls, vae: Any, video_stream: torch.Tensor) -> torch.Tensor:
+        decoded = vae.decode(video_stream)
+        if isinstance(decoded, torch.Tensor) and decoded.ndim == 5:
+            decoded = decoded.reshape(-1, *decoded.shape[-3:])
+        return decoded
+
+    @classmethod
+    def _decode_audio_with_vae(cls, audio_vae: Any, audio_stream: torch.Tensor) -> dict[str, Any]:
+        decoded = audio_vae.decode(audio_stream)
+        if isinstance(decoded, torch.Tensor):
+            if decoded.ndim == 3 and decoded.shape[-1] in (1, 2) and decoded.shape[1] > 2:
+                decoded = decoded.movedim(-1, 1)
+            elif decoded.ndim == 2:
+                decoded = decoded.unsqueeze(0)
+        sample_rate = int(
+            getattr(audio_vae, "output_sample_rate", None)
+            or getattr(audio_vae, "audio_sample_rate", None)
+            or getattr(getattr(audio_vae, "first_stage_model", None), "sample_rate", 32000)
+        )
+        return {"waveform": decoded, "sample_rate": sample_rate}
+
+    @classmethod
+    def execute(
+        cls,
+        latent: dict[str, Any],
+        vae: Any,
+        audio_vae: Any,
+        trim_frames: int = 0,
+        output_frames: int = 1,
+        fps: float = 24.0,
+        preview_vae: Any | None = None,
+        pad_audio: bool = True,
+        fit_video_duration: bool = False,
+        native_audio_timing: bool = False,
+        has_locked_audio: bool = False,
+        locked_audio: dict[str, Any] | None = None,
+    ) -> io.NodeOutput:
+        from ..modules.motion_context.core import _pixel_frames, _streams_from_latent
+        from ..utils.sampling_preview import decode_proxy_video_frames
+
+        streams = _streams_from_latent(latent)
+        video_stream = streams[0]
+        audio_stream = streams[1] if len(streams) > 1 else None
+        sampled_frames = _pixel_frames(int(video_stream.shape[2]))
+
+        preview_decoder = "tae"
+        raw_images = decode_proxy_video_frames(preview_vae, latent, sampled_frames)
+        if raw_images is None:
+            reason = (
+                "preview_vae not configured"
+                if preview_vae is None
+                else "TAE decode returned no frames"
+            )
+            log_node_info(
+                "H3 Joint Proxy Decode",
+                f"Falling back to official Video VAE for segment preview ({reason})",
+            )
+            raw_images = cls._decode_video_with_official_vae(vae, video_stream)
+            preview_decoder = "vae_fallback"
+
+        locked_valid = (
+            bool(has_locked_audio)
+            and isinstance(locked_audio, dict)
+            and isinstance(locked_audio.get("waveform"), torch.Tensor)
+            and locked_audio["waveform"].ndim == 3
+            and locked_audio["waveform"].shape[-1] > 0
+            and isinstance(locked_audio.get("sample_rate"), int)
+            and locked_audio["sample_rate"] > 0
+        )
+        if locked_valid:
+            assert locked_audio is not None
+            # Reuse EasyH3ContextMediaTrim video slice logic without decoding generated audio.
+            prefix = max(0, int(trim_frames))
+            wanted = max(1, int(output_frames))
+            if prefix + wanted > int(raw_images.shape[0]):
+                raise ValueError(
+                    "H3 joint proxy trim exceeds decoded video length: "
+                    f"need frames {prefix}:{prefix + wanted}, got {int(raw_images.shape[0])}"
+                )
+            available = raw_images[prefix:]
+            if bool(fit_video_duration) and len(available) > wanted:
+                if wanted == 1:
+                    trimmed_images = available[:1]
+                else:
+                    positions = torch.linspace(0, len(available) - 1, wanted, device=raw_images.device)
+                    trimmed_images = available.index_select(0, positions.round().to(dtype=torch.long))
+            else:
+                trimmed_images = available[:wanted]
+            return io.NodeOutput(trimmed_images.contiguous(), locked_audio, preview_decoder)
+
+        if audio_stream is None:
+            sample_rate = 32000
+            samples = max(1, round(int(output_frames) / max(1.0, float(fps)) * sample_rate))
+            raw_audio = {
+                "waveform": torch.zeros((1, 2, samples), dtype=torch.float32),
+                "sample_rate": sample_rate,
+            }
+            trimmed = EasyH3ContextMediaTrim.execute(
+                images=raw_images,
+                audio=raw_audio,
+                trim_frames=trim_frames,
+                output_frames=output_frames,
+                pad_audio=pad_audio,
+                fit_video_duration=fit_video_duration,
+                fps=fps,
+                native_audio_timing=native_audio_timing,
+            )
+            return io.NodeOutput(trimmed.values[0], trimmed.values[1], preview_decoder)
+
+        raw_audio = cls._decode_audio_with_vae(audio_vae, audio_stream)
+        trimmed = EasyH3ContextMediaTrim.execute(
+            images=raw_images,
+            audio=raw_audio,
+            trim_frames=trim_frames,
+            output_frames=output_frames,
+            pad_audio=pad_audio,
+            fit_video_duration=fit_video_duration,
+            fps=fps,
+            native_audio_timing=native_audio_timing,
+        )
+        return io.NodeOutput(trimmed.values[0], trimmed.values[1], preview_decoder)
+
+
 class EasyH3ProjectArtifact(io.ComfyNode):
     """Save one video or audio segment and its continuity latent."""
 
@@ -2786,6 +2968,12 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 io.Audio.Input("audio", optional=True),
                 io.Boolean.Input("geiru_drop", default=False, optional=True),
                 io.Int.Input("geiru_context_frames", default=0, min=0, optional=True),
+                io.Latent.Input("render_latent", optional=True),
+                io.String.Input("context_length", default="22", optional=True),
+                io.String.Input("joint_metadata", default="", optional=True),
+                io.String.Input("preview_decoder", default="", optional=True),
+                io.Vae.Input("vae", optional=True),
+                io.Vae.Input("audio_vae", optional=True),
             ],
             hidden=[io.Hidden.extra_pnginfo],
             outputs=[io.String.Output("project_name")],
@@ -2811,6 +2999,12 @@ class EasyH3ProjectArtifact(io.ComfyNode):
         audio: dict[str, Any] | None = None,
         geiru_drop: bool = False,
         geiru_context_frames: int = 0,
+        render_latent: dict[str, Any] | None = None,
+        context_length: str = "22",
+        joint_metadata: str = "",
+        preview_decoder: str = "",
+        vae: Any | None = None,
+        audio_vae: Any | None = None,
     ) -> io.NodeOutput:
         del previous
         safe_name = safe_h3_project_name(project_name)
@@ -2881,10 +3075,42 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 (
                     context_latent
                     if sampling_pass == "first"
-                    else trim_motion_context_latent(context_latent)
+                    else trim_motion_context_latent(
+                        context_latent,
+                        context_length=context_length or "22",
+                    )
                 ),
                 target_context_latent,
             )
+
+        target_render_latent: Path | None = None
+        render_latent_hash: str | None = None
+        render_latent_streams: list[dict[str, Any]] | None = None
+        if render_latent is not None:
+            target_render_latent = (
+                project_dir
+                / f"render_latent_{int(segment_index)}_{generation}.safetensors"
+            )
+            with log_stage_time(
+                "MultiTrack Project",
+                f"{safe_name} / segment {segment_index} / save_render_latent",
+                synchronize=synchronize_execution_device,
+            ):
+                save_h3_latent(render_latent, target_render_latent)
+            render_latent_hash = h3_latent_file_sha256(target_render_latent)
+            render_latent_streams = h3_latent_stream_summary(render_latent)["streams"]
+        else:
+            stale_render_latent = (
+                project_dir
+                / f"render_latent_{int(segment_index)}_{generation}.safetensors"
+            )
+            if stale_render_latent.is_file():
+                try:
+                    stale_render_latent.unlink()
+                except OSError as error:
+                    raise RuntimeError(
+                        f"Failed to remove stale H3 render latent: {error}"
+                    ) from error
 
         target_context_latent_low: Path | None = None
         if context_latent_low is not None:
@@ -2976,6 +3202,40 @@ class EasyH3ProjectArtifact(io.ComfyNode):
             generation_manifest["context_latent_low"] = (
                 target_context_latent_low.name
             )
+        if (
+            continuity_mode in {"context", "context_drift"}
+            and int(segment_index) > 0
+            and isinstance(segments.get(str(int(segment_index) - 1)), dict)
+        ):
+            prev_segment = segments[str(int(segment_index) - 1)]
+            prev_active = prev_segment.get("active_generation")
+            if prev_active is not None:
+                generation_manifest["parent_segment_index"] = int(segment_index) - 1
+                generation_manifest["parent_generation_id"] = int(prev_active)
+        if joint_metadata:
+            try:
+                parsed_joint = json.loads(joint_metadata)
+            except (TypeError, json.JSONDecodeError) as error:
+                raise ValueError(f"Invalid joint_metadata JSON: {error}") from error
+            if isinstance(parsed_joint, dict):
+                protected = {"context_latent", "context_latent_low", "video", "audio", "render_latent", "render_latent_hash"}
+                for key, value in parsed_joint.items():
+                    if key not in protected and value is not None:
+                        generation_manifest[key] = value
+        if target_render_latent is not None:
+            generation_manifest["render_latent"] = target_render_latent.name
+            generation_manifest["render_latent_hash"] = render_latent_hash
+            generation_manifest["latent_streams"] = render_latent_streams
+            generation_manifest["latent_stage"] = (
+                "first_pass" if sampling_pass == "first" else "final"
+            )
+            generation_manifest["joint_decode"] = True
+            if preview_decoder:
+                generation_manifest["preview_decoder"] = str(preview_decoder)
+            if vae is not None and not generation_manifest.get("video_vae_id"):
+                generation_manifest["video_vae_id"] = h3_vae_fingerprint(vae)
+            if audio_vae is not None and not generation_manifest.get("audio_vae_id"):
+                generation_manifest["audio_vae_id"] = h3_vae_fingerprint(audio_vae)
         versions[str(generation)] = generation_manifest
         segment_manifest["active_generation"] = generation
         segment_manifest["continuity_mode"] = continuity_mode

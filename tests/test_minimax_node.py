@@ -680,6 +680,15 @@ def _load_minimax_node(monkeypatch):
     assert motion_context_spec is not None and motion_context_spec.loader is not None
     motion_context_module = importlib.util.module_from_spec(motion_context_spec)
     motion_context_spec.loader.exec_module(motion_context_module)
+    monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.core", motion_context_module)
+    planner_spec = importlib.util.spec_from_file_location(
+        "easy_media.modules.motion_context.planner",
+        root / "modules" / "motion_context" / "planner.py",
+    )
+    assert planner_spec is not None and planner_spec.loader is not None
+    planner_module = importlib.util.module_from_spec(planner_spec)
+    monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.planner", planner_module)
+    planner_spec.loader.exec_module(planner_module)
     drift_control_module = types.ModuleType(
         "easy_media.modules.motion_context.drift_control_av"
     )
@@ -709,6 +718,7 @@ def _load_minimax_node(monkeypatch):
         "easy_media.modules": project_modules_package,
         "easy_media.modules.motion_context": motion_context_package,
         "easy_media.modules.motion_context.core": motion_context_module,
+        "easy_media.modules.motion_context.planner": planner_module,
         "easy_media.modules.motion_context.drift_control_av": drift_control_module,
         "easy_media.utils": utils_package,
         "easy_media.utils.multitrack": multitrack_module,
@@ -2836,7 +2846,15 @@ def test_h3_project_artifact_schema(monkeypatch):
         "audio",
         "geiru_drop",
         "geiru_context_frames",
+        "render_latent",
+        "context_length",
+        "joint_metadata",
+        "preview_decoder",
+        "vae",
+        "audio_vae",
     ]
+    assert artifact_inputs["render_latent"].kwargs["optional"] is True
+    assert artifact_inputs["joint_metadata"].kwargs["optional"] is True
     assert artifact_inputs["context_latent_low"].kwargs["optional"] is True
     assert artifact_inputs["seed"].kwargs["optional"] is True
     assert artifact_inputs["project_save"].kwargs["options"] == [
