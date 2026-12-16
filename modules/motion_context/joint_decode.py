@@ -34,7 +34,7 @@ from .streaming_vae import (
 
 logger = logging.getLogger(__name__)
 
-JOINT_DECODE_IMPL_VERSION = "h3-joint-v1"
+JOINT_DECODE_IMPL_VERSION = "h3-joint-v2"
 JOINT_DECODE_CACHE_DIRNAME = ".joint_decode_cache"
 JOINT_DECODE_REPORT_FILENAME = "joint_decode_report.json"
 
@@ -73,6 +73,7 @@ class JointClipDescriptor:
     render_latent_streams: tuple[dict[str, Any], ...] = ()
     parent_segment_index: int | None = None
     parent_generation_id: int | None = None
+    parent_render_latent_hash: str = ""
     valid_frame_start: int = 0
     valid_frame_end_exclusive: int = 0
     requested_overlap_frames: int = 0
@@ -202,6 +203,7 @@ def compute_upstream_loader_signature(
     unique_id: Any,
     *,
     input_name: str = "model_loader",
+    verify_vae_file: Callable[[str], str] | None = None,
 ) -> str:
     """Deterministically hash the prompt subgraph feeding ``input_name``."""
     if not isinstance(prompt, dict):
@@ -216,6 +218,29 @@ def compute_upstream_loader_signature(
     link = inputs.get(input_name)
     if not (isinstance(link, (list, tuple)) and len(link) == 2):
         return ""
+
+    vae_files: dict[str, str] = {}
+    if verify_vae_file is not None:
+        loader = prompt.get(str(link[0]), {})
+        if not isinstance(loader, dict) or loader.get("class_type") != "easy modelLoaderPack" or link[1] != 0:
+            return ""
+        loader_inputs = loader.get("inputs", {})
+        if not isinstance(loader_inputs, dict):
+            return ""
+        for name in ("vae", "audio_vae"):
+            upstream = loader_inputs.get(name)
+            if name == "audio_vae" and upstream is None:
+                continue
+            if not (isinstance(upstream, (list, tuple)) and len(upstream) == 2 and upstream[1] == 0):
+                return ""
+            vae_node = prompt.get(str(upstream[0]), {})
+            if not isinstance(vae_node, dict) or vae_node.get("class_type") != "VAELoader":
+                return ""
+            vae_inputs = vae_node.get("inputs", {})
+            filename = vae_inputs.get("vae_name") if isinstance(vae_inputs, dict) else None
+            if not isinstance(filename, str) or not (identity := verify_vae_file(filename)):
+                return ""
+            vae_files[name] = identity
 
     visited: dict[str, int] = {}
     canonical_nodes: list[dict[str, Any]] = []
@@ -245,7 +270,7 @@ def compute_upstream_loader_signature(
         return idx
 
     root_ref = [_visit(str(link[0])), _json_safe_value(link[1])]
-    payload = {"root": root_ref, "nodes": canonical_nodes}
+    payload = {"root": root_ref, "nodes": canonical_nodes, "vae_files": vae_files}
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -275,15 +300,11 @@ def _check_chain_stitch_compatibility(
         return False, "context_window_boundary"
     if curr.continuity_mode != "context":
         return False, f"continuity_mode:{curr.continuity_mode}"
-    if (
-        curr.parent_segment_index is not None
-        and curr.parent_segment_index != prev.segment_index
-    ):
+    if curr.parent_segment_index is None or curr.parent_generation_id is None:
+        return False, "missing_parent_generation"
+    if curr.parent_segment_index != prev.segment_index:
         return False, f"lineage_segment_mismatch:{curr.parent_segment_index}!={prev.segment_index}"
-    if (
-        curr.parent_generation_id is not None
-        and curr.parent_generation_id != prev.generation_id
-    ):
+    if curr.parent_generation_id != prev.generation_id:
         return False, f"lineage_generation_mismatch:{curr.parent_generation_id}!={prev.generation_id}"
     if prev.source_end_frame != prev.source_frame_count or curr.source_start_frame != 0:
         return False, "trimmed_boundary"
@@ -291,14 +312,17 @@ def _check_chain_stitch_compatibility(
         return False, f"non_grid_valid_end:{prev.valid_frame_end_exclusive}"
     if (
         prev.valid_end_video_step <= 0
-        or prev.valid_end_video_step % H3_TOKENS_PER_CHUNK != 2
+        or prev.valid_end_video_step != h3_steps_for_frames(prev.valid_frame_end_exclusive)
     ):
         return False, f"non_phase2_valid_end_step:{prev.valid_end_video_step}"
     if (
         curr.actual_overlap_frames not in SUPPORTED_OVERLAP_FRAMES
+        or curr.valid_frame_start != curr.actual_overlap_frames
         or curr.valid_start_video_step != h3_steps_for_frames(curr.actual_overlap_frames)
     ):
         return False, f"unsupported_overlap:{curr.actual_overlap_frames}"
+    if not curr.parent_render_latent_hash or curr.parent_render_latent_hash != prev.render_latent_hash:
+        return False, "unverified_overlap_prefix"
     prev_sig = prev.video_stream_signature()
     curr_sig = curr.video_stream_signature()
     if prev_sig is not None and curr_sig is not None and prev_sig != curr_sig:
@@ -309,6 +333,8 @@ def _check_chain_stitch_compatibility(
         return False, "audio_lock_mismatch"
     if prev.audio_source != curr.audio_source:
         return False, f"audio_source_mismatch:{prev.audio_source}->{curr.audio_source}"
+    if curr.needs_generated_audio and prev.audio_vae_id and curr.audio_vae_id and prev.audio_vae_id != curr.audio_vae_id:
+        return False, "audio_vae_mismatch"
     return True, ""
 
 
@@ -357,6 +383,7 @@ def _build_group_cache_payload(
                 "source_end_frame": clip.source_end_frame,
                 "parent_segment_index": clip.parent_segment_index,
                 "parent_generation_id": clip.parent_generation_id,
+                "parent_render_latent_hash": clip.parent_render_latent_hash,
                 "audio_source": clip.audio_source,
                 "audio_locked": clip.audio_locked,
             }
@@ -462,7 +489,10 @@ def plan_joint_decode_groups(
             active_reasons = []
             continue
 
-        can_stitch, reason = _check_chain_stitch_compatibility(active_joint[-1], clip)
+        can_stitch, reason = (
+            _check_chain_stitch_compatibility(active_joint[-1], clip)
+            if fps == FPS else (False, "non_native_frame_rate")
+        )
         if can_stitch:
             active_joint.append(clip)
         else:
@@ -657,10 +687,11 @@ def stitch_joint_group_latents(
 def _is_preview_only_vae(vae: Any) -> bool:
     if vae is None:
         return True
-    name = type(vae).__name__.lower()
-    if getattr(vae, "is_preview_vae", False) or "tae" in name or "tiny" in name:
-        return True
-    return not hasattr(vae, "decode")
+    for candidate in (vae, getattr(vae, "first_stage_model", None)):
+        name = type(candidate).__name__.lower()
+        if getattr(candidate, "is_preview_vae", False) or "tae" in name or "tiny" in name:
+            return True
+    return not callable(getattr(vae, "decode", None))
 
 
 def validate_official_decoders(
@@ -1098,6 +1129,8 @@ def _verify_cached_group_files(
     expected_audio_vae_id: str = "",
     expected_upstream_signature: str = "",
 ) -> Path | None:
+    if len(candidate_cache_key) != 64 or any(letter not in "0123456789abcdef" for letter in candidate_cache_key):
+        return None
     mp4_path, meta_path = joint_cache_paths(project_dir, candidate_cache_key)
     if not mp4_path.is_file() or not meta_path.is_file():
         return None
@@ -1134,11 +1167,21 @@ def _verify_cached_group_files(
     ):
         return None
     try:
-        if mp4_path.stat().st_size <= 0:
+        if not metadata.get("mp4_size") or mp4_path.stat().st_size != metadata.get("mp4_size") or not metadata.get("mp4_sha256"):
+            return None
+        if _cached_media_digest(mp4_path) != metadata["mp4_sha256"]:
             return None
     except OSError:
         return None
     return mp4_path
+
+
+def _cached_media_digest(path: Path) -> str:
+    if __package__ == "modules.motion_context":
+        from utils.h3_project import h3_artifact_file_sha256
+    else:
+        from ...utils.h3_project import h3_artifact_file_sha256
+    return h3_artifact_file_sha256(path)
 
 
 def lookup_joint_group_cache(
@@ -1196,7 +1239,7 @@ def save_joint_group_cache_metadata(
     frame_count: int,
 ) -> Path:
     """Atomically write the verified sidecar JSON (and upstream signature index)."""
-    _, meta_path = joint_cache_paths(project_dir, group.cache_key)
+    mp4_path, meta_path = joint_cache_paths(project_dir, group.cache_key)
     meta_path.parent.mkdir(parents=True, exist_ok=True)
     signatures: list[str] = []
     if meta_path.is_file():
@@ -1214,6 +1257,8 @@ def save_joint_group_cache_metadata(
     if upstream_loader_signature:
         signatures.append(upstream_loader_signature)
     deduped_sigs = list(dict.fromkeys(signatures))
+    media_size = mp4_path.stat().st_size
+    media_digest = _cached_media_digest(mp4_path)
     payload = {
         "content_key": group.content_key,
         "cache_key": group.cache_key,
@@ -1221,6 +1266,8 @@ def save_joint_group_cache_metadata(
         "group_id": group.group_id,
         "mode": group.mode,
         "frame_count": int(frame_count),
+        "mp4_size": media_size,
+        "mp4_sha256": media_digest,
         "render_latent_hashes": group.render_latent_hashes,
         "video_vae_id": video_vae_id,
         "audio_vae_id": audio_vae_id if group.needs_audio_vae else "",

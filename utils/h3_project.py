@@ -4,14 +4,19 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import tempfile
 import time
 from collections.abc import Iterable
+from contextlib import ExitStack
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any
+from uuid import uuid4
 
 import folder_paths
 import torch
@@ -57,6 +62,7 @@ H3_CONTEXT_WINDOW_DEFAULT_CONTINUATION = 70
 H3_CONTEXT_OVERLAP_OPTIONS = (22, 39, 56, 73, 90)
 H3_DEFAULT_CONTEXT_OVERLAP_FRAMES = 22
 H3_PROJECT_VERSION_LIMIT = 10
+_project_artifact_write_lock = Lock()
 _PROJECT_NAME_PATTERN = re.compile(r"[^\w\-. ()\u3400-\u9fff]+", re.UNICODE)
 _WINDOWS_RESERVED_PROJECT_NAMES = {
     "AUX",
@@ -129,13 +135,59 @@ def save_h3_audio(audio: dict[str, Any] | None, path: Path) -> None:
         raise RuntimeError(f"Failed to save H3 audio: {error}") from error
 
 
-def h3_latent_file_sha256(path: Path) -> str:
-    """Compute a streaming SHA-256 digest for a persisted latent safetensors file."""
+def h3_artifact_file_sha256(path: Path) -> str:
+    """Hash an on-disk asset, reusing digests only for an unchanged file revision."""
+    path = path.resolve()
+    stat = path.stat()
+    return _h3_file_digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+
+
+@lru_cache(maxsize=256)
+def _h3_file_digest(path: Path, revision: tuple[int, ...]) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while chunk := handle.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def publish_h3_project_artifacts(
+    manifest_path: Path,
+    original_manifest: str | None,
+    manifest: dict[str, Any],
+    staging: Path,
+    artifacts: dict[Path, Path],
+    *,
+    overwrite: bool,
+    obsolete: Iterable[Path] = (),
+) -> None:
+    """Publish staged files together with their manifest, rolling back a failed write."""
+    staged_manifest = staging / "project.json"
+    staged_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _project_artifact_write_lock, ExitStack() as rollback:
+        current = manifest_path.read_text(encoding="utf-8") if manifest_path.exists() else None
+        if current != original_manifest:
+            raise RuntimeError("The H3 project changed while artifacts were being prepared")
+        for destination in (*artifacts, *obsolete):
+            staged = artifacts.get(destination)
+            if destination.is_symlink():
+                raise ValueError(f"Project artifact must not be a symbolic link: {destination.name}")
+            if staged is not None and not overwrite:
+                os.link(staged, destination)
+                rollback.callback(destination.unlink, missing_ok=True)
+                continue
+            if destination.exists():
+                backup = staging / f"{destination.name}.backup"
+                os.link(destination, backup)
+                rollback.callback(backup.replace, destination)
+            elif staged is not None:
+                rollback.callback(destination.unlink, missing_ok=True)
+            if staged is not None:
+                staged.replace(destination)
+            else:
+                destination.unlink(missing_ok=True)
+        staged_manifest.replace(manifest_path)
+        rollback.pop_all()
 
 
 def h3_latent_stream_summary(latent: dict[str, Any]) -> dict[str, Any]:
@@ -162,7 +214,7 @@ def h3_latent_stream_summary(latent: dict[str, Any]) -> dict[str, Any]:
 
 
 def h3_vae_fingerprint(vae: Any, *, name_hint: str | None = None) -> str:
-    """Return a deterministic, restart-stable fingerprint for a Video or Audio VAE."""
+    """Identify decoder weights, isolating runs when a backend hides its weights."""
     if vae is None:
         return ""
     model = getattr(vae, "first_stage_model", vae)
@@ -189,29 +241,36 @@ def h3_vae_fingerprint(vae: Any, *, name_hint: str | None = None) -> str:
         value = getattr(model, attr, getattr(vae, attr, None))
         if isinstance(value, (bool, int, float, str)):
             payload[attr] = value
-    buffer_sigs: dict[str, str] = {}
-    for buf_name in ("latents_mean", "latents_std"):
-        buf = getattr(model, buf_name, None)
-        if isinstance(buf, torch.Tensor):
-            raw = buf.detach().to(device="cpu", dtype=torch.float32).contiguous().numpy().tobytes()
-            buffer_sigs[buf_name] = hashlib.sha256(raw).hexdigest()[:16]
-    if buffer_sigs:
-        payload["buffers"] = buffer_sigs
-    if hasattr(model, "state_dict") and callable(model.state_dict):
-        try:
-            params = list(model.named_parameters()) if hasattr(model, "named_parameters") else []
-            if params:
-                first_name, first_param = params[0]
-                last_name, last_param = params[-1]
-                payload["param_summary"] = {
-                    "count": len(params),
-                    "first": [first_name, list(first_param.shape)],
-                    "last": [last_name, list(last_param.shape)],
-                }
-        except Exception:
-            pass
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()[:24]
+    state_dict = getattr(model, "state_dict", None)
+    state = dict(state_dict()) if callable(state_dict) else {}
+    for name in ("latents_mean", "latents_std"):
+        buffer = getattr(model, name, None)
+        if isinstance(buffer, torch.Tensor):
+            state.setdefault(name, buffer)
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    if not state or any(not isinstance(value, torch.Tensor) or value.is_meta for value in state.values()):
+        return f"opaque-{uuid4().hex}"
+    try:
+        for name, value in sorted(state.items()):
+            digest.update(json.dumps([name, str(value.dtype), list(value.shape)]).encode("utf-8"))
+            flat = value.detach().reshape(-1)
+            for chunk in flat.split(1_048_576):
+                raw = chunk.to(device="cpu").contiguous().view(torch.uint8).numpy()
+                digest.update(raw)
+    except (RuntimeError, TypeError, NotImplementedError) as error:
+        logger.warning("Could not hash VAE weights for cache reuse: %s", error)
+        return f"opaque-{uuid4().hex}"
+    return digest.hexdigest()
+
+
+def h3_vae_file_identity(name: str) -> str:
+    """Resolve a standard ComfyUI VAE loader selection without loading the model."""
+    try:
+        resolved = folder_paths.get_full_path("vae", name)
+        return h3_artifact_file_sha256(Path(resolved)) if resolved else ""
+    except OSError as error:
+        logger.warning("Could not verify VAE file %s: %s", name, error)
+        return ""
 
 
 def h3_render_latent_path(project_dir: Path, generation: dict[str, Any]) -> Path | None:
@@ -225,6 +284,49 @@ def h3_render_latent_path(project_dir: Path, generation: dict[str, Any]) -> Path
     except ValueError:
         return None
     return candidate if candidate.is_file() else None
+
+
+def matching_h3_parent_render_hash(
+    project_dir: Path, parent: dict[str, Any], current: dict[str, Any],
+    latent: dict[str, Any],
+) -> str | None:
+    """Prove that dropping the current prefix preserves the inherited AV samples."""
+    from safetensors import SafetensorError, safe_open
+
+    if parent.get("joint_decode") is not True or parent.get("video_cut_aligned") is not True:
+        return None
+    path = h3_render_latent_path(project_dir, parent)
+    overlap_steps = _frame_value(current.get("valid_start_video_step", current.get("overlap_video_steps")))
+    parent_end_step = _frame_value(parent.get("valid_end_video_step"))
+    if path is None or overlap_steps <= 0 or parent_end_step < overlap_steps:
+        return None
+    parent_hash = parent.get("render_latent_hash")
+    if not parent_hash or h3_artifact_file_sha256(path) != parent_hash:
+        return None
+    parts = latent["samples"]
+    if getattr(parts, "is_nested", False):
+        parts = parts.unbind()
+    elif isinstance(parts, torch.Tensor):
+        parts = (parts,)
+    try:
+        with safe_open(path, framework="pt", device="cpu") as source:
+            video = source.get_slice("samples.0")[:, :, parent_end_step - overlap_steps : parent_end_step]
+            current_video = parts[0][:, :, :overlap_steps].detach().cpu()
+            if video.dtype != current_video.dtype or not torch.equal(video, current_video):
+                return None
+            if current.get("audio_source", "generated") == "generated":
+                audio_end = _frame_value(parent.get("audio_tick_end_exclusive"))
+                audio_overlap = _frame_value(current.get("audio_tick_start"))
+                if audio_overlap <= 0 or audio_end < audio_overlap or len(parts) < 2:
+                    return None
+                audio = source.get_slice("samples.1")[..., audio_end - audio_overlap : audio_end]
+                current_audio = parts[1][..., :audio_overlap].detach().cpu()
+                if audio.dtype != current_audio.dtype or not torch.equal(audio, current_audio):
+                    return None
+    except (OSError, SafetensorError, IndexError) as error:
+        logger.warning("Could not verify H3 render prefix against %s: %s", path.name, error)
+        return None
+    return parent_hash
 
 
 def h3_context_latent_frame_count(
@@ -1496,7 +1598,9 @@ def _h3_project_data(
                 continue
             seen_video_paths.add(candidate_path)
             media_info = ffprobe_info(str(candidate_source))
-            candidate_frame_count = media_info.get("frame_count")
+            candidate_frame_count = (
+                candidate.get("target_valid_frames") if candidate.get("joint_decode") is True else None
+            ) or media_info.get("frame_count")
             if not isinstance(candidate_frame_count, int) or candidate_frame_count <= 0:
                 duration = media_info.get("duration")
                 candidate_frame_count = max(1, round(float(duration) * fps)) if duration else 1
@@ -1545,7 +1649,7 @@ def _h3_project_data(
             "continuity_mode": active_file["continuity_mode"],
             **(
                 {"joint_decode": True}
-                if active_file.get("joint_decode") is True or task_segment.get("joint_decode") is True
+                    if generation.get("joint_decode", task_segment.get("joint_decode")) is True
                 else {}
             ),
             "audio_locked": task_segment.get("audio_locked") is True,
@@ -1694,13 +1798,6 @@ def _resolve_h3_combine_clips(
             raise ValueError(f"H3 project segment {index} has invalid trim frames") from error
         duration = source_end - source_start
         source_path = output_dir / selected_file["file_path"]
-        audio_locked = source_clip.get("audio_locked") is True
-        locked_audio_path = (
-            output_dir / selected_file["locked_audio_path"]
-            if audio_locked and selected_file.get("locked_audio_path")
-            else None
-        )
-
         # Match the selected video file back to its manifest generation entry.
         seg_entry = raw_segments.get(str(index), {})
         generations = seg_entry.get("generations", {}) if isinstance(seg_entry, dict) else {}
@@ -1727,6 +1824,17 @@ def _resolve_h3_combine_clips(
                     generation = active_gen
 
         joint_decode = generation.get("joint_decode") is True
+        saved_audio_source = generation.get("audio_source") if joint_decode else None
+        audio_locked = (
+            saved_audio_source == "locked"
+            if saved_audio_source in ("locked", "generated", "silent")
+            else source_clip.get("audio_locked") is True
+        )
+        locked_audio_path = (
+            output_dir / selected_file["locked_audio_path"]
+            if audio_locked and selected_file.get("locked_audio_path")
+            else None
+        )
         render_latent_name = generation.get("render_latent")
         render_latent_path: Path | None = None
         if isinstance(render_latent_name, str) and render_latent_name:
@@ -1735,10 +1843,15 @@ def _resolve_h3_combine_clips(
             except (FileNotFoundError, ValueError):
                 render_latent_path = None
         render_latent_hash = str(generation.get("render_latent_hash", "") or "")
-        if not render_latent_hash and render_latent_path is not None and render_latent_path.is_file():
-            render_latent_hash = h3_latent_file_sha256(render_latent_path)
+        if joint_decode and render_latent_path is not None and render_latent_path.is_file():
+            current_hash = h3_artifact_file_sha256(render_latent_path)
+            if render_latent_hash and render_latent_hash != current_hash:
+                raise ValueError(f"Segment {index + 1} has a damaged or replaced render_latent. Regenerate the segment.")
+            render_latent_hash = current_hash
         raw_summary = generation.get("render_latent_summary")
-        raw_streams = raw_summary.get("streams", ()) if isinstance(raw_summary, dict) else ()
+        raw_streams = generation.get("latent_streams")
+        if not isinstance(raw_streams, (list, tuple)):
+            raw_streams = raw_summary.get("streams", ()) if isinstance(raw_summary, dict) else ()
         render_latent_streams = tuple(
             stream for stream in raw_streams if isinstance(stream, dict)
         )
@@ -1754,7 +1867,7 @@ def _resolve_h3_combine_clips(
             valid_frame_start + source_count,
         )
         audio_source = str(
-            generation.get("audio_source")
+            saved_audio_source
             or ("locked" if audio_locked else "generated")
         )
         has_windows = bool(generation.get("has_windows")) or bool(
@@ -1782,11 +1895,14 @@ def _resolve_h3_combine_clips(
                 render_latent_streams=render_latent_streams,
                 parent_segment_index=_optional_int(generation.get("parent_segment_index")),
                 parent_generation_id=_optional_int(generation.get("parent_generation_id")),
+                parent_render_latent_hash=str(generation.get("parent_render_latent_hash", "") or ""),
                 valid_frame_start=valid_frame_start,
                 valid_frame_end_exclusive=valid_frame_end_exclusive,
                 requested_overlap_frames=_frame_value(generation.get("requested_overlap_frames"), 0),
                 actual_overlap_frames=_frame_value(generation.get("actual_overlap_frames"), 0),
-                valid_start_video_step=_frame_value(generation.get("valid_start_video_step"), 0),
+                valid_start_video_step=_frame_value(
+                    generation.get("valid_start_video_step", generation.get("overlap_video_steps")), 0,
+                ),
                 valid_end_video_step=_frame_value(generation.get("valid_end_video_step"), 0),
                 video_cut_aligned=bool(generation.get("video_cut_aligned", False)),
                 audio_source=audio_source,
@@ -1872,18 +1988,29 @@ def h3_project_combine_fingerprint(
     safe_name = safe_h3_project_name(project_name)
     manifest_mtime = 0
     manifest_size = 0
+    asset_revisions = []
     try:
         manifest_path = h3_project_directory(safe_name) / "project.json"
         if manifest_path.is_file():
             stat = manifest_path.stat()
             manifest_mtime = stat.st_mtime_ns
             manifest_size = stat.st_size
+            project_dir = manifest_path.parent
+            cache_dir = project_dir / ".joint_decode_cache"
+            assets = list(project_dir.glob("render_latent_*.safetensors"))
+            if cache_dir.is_dir():
+                assets.extend(cache_dir.glob("*.mp4"))
+                assets.extend(asset for asset in cache_dir.glob("*.json") if asset.name != "joint_decode_report.json")
+            for asset in sorted(assets):
+                stat = asset.stat()
+                asset_revisions.append((asset.name, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size))
     except (OSError, ValueError):
-        pass
+        logger.debug("Could not read H3 project revisions for %s", safe_name, exc_info=True)
     payload = {
         "project_name": safe_name,
         "manifest_mtime": manifest_mtime,
         "manifest_size": manifest_size,
+        "asset_revisions": asset_revisions,
         "upstream_loader_signature": upstream_loader_signature,
         "project_data": (
             project_data
@@ -1994,7 +2121,9 @@ def compose_h3_project_video(
             upstream_loader_signature=upstream_loader_signature,
         )
 
-    fps_num = max(1, round(frame_rate))
+    from fractions import Fraction
+
+    fps_ratio = Fraction(str(frame_rate)).limit_denominator(100_000)
     timeline_segments: list[dict[str, Any]] = []
     group_results: list[dict[str, Any]] = []
 
@@ -2047,8 +2176,8 @@ def compose_h3_project_video(
             stitched = stitch_joint_group_latents(
                 group,
                 loaded_latents,
-                fps_num=fps_num,
-                fps_den=1,
+                fps_num=fps_ratio.numerator,
+                fps_den=fps_ratio.denominator,
             )
             del loaded_latents
             target_mp4, _ = joint_cache_paths(project_dir, group.cache_key)

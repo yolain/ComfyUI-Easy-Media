@@ -62,6 +62,18 @@ def _av_latent(video_steps: int, *, height: int = 2, width: int = 2) -> dict:
     return {"samples": _NestedTensor((video, audio))}
 
 
+def test_context_sample_span_uses_available_history_and_enforces_window_limit(monkeypatch):
+    from test_minimax_node import _load_minimax_node
+
+    _load_minimax_node(monkeypatch)
+    node = sys.modules["easy_media.nodes.project"].EasyH3ContextSampleSpan
+    history = _av_latent(7)
+    assert node.execute(124, 56, history).values == (158, 22)
+    with pytest.raises(ValueError, match="396 frames including context"):
+        node.execute(362, 22, history)
+    assert node.execute(362, 22, history, has_windows=True, preserve_source_timing=True).values == (396, 22)
+
+
 # --- CTX-01 / CTX-02 / CTX-03: Dynamic Context Span Planner ---
 
 @pytest.mark.parametrize(
@@ -312,8 +324,9 @@ def test_joint_proxy_decode_node_falls_back_when_tae_missing_or_broken(monkeypat
 
 # --- LAT-01: Full render_latent persistence, VAE fingerprint, and project graph expansion ---
 
+@pytest.mark.parametrize("changed_prefix", [False, True])
 def test_project_artifact_persists_render_latent_lineage_and_extended_context_overlap(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, changed_prefix,
 ):
     from test_minimax_node import _load_minimax_node
 
@@ -386,6 +399,9 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
         sample_rate = 32000
         hop_length = 800
 
+        def state_dict(self):
+            return {"weights": torch.ones(1)}
+
     render0 = _av_latent(37)  # 124 frames
     ctx0 = core.extract_direct_context_latent(render0, 124, context_length="39")
     module.EasyH3ProjectArtifact.execute(
@@ -400,7 +416,8 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
         seed=42,
         render_latent=render0,
         context_length="39",
-        joint_metadata=json.dumps({"valid_frame_start": 0, "valid_frame_end_exclusive": 124, "video_cut_aligned": True}),
+        joint_metadata=json.dumps(plan_context_span(124).to_metadata()),
+        render_valid_frames=124,
         preview_decoder="tae",
         vae=_FakeVAE(),
         audio_vae=_FakeAudioVAE(),
@@ -416,6 +433,12 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
 
     # Segment 1 records parent_segment_index=0, parent_generation_id=1
     render1 = _av_latent(47)
+    prior_video, prior_audio = ctx0["samples"].unbind()
+    video, audio = render1["samples"].unbind()
+    video[:, :, :prior_video.shape[2]].copy_(prior_video)
+    audio[..., :prior_audio.shape[-1]].copy_(prior_audio)
+    if changed_prefix:
+        video[:, :, 0] += 1
     module.EasyH3ProjectArtifact.execute(
         project_name="joint-demo",
         project_save="new",
@@ -428,7 +451,11 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
         seed=43,
         render_latent=render1,
         context_length="22",
-        joint_metadata=json.dumps({"requested_overlap_frames": 39, "actual_overlap_frames": 39}),
+        joint_metadata=json.dumps(plan_context_span(
+            119, continuity_mode="context", requested_overlap_frames=56,
+        ).to_metadata(timeline_start_frame=124)),
+        render_trim_frames=39,
+        render_valid_frames=119,
         preview_decoder="tae",
         vae=_FakeVAE(),
         audio_vae=_FakeAudioVAE(),
@@ -443,7 +470,29 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
     assert gen0["audio_vae_id"]
     assert gen1["parent_segment_index"] == 0
     assert gen1["parent_generation_id"] == 1
-    assert gen1["requested_overlap_frames"] == 39
+    assert gen1["requested_overlap_frames"] == 56
+    assert gen1["actual_overlap_frames"] == 39
+    assert gen1["valid_start_video_step"] == 12
+    assert gen1["valid_frame_end_exclusive"] == 158
+    assert gen1["snapped_from_history"] is True
+
+    import easy_media.utils.h3_project as project
+
+    monkeypatch.setattr(
+        sys.modules["easy_media.utils.video"], "ffprobe_info",
+        lambda path: {"has_video": True, "frame_count": 124 if "video_0" in path else 119},
+        raising=False,
+    )
+    _, plan = project.plan_h3_project_joint_decode("joint-demo")
+    assert not plan.errors
+    if changed_prefix:
+        assert "parent_render_latent_hash" not in gen1
+        assert [group.mode for group in plan.groups] == ["formal_vae_halo", "formal_vae_halo"]
+        assert plan.groups[1].break_reasons == ("unverified_overlap_prefix",)
+    else:
+        assert gen1["parent_render_latent_hash"] == gen0["render_latent_hash"]
+        assert [group.mode for group in plan.groups] == ["joint_chain"]
+        assert plan.groups[0].clips[1].video_stream_signature() == ((1, 24, 2, 2), "float32")
 
 
 def test_multitrack_project_graph_uses_dynamic_overlap_and_tae_proxy_without_full_vae_on_aligned_joint_segments(
@@ -523,14 +572,14 @@ def test_multitrack_project_graph_uses_dynamic_overlap_and_tae_proxy_without_ful
     assert by_id["artifact_0"]["inputs"]["context_length"] == "39"
     assert "render_latent" in by_id["artifact_0"]["inputs"]
 
-    # Segment 1: overlap=39 -> extra generation frames = 34 + (39 - 22) = 51!
-    assert by_id["context_length_1"]["inputs"]["expression"] == "a + 51"
+    assert by_id["context_length_1"]["class_type"] == "easy h3ContextSampleSpan"
+    assert by_id["context_length_1"]["inputs"]["requested_overlap"] == 39
     assert by_id["hard_motion_context_1"]["inputs"]["context_length"] == "39"
     assert "joint_proxy_decode_1" in by_id
     assert "render_latent" in by_id["artifact_1"]["inputs"]
-    # Last segment (no next context consumer) -> also skips Full VAEDecode!
+    # The proxy stays on TAE. Official pixels reconstruct the outgoing non-grid context.
     assert "decode_video_1" not in by_id
-    assert "joint_context_video_decode_1" not in by_id
+    assert "joint_context_video_decode_1" in by_id
 
 
 def test_multitrack_project_graph_uses_official_vae_fallback_for_non_grid_context_boundary(

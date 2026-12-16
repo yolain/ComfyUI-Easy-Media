@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import types
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,7 @@ def _clip(
         ),
         parent_segment_index=parent_seg,
         parent_generation_id=parent_gen,
+        parent_render_latent_hash=f"hash-{parent_seg}-{parent_gen}" if parent_seg is not None else "",
         valid_frame_start=valid_start,
         valid_frame_end_exclusive=v_end,
         requested_overlap_frames=overlap,
@@ -232,6 +234,10 @@ def test_dec02_breaks_on_shot_drift_lineage_trim_and_missing_render_latent(tmp_p
     assert "continuity_mode:shot" in plan.groups[3].break_reasons
     assert "trimmed_boundary" in plan.groups[4].break_reasons
 
+    no_parent = replace(c4_trimmed, source_start_frame=0, parent_generation_id=None)
+    no_parent_plan = plan_joint_decode_groups("demo", [c3_shot, no_parent], width=1344, height=768, fps=24.0)
+    assert no_parent_plan.groups[1].break_reasons == ("missing_parent_generation",)
+
     # Missing render_latent MUST produce an explicit error — NEVER silently export TAE preview!
     c_missing = _clip(tmp_path, 5, joint=True, create_latent=False)
     err_plan = plan_joint_decode_groups("demo", [c_missing], width=1344, height=768, fps=24.0)
@@ -315,7 +321,7 @@ def _setup_joint_project_on_disk(
                 str(project_dir / f"render_latent_{idx}_1.safetensors"),
             )
 
-    from utils.h3_project import h3_latent_file_sha256
+    from utils.h3_project import h3_artifact_file_sha256
 
     gen0 = {
         "video": "video_0_1.mp4",
@@ -334,7 +340,7 @@ def _setup_joint_project_on_disk(
             "joint_decode": True,
             "preview_decoder": "tae",
             "render_latent": "render_latent_0_1.safetensors",
-            "render_latent_hash": h3_latent_file_sha256(project_dir / "render_latent_0_1.safetensors"),
+            "render_latent_hash": h3_artifact_file_sha256(project_dir / "render_latent_0_1.safetensors"),
             "render_latent_summary": {"streams": [{"shape": [1, 24, 7, 2, 2], "dtype": "float32"}]},
             "valid_frame_start": 0,
             "valid_frame_end_exclusive": 22,
@@ -351,10 +357,11 @@ def _setup_joint_project_on_disk(
             "joint_decode": True,
             "preview_decoder": "tae",
             "render_latent": "render_latent_1_1.safetensors",
-            "render_latent_hash": h3_latent_file_sha256(project_dir / "render_latent_1_1.safetensors"),
+            "render_latent_hash": h3_artifact_file_sha256(project_dir / "render_latent_1_1.safetensors"),
             "render_latent_summary": {"streams": [{"shape": [1, 24, 17, 2, 2], "dtype": "float32"}]},
             "parent_segment_index": 0,
             "parent_generation_id": 1,
+            "parent_render_latent_hash": gen0["render_latent_hash"],
             "valid_frame_start": 22,
             "valid_frame_end_exclusive": 44,
             "requested_overlap_frames": 22,
@@ -516,13 +523,14 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
     vae_calls = 0
     audio_calls = 0
 
-    class _OfficialVideoVAE:
+    class _OfficialVideoVAE(torch.nn.Module):
         clip_length = 17
         noncausal = False
 
         def __init__(self, tag: str):
-            self.tag = tag
-            self.latents_mean = torch.full((24,), 1.0 if tag == "v1" else 2.0)
+            super().__init__()
+            self.register_buffer("decoder_weights", torch.full((24,), 1.0 if tag == "v1" else 2.0))
+            self.latents_mean = torch.zeros(24)
             self.latents_std = torch.ones(24)
 
         def decode(self, z: torch.Tensor) -> torch.Tensor:
@@ -532,21 +540,29 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
             t_px = ((z.shape[2] - 2) // 5) * 17 + 5
             return torch.full((1, t_px, 64, 32, 3), 0.5, dtype=torch.float32)
 
-    class _OfficialAudioVAE:
+    class _OfficialAudioVAE(torch.nn.Module):
         sample_rate = 32000
         hop_length = 800
+
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("decoder_weights", torch.ones(1))
 
         def decode(self, z: torch.Tensor) -> torch.Tensor:
             nonlocal audio_calls
             audio_calls += 1
             return torch.zeros((1, 2, z.shape[-1] * 800), dtype=torch.float32)
 
-    prompt_v1 = {
-        "10": {"class_type": "easy fastModelLoader", "inputs": {"vae_name": "h3_vae_v1.safetensors"}},
+    vae_file = tmp_path / "h3_vae.safetensors"
+    vae_file.write_bytes(b"v1")
+    monkeypatch.setattr(module.folder_paths, "get_full_path", lambda _category, name: str(tmp_path / name), raising=False)
+    prompt = {
+        "9": {"class_type": "VAELoader", "inputs": {"vae_name": vae_file.name}},
+        "10": {"class_type": "easy modelLoaderPack", "inputs": {"vae": ["9", 0]}},
         "20": {"class_type": "easy multitrackProjectVideoCombine", "inputs": {"model_loader": ["10", 0]}},
     }
     module.EasyMultiTrackProjectVideoCombine.hidden = types.SimpleNamespace(
-        unique_id="20", prompt=prompt_v1, extra_pnginfo=None
+        unique_id="20", prompt=prompt, extra_pnginfo=None
     )
 
     # 1) Cache MISS -> check_lazy_status requests ["model_loader"]
@@ -589,14 +605,18 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
     report2 = json.loads(report_path.read_text(encoding="utf-8"))
     assert report2["results"][0]["status"] == "cache_hit"
 
-    # 4) Swap VAE in upstream model_loader -> fingerprint changes AND cache MISS -> requests model_loader!
-    prompt_v2 = {
-        "10": {"class_type": "easy fastModelLoader", "inputs": {"vae_name": "h3_vae_v2.safetensors"}},
-        "20": {"class_type": "easy multitrackProjectVideoCombine", "inputs": {"model_loader": ["10", 0]}},
-    }
-    module.EasyMultiTrackProjectVideoCombine.hidden = types.SimpleNamespace(
-        unique_id="20", prompt=prompt_v2, extra_pnginfo=None
-    )
+    # 4) Damaged nonempty cache files must miss, even with the same size.
+    data = {"project_name": "joint-combine", "clips": []}
+    cached = next((project_dir / ".joint_decode_cache").glob("*.mp4"))
+    before_damage = module.EasyMultiTrackProjectVideoCombine.fingerprint_inputs("joint-combine", data)
+    cached.write_bytes(b"x" * cached.stat().st_size)
+    assert module.EasyMultiTrackProjectVideoCombine.check_lazy_status("joint-combine", data) == ["model_loader"]
+    assert module.EasyMultiTrackProjectVideoCombine.fingerprint_inputs("joint-combine", data) != before_damage
+    module.EasyMultiTrackProjectVideoCombine.execute("joint-combine", data, model_loader=loader_v1)
+    assert vae_calls == audio_calls == 2
+
+    # 5) Replacing same-named VAE contents and changing only the weight values invalidates the cache.
+    vae_file.write_bytes(b"v2")
     fp_v2 = module.EasyMultiTrackProjectVideoCombine.fingerprint_inputs(
         "joint-combine", {"project_name": "joint-combine", "clips": []}
     )
@@ -609,8 +629,9 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
     module.EasyMultiTrackProjectVideoCombine.execute(
         "joint-combine", {"project_name": "joint-combine", "clips": []}, model_loader=loader_v2
     )
-    assert vae_calls == 2
-    assert audio_calls == 2
+    assert vae_calls == audio_calls == 3
+    assert len(list((project_dir / ".joint_decode_cache").glob("*.mp4"))) == 2
+
 
 
 def test_loader04_locked_audio_joint_combine_does_not_require_audio_vae(monkeypatch, tmp_path):
@@ -690,6 +711,35 @@ def test_loader04_locked_audio_joint_combine_does_not_require_audio_vae(monkeypa
     assert segs[1]["audio_source"].endswith("audio_1_1.wav")
 
 
+@pytest.mark.parametrize("save_mode", ["new", "override"])
+def test_replacement_video_takes_precedence_over_joint_render_latent(monkeypatch, tmp_path, save_mode):
+    from test_minimax_node import _load_minimax_node
+
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setenv("EASY_MEDIA_TEST_PROJECT_OUTPUT", str(tmp_path))
+    monkeypatch.setattr(module.folder_paths, "get_output_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        sys.modules["easy_media.utils.video"], "ffprobe_info",
+        lambda _: {"has_video": True, "frame_count": 22, "fps": 24.0},
+        raising=False,
+    )
+    project_dir = _setup_joint_project_on_disk(tmp_path)
+    from easy_media.utils import h3_project, h3_project_video
+
+    monkeypatch.setattr(
+        h3_project_video, "_stage_replacement_video",
+        lambda video, original, audio, staged: staged.write_bytes(video),
+    )
+    h3_project_video.save_h3_project_videos("joint-combine", 1, 1, [b"edited media"], project_save=save_mode)
+    _, plan = h3_project.plan_h3_project_joint_decode("joint-combine")
+    assert not plan.errors
+    edited, remaining = plan.groups
+    assert edited.mode == "passthrough_video"
+    assert edited.clips[0].video_path.read_bytes() == b"edited media"
+    assert remaining.mode == "formal_vae_halo"
+    assert (project_dir / "render_latent_0_1.safetensors").is_file()
+
+
 def test_upstream_loader_signature_tracks_nested_subgraph_changes():
     prompt_a = {
         "1": {"class_type": "VAELoader", "inputs": {"vae_name": "vae_a.safetensors"}},
@@ -747,4 +797,3 @@ def test_encode_decoded_group_to_mp4_real_ffmpeg_streams_rgb_and_audio(tmp_path)
     assert info["frame_count"] == 12
     assert info["width"] == 32
     assert info["height"] == 32
-

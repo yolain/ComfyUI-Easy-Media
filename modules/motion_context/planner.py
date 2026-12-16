@@ -220,6 +220,7 @@ class ContextSpanPlan:
             "tail_discard_frames": self.tail_discard_frames,
             "video_start_phase": self.video_start_phase,
             "overlap_video_steps": self.overlap_video_steps,
+            "valid_start_video_step": self.overlap_video_steps,
             "valid_end_video_step": self.valid_end_video_step,
             "video_cut_aligned": self.video_cut_aligned,
             "direct_latent_context_extractable": self.direct_latent_context_extractable,
@@ -238,6 +239,51 @@ class ContextSpanPlan:
             "stitch_eligible": self.stitch_eligible,
             "stitch_block_reason": self.stitch_block_reason,
         }
+
+
+def realized_context_span_metadata(
+    planned: dict[str, Any],
+    *,
+    trim_frames: int,
+    valid_frames: int,
+    sampled_video_steps: int,
+    sampled_audio_ticks: int,
+) -> dict[str, Any]:
+    """Record the sampled tensors and the exact frame interval used for delivery."""
+    sampled_frames = h3_pixel_frames(sampled_video_steps)
+    valid_end = trim_frames + valid_frames
+    if trim_frames < 0 or valid_frames < 1 or valid_end > sampled_frames:
+        raise ValueError(f"H3 delivery range [{trim_frames}, {valid_end}) exceeds {sampled_frames} sampled frames")
+    start_step = h3_steps_for_frames(trim_frames)
+    end_step = h3_steps_for_frames(valid_end)
+    aligned = end_step is not None and end_step % H3_TOKENS_PER_CHUNK == 2
+    tick_start, tick_end = h3_audio_tick_range(trim_frames, valid_end)
+    timeline_start = int(planned.get("timeline_start_frame", 0))
+    geiru = planned.get("geiru_drop") is True
+    tail_frames = sampled_frames - valid_end
+    return {
+        **planned,
+        "actual_overlap_frames": trim_frames,
+        "snapped_from_history": trim_frames < int(planned.get("requested_overlap_frames", trim_frames)),
+        "target_valid_frames": valid_frames,
+        "sampled_frames": sampled_frames,
+        "sampled_video_steps": sampled_video_steps,
+        "sampled_audio_ticks": sampled_audio_ticks,
+        "valid_frame_start": trim_frames,
+        "valid_frame_end_exclusive": valid_end,
+        "tail_discard_frames": tail_frames,
+        "valid_start_video_step": start_step,
+        "overlap_video_steps": start_step,
+        "valid_end_video_step": end_step,
+        "video_cut_aligned": aligned,
+        "timeline_end_frame_exclusive": timeline_start + valid_frames,
+        "audio_tick_start": tick_start,
+        "audio_tick_end_exclusive": tick_end,
+        "geiru_join_frame": valid_end if geiru else None,
+        "geiru_available_tail_frames": tail_frames if geiru else 0,
+        "geiru_available_tail_ticks": max(0, min(GEIRU_AUDIO_TAIL_STEPS, sampled_audio_ticks - tick_end)) if geiru else 0,
+        "reference_time_offset_frames": trim_frames,
+    }
 
 
 def plan_context_span(
@@ -265,7 +311,7 @@ def plan_context_span(
     elif mode == "context_swap":
         mode = "context_drift"
 
-    uses_context = mode in {"context", "context_drift"} and not has_windows
+    uses_context = mode in {"context", "context_drift"}
     if not uses_context:
         requested = 0
         actual_overlap = 0

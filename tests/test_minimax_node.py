@@ -1989,8 +1989,8 @@ def test_h3_project_context_loads_saved_passthrough_shot_tail(monkeypatch):
         for node in result.expand.values()
     )
     assert any(
-        node["class_type"] == "ComfyMathExpression"
-        and node["inputs"]["expression"] == "a + 34"
+        node["class_type"] == "easy h3ContextSampleSpan"
+        and node["inputs"]["requested_overlap"] == 22
         for node in result.expand.values()
     )
     artifact = _graph_node(result, "easy h3ProjectArtifact")
@@ -2870,6 +2870,8 @@ def test_h3_project_artifact_schema(monkeypatch):
         "preview_decoder",
         "vae",
         "audio_vae",
+        "render_trim_frames",
+        "render_valid_frames",
     ]
     assert artifact_inputs["render_latent"].kwargs["optional"] is True
     assert artifact_inputs["joint_metadata"].kwargs["optional"] is True
@@ -3615,7 +3617,7 @@ def test_multitrack_h3_selflift_supports_context_and_locked_audio(
         node_id
         for node_id, node in result.expand.items()
         if node["class_type"] == "easy minimaxH3AudioLock"
-        and node["inputs"]["prepend_frames"] == 22
+        and node["inputs"]["prepend_frames"] != 0
     )
     context_type = (
         "easy MiniMaxH3MotionContextHard"
@@ -4635,16 +4637,17 @@ def test_multitrack_h3_geiru_keeps_the_same_sample_length_and_trims(monkeypatch,
     _, shot_tail = graph_node("trim_hires_context_latent_0")
     assert "geiru_source" not in shot_tail["inputs"]
     length_id, length_node = graph_node("context_length_1")
-    assert length_node["inputs"]["expression"] == "a + 34"
+    assert length_node["class_type"] == "easy h3ContextSampleSpan"
+    assert length_node["inputs"]["requested_overlap"] == 22
     _, cache = graph_node("conditioning_cache_1")
-    assert cache["inputs"]["generation_frames"] == [length_id, 1]
+    assert cache["inputs"]["generation_frames"] == [length_id, 0]
     _, delivery = graph_node("motion_context_trim_1")
-    assert delivery["inputs"]["output_frames"] == length_node["inputs"]["values.a"]
+    assert delivery["inputs"]["output_frames"] == length_node["inputs"]["valid_frames"]
     latent_trim_id, latent_trim = graph_node("trim_hires_context_latent_1")
     assert "geiru_source" in latent_trim["inputs"]
     _, artifact = graph_node("artifact_1")
     assert artifact["inputs"]["geiru_drop"] is True
-    assert artifact["inputs"]["geiru_context_frames"] == 22
+    assert artifact["inputs"]["geiru_context_frames"] == [length_id, 1]
     assert artifact["inputs"]["context_latent"] == [latent_trim_id, 0]
 
     motion = _graph_node(output, "easy MiniMaxH3MotionContextHard")
@@ -4666,7 +4669,7 @@ def test_multitrack_h3_geiru_keeps_the_same_sample_length_and_trims(monkeypatch,
         node for node_id, node in regular_output.expand.items()
         if node_id.endswith("context_length_1")
     )
-    assert regular_length["inputs"]["expression"] == "a + 34"
+    assert regular_length["inputs"]["requested_overlap"] == 22
     regular_motion = _graph_node(regular_output, "easy MiniMaxH3MotionContextHard")
     assert regular_motion["inputs"]["context_length"] == "22"
     assert "geiru_drop" not in regular_motion["inputs"]
@@ -4692,7 +4695,7 @@ def test_multitrack_h3_geiru_keeps_explicit_last_frame_targets(monkeypatch, task
     assert motion["inputs"]["geiru_drop"] is True
     assert motion["inputs"]["context_length"] == "22"
     length = next(node for name, node in output.expand.items() if name.endswith("context_length_1"))
-    assert length["inputs"]["expression"] == "a + 34"
+    assert length["inputs"]["requested_overlap"] == 22
 
 
 def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
@@ -4755,29 +4758,16 @@ def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
         for node_id, node in result.expand.items()
         if node["class_type"] == "easy minimaxH3AudioLock"
     ]
-    assert [node["inputs"]["prepend_frames"] for _, node in audio_locks] == [0, 22]
-    context_audio_lock_id = next(
-        node_id
-        for node_id, node in audio_locks
-        if node["inputs"]["prepend_frames"] == 22
-    )
-    assert motion["inputs"]["latent"] == [context_audio_lock_id, 0]
-    math_id, math_node = next(
+    span_id, span = next(
         (node_id, node)
         for node_id, node in result.expand.items()
-        if node["class_type"] == "ComfyMathExpression"
+        if node["class_type"] == "easy h3ContextSampleSpan"
     )
-    context_conditioning = next(
-        node
-        for node in nodes
-        if node["class_type"] == "easy minimaxH3ToVideo"
-        and node["inputs"]["length"] == [math_id, 1]
-    )
-    assert math_node["inputs"]["expression"] == "a + 34"
-    task_length_link = math_node["inputs"]["values.a"]
-    assert task_length_link == 124
-    assert "a" not in math_node["inputs"]
-    assert context_conditioning["inputs"]["length"] == [math_id, 1]
+    assert [node["inputs"]["prepend_frames"] for _, node in audio_locks] == [0, [span_id, 1]]
+    assert motion["inputs"]["latent"] == [audio_locks[1][0], 0]
+    assert span["inputs"]["requested_overlap"] == 22
+    assert span["inputs"]["valid_frames"] == 120
+    assert any(node["class_type"] == "easy minimaxH3ToVideo" and node["inputs"]["length"] == [span_id, 0] for node in nodes)
     trim = next(
         node
         for node in nodes
@@ -5352,7 +5342,11 @@ def test_multitrack_h3_consecutive_context_uses_previous_trimmed_latent(monkeypa
         node["inputs"]["prepend_frames"]
         for node in result.expand.values()
         if node["class_type"] == "easy minimaxH3AudioLock"
-    ] == [0, 22, 22]
+    ] == [0, *[
+        [node_id, 1]
+        for node_id, node in result.expand.items()
+        if node["class_type"] == "easy h3ContextSampleSpan"
+    ]]
 
 
 def test_multitrack_h3_loop_start_loads_previous_project_context(monkeypatch):
@@ -5885,6 +5879,47 @@ def test_h3_project_artifact_shot_saves_outgoing_context(monkeypatch, tmp_path):
     )
     assert context_path.exists()
     assert context_path.read_bytes() != old_context
+
+
+@pytest.mark.parametrize("failure", ["latent", "manifest"])
+def test_h3_project_artifact_override_rolls_back_every_published_file(monkeypatch, tmp_path, failure):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(module.folder_paths, "get_output_directory", lambda: str(tmp_path))
+    project_dir = tmp_path / "easy_media/projects/demo"
+    project_dir.mkdir(parents=True)
+    stage = project_dir / ".stage.mp4"
+    stage.write_bytes(b"old media")
+    info = _h3_project_inputs()["tracks_info"][0]
+    previous = _h3_context_latent(1)
+    module.EasyH3ProjectArtifact.execute("demo", "new", 0, previous, info, video_path=str(stage), render_latent=previous)
+    assets = {path.name: path.read_bytes() for path in project_dir.iterdir()}
+    stage.write_bytes(b"new media")
+
+    if failure == "latent":
+        original_save = module.save_h3_latent
+
+        def fail_save(latent, destination):
+            if destination.name.startswith("render_latent_"):
+                raise OSError("disk write failed")
+            original_save(latent, destination)
+
+        monkeypatch.setattr(module, "save_h3_latent", fail_save)
+    else:
+        original_replace = Path.replace
+
+        def fail_publish(source, destination):
+            if destination == project_dir / "project.json":
+                raise OSError("disk write failed")
+            return original_replace(source, destination)
+
+        monkeypatch.setattr(Path, "replace", fail_publish)
+
+    with pytest.raises(OSError, match="disk write failed"):
+        module.EasyH3ProjectArtifact.execute(
+            "demo", "override", 0, _h3_context_latent(2), info,
+            video_path=str(stage), render_latent=_h3_context_latent(2),
+        )
+    assert {path.name: path.read_bytes() for path in project_dir.iterdir() if path != stage} == assets
 
 
 def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
@@ -7375,9 +7410,12 @@ def test_locked_media_preserves_source_span_in_both_passes(
     for index, node in enumerate(conditioning):
         length = node["inputs"]["length"]
         if index == 1 and continuity != "shot":
-            expression = graph[length[0]]["inputs"]
-            assert expression["values.a"] == expected_generated
-            assert expression["expression"] == "a + 34"
+            span = graph[length[0]]
+            assert span["class_type"] == "easy h3ContextSampleSpan"
+            assert span["inputs"]["valid_frames"] == duration
+            assert span["inputs"]["preserve_source_timing"] is True
+            assert span["inputs"]["requested_overlap"] == 22
+            assert length[1] == 0
         else:
             assert length == expected_generated
         if track_type == "video":

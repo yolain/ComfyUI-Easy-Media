@@ -1,14 +1,11 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import tempfile
 import time
 from collections import Counter
-from contextlib import ExitStack
 from pathlib import Path
-from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -23,6 +20,7 @@ from .h3_project import (
     h3_project_task_layout,
     h3_window_layout_matches,
     load_h3_latent,
+    publish_h3_project_artifacts,
     save_h3_latent,
 )
 from .minimax import H3_VAE_FRAME_REMAINDER, H3_VAE_TOKENS_PER_CHUNK
@@ -30,9 +28,6 @@ from .video import ffprobe_info, render_single_video_segment_with_ffmpeg
 
 if TYPE_CHECKING:
     from comfy_api.latest import Input
-
-
-_project_video_write_lock = Lock()
 
 
 def _active_video_generations(
@@ -201,8 +196,8 @@ def save_h3_project_videos(
     manifest_path = project_dir / "project.json"
     if project_dir.is_symlink() or manifest_path.is_symlink():
         raise ValueError("Project paths must not be symbolic links")
+    original_manifest = manifest_path.read_text(encoding="utf-8")
     _, manifest = _load_h3_manifest(project_name)
-    original_manifest = json.dumps(manifest)
     targets = _active_video_generations(manifest, segment_start_number, segment_count)
     if segment_count > 0:
         videos = videos[:segment_count]
@@ -265,6 +260,10 @@ def save_h3_project_videos(
             _stage_replacement_video(videos[position], original, locked_audio, staging / filename)
             artifacts[destination] = staging / filename
             generation["video"] = filename
+            if source_generation.get("joint_decode") is True or source_generation.get("render_latent"):
+                # The edited video is now the authoritative export source. Keep the
+                # original latent and context available to project recovery tools.
+                generation["joint_decode"] = False
             if latents is not None:
                 latent_filename = f"context_latent_{index}_{key}.safetensors"
                 destination = project_dir / latent_filename
@@ -303,25 +302,8 @@ def save_h3_project_videos(
 
         manifest["updated_at"] = now
         manifest.pop("last_render", None)
-        staged_manifest = staging / "project.json"
-        staged_manifest.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-        with _project_video_write_lock, ExitStack() as rollback:
-            if json.dumps(_load_h3_manifest(project_name)[1]) != original_manifest:
-                raise RuntimeError("The H3 project changed while the replacement videos were being prepared")
-            for destination, staged in artifacts.items():
-                if create_generation:
-                    os.link(staged, destination)
-                    rollback.callback(destination.unlink, missing_ok=True)
-                    continue
-                if destination.is_symlink():
-                    raise ValueError(f"Project artifact must not be a symbolic link: {destination.name}")
-                if destination.exists():
-                    backup = staging / f"{destination.name}.backup"
-                    os.link(destination, backup)
-                    rollback.callback(backup.replace, destination)
-                else:
-                    rollback.callback(destination.unlink, missing_ok=True)
-                staged.replace(destination)
-            staged_manifest.replace(manifest_path)
-            rollback.pop_all()
+        publish_h3_project_artifacts(
+            manifest_path, original_manifest, manifest, staging, artifacts,
+            overwrite=not create_generation,
+        )
     return targets[0][0]

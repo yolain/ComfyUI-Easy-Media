@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
@@ -28,6 +30,7 @@ from ..modules.motion_context.core import (
     trim_motion_context_latent,
 )
 from ..modules.motion_context.drift_control_av import apply_context_swap_drift_control
+from ..modules.motion_context.planner import realized_context_span_metadata
 from ..utils import log_node_info, log_stage_time, synchronize_execution_device
 from ..utils.h3_codecopsd import CodecReferences, codec_reader
 from ..utils.h3_vlm import ReferenceRun
@@ -36,11 +39,13 @@ from ..utils.h3_project import (
     choose_h3_generation,
     compact_h3_task_segments,
     h3_context_latent_filename,
-    h3_latent_file_sha256,
+    h3_artifact_file_sha256,
     h3_latent_stream_summary,
     h3_vae_fingerprint,
     load_h3_latent,
+    matching_h3_parent_render_hash,
     parse_tracks_info,
+    publish_h3_project_artifacts,
     safe_h3_project_name,
     save_h3_latent,
     save_h3_audio,
@@ -2974,6 +2979,8 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 io.String.Input("preview_decoder", default="", optional=True),
                 io.Vae.Input("vae", optional=True),
                 io.Vae.Input("audio_vae", optional=True),
+                io.Int.Input("render_trim_frames", default=0, min=0, optional=True),
+                io.Int.Input("render_valid_frames", min=1, optional=True),
             ],
             hidden=[io.Hidden.extra_pnginfo],
             outputs=[io.String.Output("project_name")],
@@ -3005,6 +3012,8 @@ class EasyH3ProjectArtifact(io.ComfyNode):
         preview_decoder: str = "",
         vae: Any | None = None,
         audio_vae: Any | None = None,
+        render_trim_frames: int = 0,
+        render_valid_frames: int | None = None,
     ) -> io.NodeOutput:
         del previous
         safe_name = safe_h3_project_name(project_name)
@@ -3022,237 +3031,211 @@ class EasyH3ProjectArtifact(io.ComfyNode):
             )
         if continuity_mode == "context_swap":
             continuity_mode = "context_drift"
-        generation = choose_h3_generation(
-            project_dir,
-            int(segment_index),
-            project_save == "override",
-        )
-
+        manifest_path = project_dir / "project.json"
+        if project_dir.is_symlink() or manifest_path.is_symlink():
+            raise ValueError("Project paths must not be symbolic links")
+        original_manifest = manifest_path.read_text(encoding="utf-8") if manifest_path.exists() else None
+        manifest = json.loads(original_manifest) if original_manifest is not None else {}
+        if not isinstance(manifest, dict):
+            raise ValueError(f"H3 project manifest must be an object: {manifest_path}")
+        parsed_joint = json.loads(joint_metadata) if joint_metadata else {}
+        if not isinstance(parsed_joint, dict):
+            raise ValueError("joint_metadata must be a JSON object")
+        generation = choose_h3_generation(project_dir, int(segment_index), project_save == "override")
         info = parse_tracks_info(tracks_info)
         audio_only = (info["width"], info["height"]) == (32, 32)
-        if audio_only:
-            target_media = project_dir / f"audio_{int(segment_index)}_{generation}.wav"
+        source_video = None
+
+        with tempfile.TemporaryDirectory(prefix=".save-h3-segment-", dir=project_dir) as temporary:
+            staging = Path(temporary)
+            artifacts: dict[Path, Path] = {}
+            if audio_only:
+                target_media = project_dir / f"audio_{int(segment_index)}_{generation}.wav"
+                save_h3_audio(audio, staging / target_media.name)
+            else:
+                source_video = _h3_project_source_path(str(video_path), output_dir)
+                if not source_video.is_file():
+                    raise FileNotFoundError(f"Staged H3 video was not found: {source_video}")
+                target_media = project_dir / f"video_{int(segment_index)}_{generation}{source_video.suffix or '.mp4'}"
+                shutil.copyfile(source_video, staging / target_media.name)
+            artifacts[target_media] = staging / target_media.name
+
+            target_context_latent = project_dir / f"context_latent_{int(segment_index)}_{generation}.safetensors"
+            target_context_latent_low = None
+            target_render_latent = None
+            render_latent_hash = None
+            render_latent_streams = None
             with log_stage_time(
-                "MultiTrack Project", f"{safe_name} / segment {segment_index} / save_audio",
+                "MultiTrack Project", f"{safe_name} / segment {segment_index} / save_latent_high",
+                synchronize=synchronize_execution_device,
             ):
-                save_h3_audio(audio, target_media)
-        else:
-            source_video = _h3_project_source_path(str(video_path), output_dir)
-            if not source_video.is_file():
-                raise FileNotFoundError(f"Staged H3 video was not found: {source_video}")
-            target_media = project_dir / (
-                f"video_{int(segment_index)}_{generation}{source_video.suffix or '.mp4'}"
-            )
-            source_video.replace(target_media)
-        for media_prefix in ("video", "audio"):
-            for old_media in project_dir.glob(f"{media_prefix}_{int(segment_index)}_{generation}.*"):
-                if old_media != target_media:
-                    old_media.unlink()
+                high_context = (
+                    context_latent if sampling_pass == "first" else
+                    trim_motion_context_latent(context_latent, context_length=context_length or "22")
+                )
+                save_h3_latent(high_context, staging / target_context_latent.name)
+            artifacts[target_context_latent] = staging / target_context_latent.name
 
-        # Media embeds the original locked audio. Remove the legacy sidecar
-        # only when replacing its generation; other saved versions still use it.
-        stale_locked_audio = project_dir / (
-            f"locked_audio_{int(segment_index)}_{generation}.wav"
-        )
-        if stale_locked_audio.is_file():
-            try:
-                stale_locked_audio.unlink()
-            except OSError as error:
-                raise RuntimeError(
-                    f"Failed to remove stale locked audio: {error}"
-                ) from error
+            if context_latent_low is not None:
+                target_context_latent_low = project_dir / f"context_latent_low_{int(segment_index)}_{generation}.safetensors"
+                with log_stage_time(
+                    "MultiTrack Project", f"{safe_name} / segment {segment_index} / save_latent_low",
+                    synchronize=synchronize_execution_device,
+                ):
+                    save_h3_latent(context_latent_low, staging / target_context_latent_low.name)
+                artifacts[target_context_latent_low] = staging / target_context_latent_low.name
 
-        target_context_latent = (
-            project_dir
-            / f"context_latent_{int(segment_index)}_{generation}.safetensors"
-        )
-        with log_stage_time(
-            "MultiTrack Project",
-            f"{safe_name} / segment {segment_index} / save_latent_high",
-            synchronize=synchronize_execution_device,
-        ):
-            save_h3_latent(
-                (
-                    context_latent
-                    if sampling_pass == "first"
-                    else trim_motion_context_latent(
-                        context_latent,
-                        context_length=context_length or "22",
+            if render_latent is not None:
+                target_render_latent = project_dir / f"render_latent_{int(segment_index)}_{generation}.safetensors"
+                staged_render = staging / target_render_latent.name
+                render_latent_streams = h3_latent_stream_summary(render_latent)["streams"]
+                if render_valid_frames is not None:
+                    if not render_latent_streams or len(render_latent_streams[0]["shape"]) != 5:
+                        raise ValueError("H3 render_latent must include a 5D video stream")
+                    parsed_joint = realized_context_span_metadata(
+                        parsed_joint,
+                        trim_frames=render_trim_frames,
+                        valid_frames=render_valid_frames,
+                        sampled_video_steps=render_latent_streams[0]["shape"][2],
+                        sampled_audio_ticks=(
+                            render_latent_streams[1]["shape"][-1] if len(render_latent_streams) > 1 else 0
+                        ),
                     )
-                ),
-                target_context_latent,
-            )
+                with log_stage_time(
+                    "MultiTrack Project", f"{safe_name} / segment {segment_index} / save_render_latent",
+                    synchronize=synchronize_execution_device,
+                ):
+                    save_h3_latent(render_latent, staged_render)
+                render_latent_hash = h3_artifact_file_sha256(staged_render)
+                artifacts[target_render_latent] = staged_render
 
-        target_render_latent: Path | None = None
-        render_latent_hash: str | None = None
-        render_latent_streams: list[dict[str, Any]] | None = None
-        if render_latent is not None:
-            target_render_latent = (
-                project_dir
-                / f"render_latent_{int(segment_index)}_{generation}.safetensors"
+            manifest.update(
+                {
+                    "version": 2,
+                    "project_name": safe_name,
+                    "width": info["width"],
+                    "height": info["height"],
+                    "fps": info["frame_rate"],
+                    "task_segments": compact_h3_task_segments(info),
+                }
             )
-            with log_stage_time(
-                "MultiTrack Project",
-                f"{safe_name} / segment {segment_index} / save_render_latent",
-                synchronize=synchronize_execution_device,
-            ):
-                save_h3_latent(render_latent, target_render_latent)
-            render_latent_hash = h3_latent_file_sha256(target_render_latent)
-            render_latent_streams = h3_latent_stream_summary(render_latent)["streams"]
-        else:
-            stale_render_latent = (
-                project_dir
-                / f"render_latent_{int(segment_index)}_{generation}.safetensors"
-            )
-            if stale_render_latent.is_file():
-                try:
-                    stale_render_latent.unlink()
-                except OSError as error:
-                    raise RuntimeError(
-                        f"Failed to remove stale H3 render latent: {error}"
-                    ) from error
-
-        target_context_latent_low: Path | None = None
-        if context_latent_low is not None:
-            target_context_latent_low = project_dir / (
-                f"context_latent_low_{int(segment_index)}_{generation}.safetensors"
-            )
-            with log_stage_time(
-                "MultiTrack Project",
-                f"{safe_name} / segment {segment_index} / save_latent_low",
-                synchronize=synchronize_execution_device,
-            ):
-                save_h3_latent(context_latent_low, target_context_latent_low)
-        else:
-            stale_context_latent_low = project_dir / (
-                f"context_latent_low_{int(segment_index)}_{generation}.safetensors"
-            )
-            if stale_context_latent_low.is_file():
-                try:
-                    stale_context_latent_low.unlink()
-                except OSError as error:
-                    raise RuntimeError(
-                        "Failed to remove stale H3 low-resolution context "
-                        f"latent: {error}"
-                    ) from error
-
-        manifest_path = project_dir / "project.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as error:
-                raise ValueError(
-                    f"Unable to update invalid H3 project manifest {manifest_path}: {error}"
-                ) from error
-            if not isinstance(manifest, dict):
-                raise ValueError(f"H3 project manifest must be an object: {manifest_path}")
-        else:
-            manifest = {}
-
-        manifest.update(
-            {
-                "version": 2,
-                "project_name": safe_name,
-                "width": info["width"],
-                "height": info["height"],
-                "fps": info["frame_rate"],
-                "task_segments": compact_h3_task_segments(info),
+            manifest.pop("tracks_info", None)
+            manifest.pop("last_render", None)
+            segments = manifest.setdefault("segments", {})
+            if not isinstance(segments, dict):
+                segments = {}
+                manifest["segments"] = segments
+            segment_key = str(int(segment_index))
+            segment_manifest = segments.setdefault(segment_key, {})
+            if not isinstance(segment_manifest, dict):
+                segment_manifest = {}
+                segments[segment_key] = segment_manifest
+            versions = segment_manifest.setdefault("generations", {})
+            if not isinstance(versions, dict):
+                versions = {}
+                segment_manifest["generations"] = versions
+            generation_manifest = {
+                "context_latent": target_context_latent.name,
+                ("audio" if audio_only else "video"): target_media.name,
+                "continuity_mode": continuity_mode,
+                "seed": int(seed),
+                "sampling_pass": sampling_pass,
+                "updated_at": time.time(),
             }
-        )
-        manifest.pop("tracks_info", None)
-        manifest.pop("last_render", None)
-        segments = manifest.setdefault("segments", {})
-        if not isinstance(segments, dict):
-            segments = {}
-            manifest["segments"] = segments
-        segment_key = str(int(segment_index))
-        segment_manifest = segments.setdefault(segment_key, {})
-        if not isinstance(segment_manifest, dict):
-            segment_manifest = {}
-            segments[segment_key] = segment_manifest
-        versions = segment_manifest.setdefault("generations", {})
-        if not isinstance(versions, dict):
-            versions = {}
-            segment_manifest["generations"] = versions
-        generation_manifest = {
-            "context_latent": target_context_latent.name,
-            ("audio" if audio_only else "video"): target_media.name,
-            "continuity_mode": continuity_mode,
-            "seed": int(seed),
-            "sampling_pass": sampling_pass,
-            "updated_at": time.time(),
-        }
-        if sampling_pass == "first":
-            generation_manifest["first_pass_full_span"] = True
-        if geiru_drop:
-            generation_manifest["geiru_drop"] = True
-            if geiru_context_frames:
-                generation_manifest["geiru_context_frames"] = int(geiru_context_frames)
-        task_mode: str | None = None
-        task_segments = manifest.get("task_segments", [])
-        if isinstance(task_segments, list) and 0 <= int(segment_index) < len(task_segments):
-            task_segment = task_segments[int(segment_index)]
-            if isinstance(task_segment, dict):
-                task_mode = str(task_segment.get("task_mode", "default"))
-                generation_manifest["task_mode"] = task_mode
-                for field in ("source_task_index", "window_members", "window_settings"):
-                    if field in task_segment:
-                        generation_manifest[field] = task_segment[field]
-        if target_context_latent_low is not None:
-            generation_manifest["context_latent_low"] = (
-                target_context_latent_low.name
+            if sampling_pass == "first":
+                generation_manifest["first_pass_full_span"] = True
+            if geiru_drop:
+                generation_manifest["geiru_drop"] = True
+                if geiru_context_frames:
+                    generation_manifest["geiru_context_frames"] = int(geiru_context_frames)
+            task_mode: str | None = None
+            task_segments = manifest.get("task_segments", [])
+            if isinstance(task_segments, list) and 0 <= int(segment_index) < len(task_segments):
+                task_segment = task_segments[int(segment_index)]
+                if isinstance(task_segment, dict):
+                    task_mode = str(task_segment.get("task_mode", "default"))
+                    generation_manifest["task_mode"] = task_mode
+                    for field in ("source_task_index", "window_members", "window_settings"):
+                        if field in task_segment:
+                            generation_manifest[field] = task_segment[field]
+            if target_context_latent_low is not None:
+                generation_manifest["context_latent_low"] = (
+                    target_context_latent_low.name
+                )
+            parent_manifest = None
+            if (
+                continuity_mode in {"context", "context_drift"}
+                and int(segment_index) > 0
+                and isinstance(segments.get(str(int(segment_index) - 1)), dict)
+            ):
+                prev_segment = segments[str(int(segment_index) - 1)]
+                prev_active = prev_segment.get("active_generation")
+                if prev_active is not None:
+                    generation_manifest["parent_segment_index"] = int(segment_index) - 1
+                    generation_manifest["parent_generation_id"] = int(prev_active)
+                    parent_versions = prev_segment.get("generations")
+                    if isinstance(parent_versions, dict):
+                        parent_manifest = parent_versions.get(str(prev_active))
+            protected = {
+                "context_latent", "context_latent_low", "video", "audio", "render_latent",
+                "render_latent_hash", "parent_segment_index", "parent_generation_id", "parent_render_latent_hash",
+                "continuity_mode",
+            }
+            generation_manifest.update({
+                key: value for key, value in parsed_joint.items()
+                if key not in protected and value is not None
+            })
+            if target_render_latent is not None:
+                generation_manifest["render_latent"] = target_render_latent.name
+                generation_manifest["render_latent_hash"] = render_latent_hash
+                generation_manifest["latent_streams"] = render_latent_streams
+                generation_manifest["latent_stage"] = (
+                    "first_pass" if sampling_pass == "first" else "final"
+                )
+                generation_manifest["joint_decode"] = True
+                if continuity_mode == "context" and isinstance(parent_manifest, dict):
+                    parent_hash = matching_h3_parent_render_hash(
+                        project_dir, parent_manifest, generation_manifest, render_latent,
+                    )
+                    if parent_hash is not None:
+                        generation_manifest["parent_render_latent_hash"] = parent_hash
+                if preview_decoder:
+                    generation_manifest["preview_decoder"] = str(preview_decoder)
+                if vae is not None and not generation_manifest.get("video_vae_id"):
+                    generation_manifest["video_vae_id"] = h3_vae_fingerprint(vae)
+                if audio_vae is not None and not generation_manifest.get("audio_vae_id"):
+                    generation_manifest["audio_vae_id"] = h3_vae_fingerprint(audio_vae)
+            versions[str(generation)] = generation_manifest
+            segment_manifest["active_generation"] = generation
+            segment_manifest["continuity_mode"] = continuity_mode
+            if task_mode is not None:
+                segment_manifest["task_mode"] = task_mode
+            segment_manifest["updated_at"] = time.time()
+            obsolete = {
+                *project_dir.glob(f"video_{int(segment_index)}_{generation}.*"),
+                *project_dir.glob(f"audio_{int(segment_index)}_{generation}.*"),
+                project_dir / f"locked_audio_{int(segment_index)}_{generation}.wav",
+                project_dir / f"context_latent_low_{int(segment_index)}_{generation}.safetensors",
+                project_dir / f"render_latent_{int(segment_index)}_{generation}.safetensors",
+            } - artifacts.keys()
+            # Other saved generations can share context or media files.
+            referenced = {
+                project_dir / name
+                for segment in segments.values() if isinstance(segment, dict)
+                if isinstance(other_versions := segment.get("generations"), dict)
+                for version in other_versions.values() if isinstance(version, dict)
+                for field in ("video", "audio", "locked_audio", "context_latent", "context_latent_low", "render_latent")
+                if isinstance(name := version.get(field), str)
+            }
+            publish_h3_project_artifacts(
+                manifest_path, original_manifest, manifest, staging, artifacts,
+                overwrite=True, obsolete=obsolete - referenced,
             )
-        if (
-            continuity_mode in {"context", "context_drift"}
-            and int(segment_index) > 0
-            and isinstance(segments.get(str(int(segment_index) - 1)), dict)
-        ):
-            prev_segment = segments[str(int(segment_index) - 1)]
-            prev_active = prev_segment.get("active_generation")
-            if prev_active is not None:
-                generation_manifest["parent_segment_index"] = int(segment_index) - 1
-                generation_manifest["parent_generation_id"] = int(prev_active)
-        if joint_metadata:
+        if source_video is not None and source_video != target_media:
             try:
-                parsed_joint = json.loads(joint_metadata)
-            except (TypeError, json.JSONDecodeError) as error:
-                raise ValueError(f"Invalid joint_metadata JSON: {error}") from error
-            if isinstance(parsed_joint, dict):
-                protected = {"context_latent", "context_latent_low", "video", "audio", "render_latent", "render_latent_hash"}
-                for key, value in parsed_joint.items():
-                    if key not in protected and value is not None:
-                        generation_manifest[key] = value
-        if target_render_latent is not None:
-            generation_manifest["render_latent"] = target_render_latent.name
-            generation_manifest["render_latent_hash"] = render_latent_hash
-            generation_manifest["latent_streams"] = render_latent_streams
-            generation_manifest["latent_stage"] = (
-                "first_pass" if sampling_pass == "first" else "final"
-            )
-            generation_manifest["joint_decode"] = True
-            if preview_decoder:
-                generation_manifest["preview_decoder"] = str(preview_decoder)
-            if vae is not None and not generation_manifest.get("video_vae_id"):
-                generation_manifest["video_vae_id"] = h3_vae_fingerprint(vae)
-            if audio_vae is not None and not generation_manifest.get("audio_vae_id"):
-                generation_manifest["audio_vae_id"] = h3_vae_fingerprint(audio_vae)
-        versions[str(generation)] = generation_manifest
-        segment_manifest["active_generation"] = generation
-        segment_manifest["continuity_mode"] = continuity_mode
-        if task_mode is not None:
-            segment_manifest["task_mode"] = task_mode
-        segment_manifest["updated_at"] = time.time()
-        temporary_manifest = project_dir / ".project.json.tmp"
-        try:
-            temporary_manifest.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            temporary_manifest.replace(manifest_path)
-        except (OSError, TypeError, ValueError) as error:
-            if temporary_manifest.exists():
-                temporary_manifest.unlink()
-            raise RuntimeError(f"Failed to save H3 project manifest: {error}") from error
+                source_video.unlink(missing_ok=True)
+            except OSError as error:
+                log_node_info("MultiTrack Project", f"Unable to remove staged video {source_video.name}: {error}")
         if audio_only:
             log_node_info("MultiTrack Project", f"Saved audio segment {segment_index}: {target_media.name}")
         # Refresh only after both the media move and the atomic manifest update
