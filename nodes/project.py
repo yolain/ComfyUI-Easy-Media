@@ -14,7 +14,7 @@ from comfy.utils import ProgressBar
 
 from ..modules.motion_context.core import FPS as H3_NATIVE_FPS, motion_context_frame_count
 from ..modules.motion_context.joint_decode import compute_upstream_loader_signature
-from ..modules.motion_context.planner import plan_context_span
+from ..modules.motion_context.planner import h3_is_grid_aligned_frames, plan_context_span
 from ..utils import instrument_node_timing, log_node_info
 from ..utils.h3_first_pass_cache import h3_first_pass_cache_key, load_h3_first_pass, save_h3_first_pass
 from ..utils.h3_presets import get_h3_preset_keys, load_h3_presets, select_h3_preset
@@ -2128,9 +2128,22 @@ class EasyMultiTrackProject(io.ComfyNode):
             segment_joint_decode = joint_requested and joint_fallback is None
             if joint_requested and joint_fallback:
                 log_node_info(node_name, f"Segment {task_index + 1} uses standard delivery for {joint_fallback}.")
+            # A Context prefix already ends on 17k+5. Test the original task
+            # length together with that prefix before the task output snaps the
+            # body to 17k+5 on its own and moves the handoff off the grid.
+            use_exact_joint_context_length = (
+                segment_joint_decode
+                and will_have_context_continuity
+                and not preserve_source_timing
+                and task_index != resume_task_index
+                and fps == H3_NATIVE_FPS
+                and h3_is_grid_aligned_frames(context_source_frames + task_duration_frames)
+            )
+            if use_exact_joint_context_length:
+                base_task_length = task_duration_frames
             planned_valid_frames = (
                 task_duration_frames
-                if preserve_source_timing
+                if preserve_source_timing or use_exact_joint_context_length
                 else minimax_frame_count(task_duration_frames)
             )
             project_fps = Fraction(str(fps)).limit_denominator(100_000)
@@ -2212,7 +2225,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 root_length, minimax_frame_count(root_duration, round_up=True)
                 if has_windows and locked_video_track is not None else aligned_task_length
                 if fit_locked_video_timing else None,
-                cache_by_length=geiru_drop or has_windows, prompt=prompt,
+                cache_by_length=geiru_drop or has_windows or use_exact_joint_context_length, prompt=prompt,
             )
             first_window_conditions: list[tuple[Any, int, int]] = []
             second_window_conditions: list[tuple[Any, int, int]] = []
@@ -2614,7 +2627,9 @@ class EasyMultiTrackProject(io.ComfyNode):
             )
             hires_context_reencoded = False
             low_context_reencoded = False
-            use_direct_context_extract = False
+            use_direct_context_extract = (
+                segment_joint_decode and span_plan.direct_latent_context_extractable
+            )
             joint_preview_decoder: Any | None = None
             if audio_only:
                 output_audio = graph.node(
@@ -2693,14 +2708,10 @@ class EasyMultiTrackProject(io.ComfyNode):
                 project_hires_context_latent = final_latent
                 project_low_context_latent = low_stage_context_latent
                 low_delivered_images: Any | None = None
-                if span_plan.direct_latent_context_extractable and not has_context_continuity:
-                    # Exact 17k+5 phase-0 boundary: extract context directly in latent space
-                    # without running Full Video VAE during generation.
-                    use_direct_context_extract = True
-                elif context_trim_frames is not None or preserve_source_timing:
-                    # Non-grid cut boundary (e.g. valid_end=146): never use TAE proxy for context.
-                    # Run official Full VAE only to rebuild the phase-aligned context handoff
-                    # while keeping final_latent untouched as render_latent.
+                if not use_direct_context_extract and (
+                    context_trim_frames is not None or preserve_source_timing
+                ):
+                    # Rebuild context at the exact delivery cut using the official VAE.
                     official_images = graph.node(
                         "VAEDecode",
                         id=f"joint_context_video_decode_{task_index}",
@@ -2967,16 +2978,18 @@ class EasyMultiTrackProject(io.ComfyNode):
 
             saved_hires_context_latent = project_hires_context_latent
             saved_low_context_latent = project_low_context_latent
-            geiru_inputs: dict[str, Any] = {}
-            if geiru_drop and context_trim_frames is not None:
-                join_frame = graph.node(
+            hires_valid_end: Any = span_plan.valid_frame_end_exclusive
+            if context_trim_frames is not None and (use_direct_context_extract or geiru_drop):
+                hires_valid_end = graph.node(
                     "ComfyMathExpression",
-                    id=f"geiru_join_frame_{task_index}",
+                    id=f"{'context_valid_end' if use_direct_context_extract else 'geiru_join_frame'}_{task_index}",
                     expression="a + b",
                     **{"values.a": base_task_length, "values.b": context_trim_frames},
                 ).out(1)
+            geiru_inputs: dict[str, Any] = {}
+            if geiru_drop and context_trim_frames is not None:
                 # Both resolutions inherit the audio that was actually delivered.
-                geiru_inputs = {"geiru_source": final_latent, "geiru_join_frame": join_frame}
+                geiru_inputs = {"geiru_source": final_latent, "geiru_join_frame": hires_valid_end}
             hires_trim_inputs: dict[str, Any] = {
                 "latent": saved_hires_context_latent,
                 "context_length": str(save_context_frames),
@@ -2985,8 +2998,7 @@ class EasyMultiTrackProject(io.ComfyNode):
             if use_direct_context_extract:
                 hires_trim_inputs.update({
                     "direct_extract": True,
-                    "valid_end_frames": span_plan.valid_frame_end_exclusive,
-                    "geiru_drop": geiru_drop,
+                    "valid_end_frames": hires_valid_end,
                 })
             elif not audio_only and not hires_context_reencoded and not segment_joint_decode:
                 hires_trim_inputs.update({"anchor_images": output_images, "vae": vae})
@@ -3002,10 +3014,20 @@ class EasyMultiTrackProject(io.ComfyNode):
                     **geiru_inputs,
                 }
                 if use_direct_context_extract:
+                    low_valid_end = hires_valid_end
+                    if (
+                        first_pass_context_trim_frames is not None
+                        and first_pass_context_trim_frames != context_trim_frames
+                    ):
+                        low_valid_end = graph.node(
+                            "ComfyMathExpression",
+                            id=f"low_context_valid_end_{task_index}",
+                            expression="a + b",
+                            **{"values.a": base_task_length, "values.b": first_pass_context_trim_frames},
+                        ).out(1)
                     low_trim_inputs.update({
                         "direct_extract": True,
-                        "valid_end_frames": span_plan.valid_frame_end_exclusive,
-                        "geiru_drop": geiru_drop,
+                        "valid_end_frames": low_valid_end,
                     })
                 elif not audio_only and not low_context_reencoded and not segment_joint_decode:
                     low_anchor_images = low_delivered_images
@@ -3039,7 +3061,7 @@ class EasyMultiTrackProject(io.ComfyNode):
                 else "single"
             )
             # A pass-two resume needs the full sampled span, while continuity
-            # uses the re-encoded delivered span (also saved as low context).
+            # uses the tail ending at the delivered boundary.
             artifact_inputs: dict[str, Any] = {
                 "project_name": safe_project_name,
                 "project_save": project_save,

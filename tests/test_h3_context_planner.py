@@ -495,10 +495,11 @@ def test_project_artifact_persists_render_latent_lineage_and_extended_context_ov
         assert plan.groups[0].clips[1].video_stream_signature() == ((1, 24, 2, 2), "float32")
 
 
-def test_multitrack_project_graph_uses_dynamic_overlap_and_tae_proxy_without_full_vae_on_aligned_joint_segments(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(("mode", "joint_decode"), [("single", True), ("dual", True), ("single", False)])
+def test_multitrack_project_graph_copies_aligned_context_tails_only_with_joint_decode(
+    monkeypatch, tmp_path, mode, joint_decode,
 ):
-    from test_minimax_node import _Clip, _Vae, _load_minimax_node
+    from test_minimax_node import _Clip, _Vae, _h3_sampling_mode, _load_minimax_node
 
     class _H3Model:
         class _Config:
@@ -532,16 +533,25 @@ def test_multitrack_project_graph_uses_dynamic_overlap_and_tae_proxy_without_ful
                     {
                         "start_frame": 0,
                         "end_frame": 124,
-                        "content": {"task_mode": "default", "joint_decode": True},
+                        "content": {"task_mode": "default", "joint_decode": joint_decode},
                     },
                     {
                         "start_frame": 124,
-                        "end_frame": 248,
+                        "end_frame": 243,
                         "content": {
                             "task_mode": "default",
                             "continuity_mode": "context",
                             "context_overlap_frames": 39,
-                            "joint_decode": True,
+                            "joint_decode": joint_decode,
+                        },
+                    },
+                    {
+                        "start_frame": 243,
+                        "end_frame": 379,
+                        "content": {
+                            "task_mode": "default",
+                            "continuity_mode": "context",
+                            "joint_decode": joint_decode,
                         },
                     },
                 ],
@@ -558,12 +568,20 @@ def test_multitrack_project_graph_uses_dynamic_overlap_and_tae_proxy_without_ful
         segment_count=[-1],
         seed=[42],
         sampling_plan=["light"],
-        sampling_mode=[{"sampling_mode": "single"}],
+        sampling_mode=_h3_sampling_mode(mode),
+        upscale_by=[1],
     )
     expanded = output.expand
     by_id = {key.rsplit(".", 1)[-1]: value for key, value in expanded.items()}
 
-    # Segment 0: joint_decode=True + aligned 124 frames -> TAE proxy decode, direct latent context extract, NO Full VAEDecode!
+    if not joint_decode:
+        assert not any(name.startswith("joint_proxy_decode_") for name in by_id)
+        assert by_id["decode_video_1"]["class_type"] == "VAEDecode"
+        assert by_id["hires_context_1_video_encode"]["class_type"] == "VAEEncode"
+        assert "direct_extract" not in by_id["trim_hires_context_latent_1"]["inputs"]
+        assert isinstance(by_id["context_length_1"]["inputs"]["valid_frames"], list)
+        return
+
     assert "joint_proxy_decode_0" in by_id
     assert "decode_video_0" not in by_id
     assert "joint_context_video_decode_0" not in by_id
@@ -572,14 +590,47 @@ def test_multitrack_project_graph_uses_dynamic_overlap_and_tae_proxy_without_ful
     assert by_id["artifact_0"]["inputs"]["context_length"] == "39"
     assert "render_latent" in by_id["artifact_0"]["inputs"]
 
-    assert by_id["context_length_1"]["class_type"] == "easy h3ContextSampleSpan"
-    assert by_id["context_length_1"]["inputs"]["requested_overlap"] == 39
-    assert by_id["hard_motion_context_1"]["inputs"]["context_length"] == "39"
-    assert "joint_proxy_decode_1" in by_id
-    assert "render_latent" in by_id["artifact_1"]["inputs"]
-    # The proxy stays on TAE. Official pixels reconstruct the outgoing non-grid context.
-    assert "decode_video_1" not in by_id
-    assert "joint_context_video_decode_1" in by_id
+    node_types = {node["class_type"] for node in by_id.values()}
+    assert not {"VAEDecode", "VAEDecodeAudio", "VAEEncode", "VAEEncodeAudio"} & node_types
+    for index, start, frames, overlap in [(1, 124, 119, 39), (2, 243, 136, 22)]:
+        span = by_id[f"context_length_{index}"]
+        assert span["class_type"] == "easy h3ContextSampleSpan"
+        assert span["inputs"]["requested_overlap"] == overlap
+        assert span["inputs"]["valid_frames"] == frames
+
+        artifact = by_id[f"artifact_{index}"]["inputs"]
+        assert artifact["render_valid_frames"] == frames
+        meta = json.loads(artifact["joint_metadata"])
+        assert meta["timeline_end_frame_exclusive"] == start + frames
+        assert meta["valid_frame_end_exclusive"] == overlap + frames
+        proxy = by_id[f"joint_proxy_decode_{index}"]["inputs"]
+        assert proxy["output_frames"] == frames
+        assert proxy["latent"] == artifact["render_latent"]
+
+        hires = expanded[artifact["context_latent"][0]]["inputs"]
+        assert hires["latent"] == artifact["render_latent"]
+        assert hires["direct_extract"] is True
+        end = expanded[hires["valid_end_frames"][0]]["inputs"]
+        assert end["values.a"] == frames
+        assert end["values.b"] == proxy["trim_frames"]
+        assert hires["geiru_join_frame"] == hires["valid_end_frames"]
+        assert hires["geiru_source"] == artifact["render_latent"]
+
+        motion = by_id[f"hard_motion_context_{index}"]["inputs"]
+        parent = by_id[f"artifact_{index - 1}"]["inputs"]
+        if mode == "dual":
+            low = expanded[artifact["context_latent_low"][0]]["inputs"]
+            assert low["latent"] != hires["latent"]
+            assert low["direct_extract"] is True
+            low_end = expanded[low["valid_end_frames"][0]]["inputs"]
+            assert low_end["values.a"] == frames
+            assert expanded[low_end["values.b"][0]]["class_type"] == "easy MiniMaxH3MotionContextHard"
+            assert low["geiru_source"] == artifact["render_latent"]
+            assert low["geiru_join_frame"] == hires["valid_end_frames"]
+            assert motion["context_latent"] == parent["context_latent_low"]
+            assert by_id[f"hires_continuity_{index}"]["inputs"]["previous_hires_latent"] == parent["context_latent"]
+        else:
+            assert motion["context_latent"] == parent["context_latent"]
 
 
 def test_multitrack_project_graph_uses_official_vae_fallback_for_non_grid_context_boundary(
