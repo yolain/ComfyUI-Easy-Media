@@ -23,6 +23,94 @@ SAMPLING_PREVIEW_MAX_RESOLUTION = 640
 SAMPLING_PREVIEW_QUALITY = 80
 
 
+class PreviewTAE:
+    """Decode sampler latents without loading the full VAE during sampling."""
+
+    def __init__(self, model: torch.nn.Module, temporal: bool) -> None:
+        from comfy import model_management as mm
+
+        self.device = mm.vae_device()
+        self.dtype = mm.vae_dtype(self.device, [torch.float16, torch.bfloat16, torch.float32])
+        self.model = model.eval().requires_grad_(False).to(device=self.device, dtype=self.dtype)
+        self.decodes_prefix = temporal
+
+    @torch.inference_mode()
+    def decode_video(self, video: torch.Tensor, frame_indices: list[int] | None = None) -> torch.Tensor:
+        indices = frame_indices if frame_indices is not None else list(range(video.shape[2]))
+        if self.decodes_prefix:
+            # Temporal decoders share state. Decode a bounded prefix for step previews.
+            count = len(indices)
+            if getattr(self.model, "is_h3", False) and count < video.shape[2] and count > 1:
+                # H3 accepts 5k+2 tokens (or a single frame).
+                count = min(video.shape[2], 2 + 5 * math.ceil((count - 2) / 5))
+            frames = self.model.decode(video[:1, :, :count].to(self.device, self.dtype))
+            return frames[0].movedim(0, 1).float().cpu()
+        return torch.stack([
+            self.model(video[:1, :, index].to(self.device, self.dtype))[0]
+            .clamp(0, 1).mul(255).round().to(device="cpu", dtype=torch.uint8)
+            for index in indices
+        ])
+
+    @torch.inference_mode()
+    def decode(self, latent: torch.Tensor) -> torch.Tensor:
+        samples = latent.to(self.device, self.dtype)
+        if self.decodes_prefix:
+            frames = self.model.decode(samples.unsqueeze(2))[:, :, 0]
+        else:
+            frames = self.model(samples)
+        return frames.float().movedim(1, -1)
+
+
+def _flat_tae_decoder(weights: dict[str, torch.Tensor]) -> torch.nn.Module:
+    from comfy.taesd.taesd import Block, Clamp, conv
+
+    # H3's spatial decoder can be wider and have more upsampling stages than TAESD.
+    indices = {int(key.split(".", 1)[0]) for key in weights}
+    if "1.weight" not in weights or max(indices) > 128:
+        raise ValueError("Expected a TAE decoder checkpoint")
+    layers = [Clamp()]
+    for index in range(1, max(indices) + 1):
+        prefix = f"{index}."
+        if index not in indices:
+            layer = torch.nn.ReLU() if index == 2 else torch.nn.Upsample(scale_factor=2)
+        elif prefix + "conv.0.weight" in weights:
+            out_channels, in_channels = weights[prefix + "conv.0.weight"].shape[:2]
+            options = {"use_midblock_gn": True} if prefix + "pool.0.weight" in weights else {}
+            layer = Block(in_channels, out_channels, **options)
+        else:
+            out_channels, in_channels = weights[prefix + "weight"].shape[:2]
+            layer = conv(in_channels, out_channels, bias=prefix + "bias" in weights)
+        layers.append(layer)
+    decoder = torch.nn.Sequential(*layers)
+    decoder.load_state_dict(weights)
+    return decoder
+
+
+def load_preview_tae(filename: str) -> PreviewTAE:
+    import folder_paths
+    from comfy.utils import load_torch_file
+
+    path = folder_paths.get_full_path_or_raise("vae_approx", filename)
+    try:
+        state = load_torch_file(path, safe_load=True)
+        if "decoder.22.bias" in state and "decoder.1.weight" in state:
+            from comfy.taesd.taehv import TAEHV
+
+            model = TAEHV(latent_channels=state["decoder.1.weight"].shape[1])
+            model.decoder.load_state_dict({
+                key.removeprefix("decoder."): value for key, value in state.items() if key.startswith("decoder.")
+            })
+            del model.encoder
+            return PreviewTAE(model, temporal=True)
+        for prefix in ("taesd_decoder.", "decoder."):
+            if prefix + "1.weight" in state:
+                state = {k.removeprefix(prefix): v for k, v in state.items() if k.startswith(prefix)}
+                break
+        return PreviewTAE(_flat_tae_decoder(state), temporal=False)
+    except (KeyError, ValueError, RuntimeError, TypeError, OSError) as error:
+        raise ValueError(f"Cannot load preview TAE '{filename}': {error}") from error
+
+
 def load_kj_tiny_preview_vae(filename: str, preview_node: type | None) -> Any:
     """Recover an explicitly selected checkpoint that the FastUse loader couldn't open."""
     if preview_node is None:

@@ -109,6 +109,7 @@ class EasyMediaExtension(ComfyExtension):
             MakeVideoList,
             # Common
             EasyModelLoaderPack,
+            EasyTAELoader,
             MatchLine,
             APIWorkflowGate,
             # MiniMax

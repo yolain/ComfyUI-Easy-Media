@@ -455,6 +455,12 @@
       }
     }
   },
+  "easy taeLoader": {
+    "display_name": "TAE 加载器",
+    "description": "从 models/vae_approx 加载预览解码器，连接到模型加载器打包的预览 VAE。",
+    "inputs": { "vae_name": { "name": "TAE 模型" } },
+    "outputs": { "0": { "name": "预览 VAE" } }
+  },
   "easy modelLoaderPack": {
     "display_name": "模型加载器打包",
     "description": "将模型组件组合为兼容 FastUse 节点的 FAST_MODEL_LOADER。",
@@ -462,7 +468,8 @@
       "model": { "name": "模型" },
       "clip": { "name": "CLIP" },
       "vae": { "name": "VAE" },
-      "audio_vae": { "name": "音频 VAE" }
+      "audio_vae": { "name": "音频 VAE" },
+      "preview_vae": { "name": "预览 VAE" }
     },
     "outputs": {
       "0": { "name": "模型加载器" }

@@ -35,6 +35,7 @@ def _load_common_module(monkeypatch):
     io = types.SimpleNamespace(
         AnyType=_PortType,
         Clip=_PortType,
+        Combo=_PortType,
         ComfyNode=object,
         Custom=lambda **kwargs: _PortType,
         Hidden=types.SimpleNamespace(extra_pnginfo="EXTRA_PNGINFO"),
@@ -72,7 +73,9 @@ def test_model_loader_pack_schema_uses_fastuse_compatible_type(monkeypatch):
         "clip",
         "vae",
         "audio_vae",
+        "preview_vae",
     ]
+    assert inputs["preview_vae"].kwargs["optional"] is True
     assert inputs["audio_vae"].kwargs["optional"] is True
     assert schema.outputs[0].name == "model_loader"
 
@@ -133,5 +136,19 @@ def test_model_loader_pack_has_matching_chinese_localization():
         "clip",
         "vae",
         "audio_vae",
+        "preview_vae",
     }
     assert translation["outputs"] == {"0": {"name": "模型加载器"}}
+
+
+def test_tae_loader_lists_nested_decoders_and_pack_accepts_preview(monkeypatch):
+    module = _load_common_module(monkeypatch)
+    files = {"vae_approx": ["taesd_encoder.pth", "taesd_decoder.pth", "video/taeh3.safetensors"]}
+    monkeypatch.setitem(sys.modules, "folder_paths", types.SimpleNamespace(get_filename_list=files.__getitem__))
+    schema = module.EasyTAELoader.define_schema()
+    assert schema.inputs[0].kwargs == {"options": files["vae_approx"][1:], "default": files["vae_approx"][2]}
+    assert schema.outputs[0].name == "preview_vae"
+    preview = object()
+    pack = module.EasyModelLoaderPack.execute(object(), object(), object(), preview_vae=preview).values[0]
+    assert pack["preview_vae"] is preview
+    assert "audio_vae" not in pack
