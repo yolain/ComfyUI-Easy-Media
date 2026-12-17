@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
@@ -28,6 +29,7 @@ from ..modules.motion_context.core import (
 )
 from ..modules.motion_context.drift_control_av import apply_context_swap_drift_control
 from ..utils import log_node_info, log_stage_time, synchronize_execution_device
+from ..utils.h3_tela import tela_versions
 from ..utils.h3_codecopsd import CodecReferences, codec_reader
 from ..utils.h3_vlm import ReferenceRun
 from ..utils.h3_ref2va import CODEC_NODE_ID, REFERENCE_BRIDGE_NODE_ID, Ref2VAOptions, ref2va_input
@@ -2742,6 +2744,239 @@ class EasyH3LockedAudioSelect(io.ComfyNode):
         return io.NodeOutput(selected)
 
 
+def _register_h3_generation(
+    project_dir: Path,
+    safe_name: str,
+    info: dict,
+    segment_index: int,
+    generation: int,
+    target_media: Path,
+    target_context_latent: Path | None,
+    target_context_latent_low: Path | None,
+    audio_only: bool,
+    continuity_mode: str,
+    sampling_pass: str,
+    seed: int,
+    geiru_drop: bool,
+    geiru_context_frames: int,
+    *,
+    reset_versions: bool = False,
+) -> None:
+    manifest_path = project_dir / "project.json"
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(
+                f"Unable to update invalid H3 project manifest {manifest_path}: {error}"
+            ) from error
+        if not isinstance(manifest, dict):
+            raise ValueError(f"H3 project manifest must be an object: {manifest_path}")
+    else:
+        manifest = {}
+
+    manifest.update(
+        {
+            "version": 2,
+            "project_name": safe_name,
+            "width": info["width"],
+            "height": info["height"],
+            "fps": info["frame_rate"],
+            "task_segments": compact_h3_task_segments(info),
+        }
+    )
+    manifest.pop("tracks_info", None)
+    manifest.pop("last_render", None)
+    segments = manifest.setdefault("segments", {})
+    if not isinstance(segments, dict):
+        segments = {}
+        manifest["segments"] = segments
+    segment_key = str(int(segment_index))
+    segment_manifest = segments.setdefault(segment_key, {})
+    if not isinstance(segment_manifest, dict):
+        segment_manifest = {}
+        segments[segment_key] = segment_manifest
+    versions = segment_manifest.setdefault("generations", {})
+    if not isinstance(versions, dict):
+        versions = {}
+        segment_manifest["generations"] = versions
+    generation_manifest = {
+        ("audio" if audio_only else "video"): target_media.name,
+        "continuity_mode": continuity_mode,
+        "seed": int(seed),
+        "sampling_pass": sampling_pass,
+        "updated_at": time.time(),
+    }
+    if target_context_latent is not None:
+        generation_manifest["context_latent"] = target_context_latent.name
+    if sampling_pass == "first":
+        generation_manifest["first_pass_full_span"] = True
+    if geiru_drop:
+        generation_manifest["geiru_drop"] = True
+        if geiru_context_frames:
+            generation_manifest["geiru_context_frames"] = int(geiru_context_frames)
+    task_mode: str | None = None
+    task_segments = manifest.get("task_segments", [])
+    if isinstance(task_segments, list) and 0 <= int(segment_index) < len(task_segments):
+        task_segment = task_segments[int(segment_index)]
+        if isinstance(task_segment, dict):
+            task_mode = str(task_segment.get("task_mode", "default"))
+            generation_manifest["task_mode"] = task_mode
+            for field in ("source_task_index", "window_members", "window_settings"):
+                if field in task_segment:
+                    generation_manifest[field] = task_segment[field]
+    if target_context_latent_low is not None:
+        generation_manifest["context_latent_low"] = target_context_latent_low.name
+    if reset_versions:
+        versions.clear()
+    versions[str(generation)] = generation_manifest
+    segment_manifest["active_generation"] = generation
+    segment_manifest["continuity_mode"] = continuity_mode
+    if task_mode is not None:
+        segment_manifest["task_mode"] = task_mode
+    segment_manifest["updated_at"] = time.time()
+    temporary_manifest = project_dir / ".project.json.tmp"
+    try:
+        temporary_manifest.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        temporary_manifest.replace(manifest_path)
+    except (OSError, TypeError, ValueError) as error:
+        if temporary_manifest.exists():
+            temporary_manifest.unlink()
+        raise RuntimeError(f"Failed to save H3 project manifest: {error}") from error
+
+
+class EasyTelaArtifact(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy telaArtifact",
+            category="Easy Media/Internal",
+            is_dev_only=True,
+            not_idempotent=True,
+            inputs=[
+                io.String.Input("project_name"),
+                TYPE_TRACKS_INFO.Input("tracks_info"),
+                io.Custom(io_type="EASY_TELA_TASK").Input("task"),
+                io.Custom(io_type="EASY_TELA_RESULT").Input("result"),
+                io.Combo.Input("project_save", options=["new", "override"], default="new"),
+                io.Boolean.Input("reset_versions", default=False),
+                io.Boolean.Input("last_segment", default=False),
+            ],
+            hidden=[io.Hidden.extra_pnginfo],
+            outputs=[io.String.Output("project_name")],
+        )
+
+    @classmethod
+    def execute(
+        cls,
+        project_name: str,
+        tracks_info: dict,
+        task: dict,
+        result: dict,
+        project_save: str = "new",
+        reset_versions: bool = False,
+        last_segment: bool = False,
+    ) -> io.NodeOutput:
+        from ..utils.h3_project import clear_h3_project_segments_from
+        from ..utils.video import ffprobe_info
+
+        root = Path(folder_paths.get_output_directory()).resolve()
+        staging = root / "easy_media" / ".tela-staging"
+        relative = Path(result["staged_path"])
+        source = root / relative
+        job = result.get("job_id")
+        if (
+            not job
+            or result.get("version") != 1
+            or relative.is_absolute()
+            or source.parent != staging
+            or source.resolve() != source
+            or not source.is_file()
+            or not re.fullmatch(r"[a-f0-9]{32}-[a-f0-9]{64}\.mp4", relative.name)
+        ):
+            raise ValueError(f"Tela {job} 暂存文件无效。")
+        pending = source
+        backup = None
+        try:
+            probe = ffprobe_info(str(source))
+            if (
+                not probe.get("has_video")
+                or not probe.get("has_audio")
+                or [probe.get("width"), probe.get("height")] != task["output_size"]
+                or probe.get("frame_count") != task["frames"]
+                or probe.get("fps") != 24
+            ):
+                raise ValueError("请检查 ffprobe、视频尺寸、帧数、帧率和音轨。")
+            info = parse_tracks_info(tracks_info)
+            name = safe_h3_project_name(project_name)
+            directory = root / "easy_media" / "projects" / name
+            directory.mkdir(parents=True, exist_ok=True)
+            index = int(task["segment_index"])
+            versions = tela_versions(directory, task["output_size"], index)
+            if project_save not in ("new", "override") or (reset_versions and project_save != "override"):
+                raise ValueError("无效的项目保存方式。")
+            replace = project_save == "override"
+            generation = choose_h3_generation(
+                directory,
+                index,
+                replace,
+                preserve_generations=None if replace else map(int, versions),
+            )
+            target = directory / f"video_{index}_{generation}.mp4"
+            if target.exists():
+                backup = source.with_suffix(".previous")
+                target.replace(backup)
+            source.replace(target)
+            pending = target
+            _register_h3_generation(
+                directory,
+                name,
+                info,
+                index,
+                generation,
+                target,
+                None,
+                None,
+                False,
+                "context_window" if "window" in task else "shot",
+                "single" if task["sampling_mode"] == "single" else "second",
+                task["seed"],
+                False,
+                0,
+                reset_versions=reset_versions,
+            )
+        except Exception as error:
+            if backup is not None and backup.exists():
+                backup.replace(target)
+            if pending == source or backup is None:
+                pending.unlink(missing_ok=True)
+            raise RuntimeError(f"Tela {job} 片段保存失败，远程任务已保留。{error}") from error
+
+        # Only discard obsolete media after the new manifest is durable.
+        try:
+            if backup is not None:
+                backup.unlink()
+            if replace:
+                obsolete = set(versions) if reset_versions else set()
+                obsolete.add(str(generation))
+                for number in obsolete:
+                    if not number.isdecimal():
+                        continue
+                    for prefix in ("video", "audio", "locked_audio", "context_latent", "context_latent_low"):
+                        for path in directory.glob(f"{prefix}_{index}_{number}.*"):
+                            if path != target:
+                                path.unlink()
+                if reset_versions and last_segment:
+                    clear_h3_project_segments_from(name, index + 1, root)
+        except (OSError, ValueError, RuntimeError) as error:
+            log_node_info("Tela", f"片段已保存，旧文件清理失败：{error}")
+        notify_multitrack_project_refresh(getattr(cls, "hidden", None), name, "after_save", index)
+        return io.NodeOutput(name)
+
+
 class EasyH3ProjectArtifact(io.ComfyNode):
     """Save one video or audio segment and its continuity latent."""
 
@@ -2910,89 +3145,11 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                         f"latent: {error}"
                     ) from error
 
-        manifest_path = project_dir / "project.json"
-        if manifest_path.is_file():
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as error:
-                raise ValueError(
-                    f"Unable to update invalid H3 project manifest {manifest_path}: {error}"
-                ) from error
-            if not isinstance(manifest, dict):
-                raise ValueError(f"H3 project manifest must be an object: {manifest_path}")
-        else:
-            manifest = {}
-
-        manifest.update(
-            {
-                "version": 2,
-                "project_name": safe_name,
-                "width": info["width"],
-                "height": info["height"],
-                "fps": info["frame_rate"],
-                "task_segments": compact_h3_task_segments(info),
-            }
+        _register_h3_generation(
+            project_dir, safe_name, info, segment_index, generation, target_media,
+            target_context_latent, target_context_latent_low, audio_only,
+            continuity_mode, sampling_pass, seed, geiru_drop, geiru_context_frames,
         )
-        manifest.pop("tracks_info", None)
-        manifest.pop("last_render", None)
-        segments = manifest.setdefault("segments", {})
-        if not isinstance(segments, dict):
-            segments = {}
-            manifest["segments"] = segments
-        segment_key = str(int(segment_index))
-        segment_manifest = segments.setdefault(segment_key, {})
-        if not isinstance(segment_manifest, dict):
-            segment_manifest = {}
-            segments[segment_key] = segment_manifest
-        versions = segment_manifest.setdefault("generations", {})
-        if not isinstance(versions, dict):
-            versions = {}
-            segment_manifest["generations"] = versions
-        generation_manifest = {
-            "context_latent": target_context_latent.name,
-            ("audio" if audio_only else "video"): target_media.name,
-            "continuity_mode": continuity_mode,
-            "seed": int(seed),
-            "sampling_pass": sampling_pass,
-            "updated_at": time.time(),
-        }
-        if sampling_pass == "first":
-            generation_manifest["first_pass_full_span"] = True
-        if geiru_drop:
-            generation_manifest["geiru_drop"] = True
-            if geiru_context_frames:
-                generation_manifest["geiru_context_frames"] = int(geiru_context_frames)
-        task_mode: str | None = None
-        task_segments = manifest.get("task_segments", [])
-        if isinstance(task_segments, list) and 0 <= int(segment_index) < len(task_segments):
-            task_segment = task_segments[int(segment_index)]
-            if isinstance(task_segment, dict):
-                task_mode = str(task_segment.get("task_mode", "default"))
-                generation_manifest["task_mode"] = task_mode
-                for field in ("source_task_index", "window_members", "window_settings"):
-                    if field in task_segment:
-                        generation_manifest[field] = task_segment[field]
-        if target_context_latent_low is not None:
-            generation_manifest["context_latent_low"] = (
-                target_context_latent_low.name
-            )
-        versions[str(generation)] = generation_manifest
-        segment_manifest["active_generation"] = generation
-        segment_manifest["continuity_mode"] = continuity_mode
-        if task_mode is not None:
-            segment_manifest["task_mode"] = task_mode
-        segment_manifest["updated_at"] = time.time()
-        temporary_manifest = project_dir / ".project.json.tmp"
-        try:
-            temporary_manifest.write_text(
-                json.dumps(manifest, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            temporary_manifest.replace(manifest_path)
-        except (OSError, TypeError, ValueError) as error:
-            if temporary_manifest.exists():
-                temporary_manifest.unlink()
-            raise RuntimeError(f"Failed to save H3 project manifest: {error}") from error
         if audio_only:
             log_node_info("MultiTrack Project", f"Saved audio segment {segment_index}: {target_media.name}")
         # Refresh only after both the media move and the atomic manifest update
