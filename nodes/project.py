@@ -14,7 +14,7 @@ from comfy.utils import ProgressBar
 
 from ..modules.motion_context.core import FPS as H3_NATIVE_FPS, motion_context_frame_count
 from ..utils import instrument_node_timing, log_node_info
-from ..utils.h3_tela import tela_engine, tela_policy, tela_task, tela_versions
+from ..utils.h3_tela import encode_tela_references, tela_engine, tela_policy, tela_task, tela_versions
 from ..utils.h3_first_pass_cache import h3_first_pass_cache_key, load_h3_first_pass, save_h3_first_pass
 from ..utils.h3_presets import get_h3_preset_keys, load_h3_presets, select_h3_preset
 from ..utils.h3_project import (
@@ -31,7 +31,6 @@ from ..utils.h3_project import (
     h3_locked_audio_track,
     h3_locked_video_track,
     minimax_frame_count,
-    multitrack_is_muted_image,
     h3_project_filename_prefix,
     h3_second_pass_dimensions,
     has_h3_context_latent,
@@ -1122,11 +1121,16 @@ class EasyTelaTask(io.ComfyNode):
                 io.String.Input("text", force_input=True),
                 io.Int.Input("frames", force_input=True),
                 io.Image.Input("images"),
+                io.Audio.Input("audios"),
+                io.Video.Input("videos"),
                 TYPE_FAST_MODEL_LOADER.Input("second", optional=True),
                 io.Custom(io_type="EASY_TELA_TASK").Input("prior_task", optional=True),
-                io.Image.Input("prior_image", optional=True),
+                io.Custom(io_type="EASY_TELA_REFS").Input("prior_refs", optional=True),
             ],
-            outputs=[io.Custom(io_type="EASY_TELA_TASK").Output("task"), io.Image.Output("image")],
+            outputs=[
+                io.Custom(io_type="EASY_TELA_TASK").Output("task"),
+                io.Custom(io_type="EASY_TELA_REFS").Output("refs"),
+            ],
         )
 
     @classmethod
@@ -1139,15 +1143,18 @@ class EasyTelaTask(io.ComfyNode):
         images: list[Any],
         second: list[dict] | None = None,
         prior_task: list[dict] | None = None,
-        prior_image: list[Any] | None = None,
+        prior_refs: list[tuple] | None = None,
+        audios: list[Any] | None = None,
+        videos: list[Any] | None = None,
     ) -> io.NodeOutput:
         # Task Output returns a list. Never let ComfyUI fan it out into multiple renders.
-        if any(len(items) != 1 for items in (model_loader, plan, text, frames, images)) or (
+        if any(len(items) != 1 for items in (model_loader, plan, text, frames)) or (
             second is not None and len(second) != 1
         ):
-            raise ValueError("Tela 每次仅支持一个镜头和一张参考图。")
+            raise ValueError("Tela 每次仅处理一个镜头的采样计划。")
         options = plan[0]
         task = tela_task(options, model_loader[0], _first_input(second), text[0], frames[0])
+        refs = (encode_tela_references(images, videos, audios, task["ref_image_size"]),)
         if "window" in options:
             if not text[0].strip() or "||" in text[0] or " | " in text[0]:
                 raise ValueError("窗口提示词不能为空或包含 Tela 窗口分隔符。")
@@ -1155,8 +1162,9 @@ class EasyTelaTask(io.ComfyNode):
                 raise ValueError("Tela 上下文（窗口）不支持 Split，请使用 Single 或 Dual Refine。")
             task.update(window=options["window"], frames=options["total_frames"])
             if prior_task:
-                if not prior_image or not images[0].equal(prior_image[0]):
-                    raise ValueError("Tela 同一窗口组需要共用同一张参考图。")
+                if not prior_refs:
+                    raise ValueError("缺少前一窗口的参考素材。")
+                refs = prior_refs[0] + refs
                 task["prompt"] = prior_task[0]["prompt"] + " || " + text[0]
         if options["policy"] == "tela_shared" and options["mode"] != "single":
             log_node_info(
@@ -1164,7 +1172,7 @@ class EasyTelaTask(io.ComfyNode):
                 "共用主分支的模型、LoRA 和注意力，跳过独立二阶配置。"
                 f"采样器 {task['sampler']}，放大参数 {task['upscale']}",
             )
-        return io.NodeOutput(task, images[0])
+        return io.NodeOutput(task, refs)
 
 
 class EasyTelaRender(io.ComfyNode):
@@ -1178,7 +1186,7 @@ class EasyTelaRender(io.ComfyNode):
             inputs=[
                 TYPE_FAST_MODEL_LOADER.Input("model_loader"),
                 io.Custom(io_type="EASY_TELA_TASK").Input("task"),
-                io.Image.Input("images"),
+                io.Custom(io_type="EASY_TELA_REFS").Input("refs"),
             ],
             outputs=[io.Custom(io_type="EASY_TELA_RESULT").Output("result")],
         )
@@ -1188,23 +1196,16 @@ class EasyTelaRender(io.ComfyNode):
         return float("nan")
 
     @classmethod
-    def execute(cls, model_loader: dict, task: dict, images: Any) -> io.NodeOutput:
-        from io import BytesIO
-        from PIL import Image
+    def execute(cls, model_loader: dict, task: dict, refs: tuple) -> io.NodeOutput:
         from comfy.model_management import throw_exception_if_processing_interrupted
         from ..utils import tela_sdk
 
-        if images.ndim != 4 or images.shape[0] != 1 or images.shape[-1] != 3:
-            raise ValueError("Tela 需要一张 RGB 参考图。")
-        pixels = images[0].detach().float().cpu().clamp(0, 1).mul(255).round().byte().numpy()
-        stream = BytesIO()
-        Image.fromarray(pixels).save(stream, format="PNG")
         tela_sdk.register_comfy_models_dir(folder_paths.models_dir)
         progress = ProgressBar(100, node_id=task["project_node_id"])
         result = tela_sdk.render(
             tela_engine(model_loader),
             task,
-            stream.getvalue(),
+            refs,
             folder_paths.get_output_directory(),
             throw_exception_if_processing_interrupted,
             progress.update_absolute,
@@ -1276,28 +1277,18 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
             content = entry["task"]["content"]
             if (
                 (info["width"], info["height"]) == (32, 32)
-                or content.get("ref_image_size", "match") != "match"
+                or content.get("ref_image_size", "match") not in ("match", "max")
                 or entry.get("marker_mode")
                 or Ref2VAOptions.parse(kwargs.get("ref2va_mode")).mode != "auto"
-                or h3_task_type(entry, info) != "r2v"
+                or h3_task_type(entry, info) not in ("r2v", "rv2v")
                 or h3_task_is_passthrough(entry)
                 or h3_locked_audio_track(entry, info)
                 or h3_locked_video_track(entry, info)
                 or task_refmod_names(info, entry)
                 or float(info["frame_rate"]) != 24
-                or len([im for im in content.get("images", []) if not multitrack_is_muted_image(im)]) != 1
-                or any(
-                    t.get("type") in ("audio", "video")
-                    and any(
-                        seg.get("start_frame", 0) < entry["end_frame"]
-                        and seg.get("end_frame", 0) > entry["start_frame"]
-                        for seg in t.get("segments", [])
-                    )
-                    for t in info["tracks"]
-                )
             ):
                 raise ValueError(
-                    "Tela v1 仅支持 24 fps、单张 match 参考图、自动 Ref2VA、生成音频的独立参考镜头，不支持 RefMod 或标记模式。"
+                    "Tela 请使用 24 fps 参考模式、自动 Ref2VA 和生成音频。暂不支持锁定音视频、RefMod 或标记模式。"
                 )
     if not selected or start < 0:
         raise ValueError("请选择有效的起始片段和片段数量。")
@@ -1377,15 +1368,22 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
             task = graph.node(
                 "easy telaTask",
                 model_loader=loader,
-                plan=dict(plan, index=index, **windows.get(index, {})),
+                plan=dict(
+                    plan,
+                    index=index,
+                    ref_image_size=entry["task"]["content"].get("ref_image_size", "match"),
+                    **windows.get(index, {}),
+                ),
                 text=output.out(1),
                 frames=output.out(3),
                 images=output.out(4),
+                audios=output.out(5),
+                videos=output.out(6),
                 **extra,
                 **prior,
             )
-            prior = dict(prior_task=task.out(0), prior_image=task.out(1))
-        result = graph.node("easy telaRender", model_loader=loader, task=task.out(0), images=task.out(1))
+            prior = dict(prior_task=task.out(0), prior_refs=task.out(1))
+        result = graph.node("easy telaRender", model_loader=loader, task=task.out(0), refs=task.out(1))
         saved = graph.node(
             "easy telaArtifact",
             project_name=project,

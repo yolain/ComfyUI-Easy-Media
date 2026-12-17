@@ -1,8 +1,13 @@
 """Project planning for Tela. Loader-specific graph traversal ends at tela_policy."""
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .tela_sdk.references import References
 
 from .h3_presets import load_h3_presets, parse_h3_sigmas, select_h3_preset
 from .minimax import selflift_transition_step
@@ -109,7 +114,7 @@ def tela_task(
         seed=plan["seed"],
         fps=24,
         audio="generate",
-        ref_image_size="match",
+        ref_image_size=plan.get("ref_image_size", "match"),
         sampling_mode=mode,
         input_size=source,
         output_size=plan["target"],
@@ -117,3 +122,42 @@ def tela_task(
         sigmas=sigmas,
         upscale=upscale,
     )
+
+
+def encode_tela_references(
+    images: list[Any], videos: list[Any] | None, audios: list[Any] | None, size: str
+) -> References:
+    """Serialize Task Output values, including trims, gain and embedded soundtracks."""
+    from io import BytesIO
+    from tempfile import TemporaryDirectory
+    from PIL import Image
+    from .h3_project import save_h3_audio
+    from .minimax import expand_image_inputs, flatten_media_inputs
+    from .tela_sdk.references import References
+
+    pictures = []
+    for image in expand_image_inputs(images):
+        if image.shape[-1] != 3:
+            raise ValueError("Tela 参考图需要 RGB 格式。")
+        pixels = image[0].detach().float().cpu().clamp(0, 1).mul(255).round().byte().numpy()
+        stream = BytesIO()
+        Image.fromarray(pixels).save(stream, format="PNG")
+        pictures.append(stream.getvalue())
+
+    clips, sounds = [], []
+    video_items = flatten_media_inputs(videos)
+    audio_items = flatten_media_inputs(audios)
+    if len(video_items) > 16 or len(audio_items) > 16:
+        raise ValueError("Tela 每次最多支持 16 段参考视频和 16 段独立参考音频。")
+    if video_items or audio_items:
+        with TemporaryDirectory(prefix="easy-tela-") as directory:
+            for i, video in enumerate(video_items):
+                # get_stream_source may expose the untrimmed original.
+                path = Path(directory) / f"video-{i}.mp4"
+                video.save_to(str(path), format="mp4")
+                clips.append(path.read_bytes())
+            for i, audio in enumerate(audio_items):
+                path = Path(directory) / f"audio-{i}.wav"
+                save_h3_audio(audio, path)
+                sounds.append(path.read_bytes())
+    return References(tuple(pictures), tuple(clips), tuple(sounds), size)

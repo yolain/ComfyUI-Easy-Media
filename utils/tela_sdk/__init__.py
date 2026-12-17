@@ -11,6 +11,7 @@ from typing import Callable
 
 from .client import VERSIONS, Client, TelaError, log
 from .profiles import profile, register_comfy_models_dir
+from .references import References
 from .request import asset, build_request
 from .service import active_job, ensure_ready, stop
 
@@ -41,7 +42,7 @@ def _filename(p: dict, job_id: str, nonce: str) -> str:
 def render(
     engine: dict,
     task: dict,
-    png: bytes,
+    png: bytes | tuple[References, ...],
     output_dir: str | Path,
     interrupt: Callable[[], None],
     progress: Callable[[int], None],

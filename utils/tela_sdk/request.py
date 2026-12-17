@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import base64
 import math
 import re
+
+from .references import References, reference_fields
 
 SAMPLERS = {
     "lcm",
@@ -97,7 +98,7 @@ def upscale_option(task: dict, count: int, warnings: list[str]) -> str:
     return f"latent-upscaler={name}:{modifier}:size={dst[0]}x{dst[1]}"
 
 
-def build_request(engine: dict, task: dict, png: bytes) -> tuple[dict, list[str]]:
+def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...]) -> tuple[dict, list[str]]:
     if engine.get("kind") != "tela" or engine.get("version") != 1 or task.get("version") != 1:
         raise ValueError("Easy Media Tela 需要 Tela v1 模型描述和任务")
     if engine.get("two_stage_policy") not in ("strict", "tela_shared"):
@@ -132,8 +133,12 @@ def build_request(engine: dict, task: dict, png: bytes) -> tuple[dict, list[str]
         or task["segment_index"] < 0
     ):
         raise ValueError("Project 请提供有效的 project_node_id 和 segment_index")
-    if task.get("fps") != 24 or task.get("audio") != "generate" or task.get("ref_image_size") != "match":
-        raise ValueError("Project 仅支持 24 fps、生成音频和单张 match 参考图")
+    if (
+        task.get("fps") != 24
+        or task.get("audio") != "generate"
+        or task.get("ref_image_size") not in ("match", "max")
+    ):
+        raise ValueError("Project 仅支持 24 fps、生成音频和match 或 max 参考图")
     if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
         raise ValueError("Project 请提供 USER_PROMPT")
     if type(task.get("seed")) is not int or not 0 <= task["seed"] < 2**64:
@@ -190,11 +195,14 @@ def build_request(engine: dict, task: dict, png: bytes) -> tuple[dict, list[str]
         if count <= 4 and "spark=on" in options:
             options.append("spark-reblock-reuse=off")
         warnings.append("Tela 按重叠窗口分配提示词，多余窗口沿用末段提示词，切换点可能与时间线不同。")
+    groups = (References(images=(png,), size=task["ref_image_size"]),) if isinstance(png, bytes) else png
+    if len(groups) > 1 and "window" not in task:
+        raise ValueError("多个素材组需要上下文（窗口）。")
     w, h = task["input_size"]
     return {
         "model": asset(engine["model_id"]),
         "prompt": task["prompt"],
-        "refs": [{"data": "data:image/png;base64," + base64.b64encode(png).decode("ascii"), "size": "match"}],
+        **reference_fields(groups),
         "size": f"{w}x{h}",
         "frames": task["frames"],
         "seed": task["seed"],

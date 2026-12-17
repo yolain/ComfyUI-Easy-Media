@@ -7661,11 +7661,13 @@ def test_tela_expansion(monkeypatch, tmp_path, mode, source, target):
     nodes = {node["class_type"]: (key, node["inputs"]) for key, node in graph.items()}
     assert len(graph) == 7
     assert nodes["easy telaRelease"][1]["project_name"] == [nodes["easy telaArtifact"][0], 0]
-    assert nodes["easy telaRender"][1]["images"] == [nodes["easy telaTask"][0], 1]
+    assert nodes["easy telaRender"][1]["refs"] == [nodes["easy telaTask"][0], 1]
     assert nodes["easy telaTask"][1]["images"] == [nodes["easy multiTrackTaskOutput"][0], 4]
+    assert nodes["easy telaTask"][1]["audios"] == [nodes["easy multiTrackTaskOutput"][0], 5]
+    assert nodes["easy telaTask"][1]["videos"] == [nodes["easy multiTrackTaskOutput"][0], 6]
     assert "second" not in nodes["easy telaTask"][1]
     plan = nodes["easy telaTask"][1]["plan"]
-    task = project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [object()]).values[0]
+    task = project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [torch.zeros(1, 16, 16, 3)]).values[0]
     assert task["input_size"] == source and task["output_size"] == target
     assert task["seed"] == 2**62 + 1 and task["project_node_id"] == "24"
     assert len(task["sigmas"]) == 7
@@ -7674,7 +7676,7 @@ def test_tela_expansion(monkeypatch, tmp_path, mode, source, target):
         loader["engine"]["two_stage_policy"] = plan["policy"] = "strict"
         other = {"engine": dict(loader["engine"], loras=[{}], attention={})}
         with pytest.raises(ValueError, match="loras, attention.*sigmas_2nd"):
-            project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [object()], [other])
+            project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [torch.zeros(1, 16, 16, 3)], [other])
     elif mode == "selflift":
         assert task["upscale"]["steps"] == [4, 2] and task["sampler"] == "euler"
     else:
@@ -7755,8 +7757,8 @@ def test_tela_split_and_loader_guards(monkeypatch):
     assert project.tela_policy(["1", 0], graph) == "strict"
     with pytest.raises(ValueError, match="v1"):
         project.tela_policy({"engine": {"kind": "tela", "version": 2}}, {})
-    with pytest.raises(ValueError, match="一张参考图"):
-        project.EasyTelaTask.execute([loader], [{}], ["test"], [243], [1, 2])
+    with pytest.raises(ValueError, match="一个镜头"):
+        project.EasyTelaTask.execute([loader], [{}], ["one", "two"], [243], [])
 
     helper = sys.modules["easy_media.utils.h3_tela"]
     monkeypatch.setattr(helper, "select_h3_preset", lambda *_: dict(
@@ -7786,9 +7788,9 @@ def test_tela_window_and_following_shot(monkeypatch):
     plan = dict(tasks[0]["plan"], turbo=True)
     image = torch.zeros((1, 16, 16, 3))
     execute = project.EasyTelaTask.execute
-    first, _ = execute([loader], [plan], ["one"], [124], [image]).values
+    first, first_refs = execute([loader], [plan], ["one"], [124], [image]).values
     task, _ = execute([loader], [plan], ["two"], [124], [image],
-                      prior_task=[first], prior_image=[image]).values
+                      prior_task=[first], prior_refs=[first_refs]).values
     sdk = import_module("easy_media.utils.tela_sdk")
     payload, warnings = sdk.build_request(loader["engine"], task, b"png")
     assert payload["frames"] == 260 and payload["prompt"] == "one || two"
@@ -7796,8 +7798,10 @@ def test_tela_window_and_following_shot(monkeypatch):
     assert any("pin" in warning for warning in warnings)
     task["sampler"] = "euler"
     assert "window-blend=warmup:4:5" in sdk.build_request(loader["engine"], task, b"png")[0]["options"]
-    with pytest.raises(ValueError, match="同一张"):
-        execute([loader], [plan], ["two"], [124], [image + 1], prior_task=[first], prior_image=[image])
+    second, scoped = execute([loader], [plan], ["two"], [124], [image + 1],
+                             prior_task=[first], prior_refs=[first_refs]).values
+    payload, _ = sdk.build_request(loader["engine"], second, scoped)
+    assert [item["window"] for item in payload["refs"]] == ["0", "1"]
 
     inputs.update(segment_start_number=[2], segment_count=[1])
     graph = project.EasyMultiTrackProject.execute(**inputs).expand
@@ -7885,7 +7889,9 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path):
             plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
                         seed=99717929091005, size=[128, 96], target=[128, 96])
             task = project.tela_task(plan, loader, None, "shot", 124)
-            result, = project.EasyTelaRender.execute(loader, task, torch.zeros(1, 32, 32, 3)).values
+            refs = project.encode_tela_references([torch.zeros(2, 32, 32, 3)], [], [], "match")
+            result, = project.EasyTelaRender.execute(loader, task, (refs,)).values
+            assert len(payloads[0]["refs"]) == 2
             assert (tmp_path / result["staged_path"]).read_bytes() == b"local fixture"
             assert len(payloads) == 1 and payloads[0]["seed"] == plan["seed"]
             assert payloads[0]["refs"][0]["data"].startswith("data:image/png;base64,")
@@ -7895,3 +7901,87 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path):
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_tela_mixed_references(monkeypatch, tmp_path):
+    import base64
+    import shutil
+    import subprocess
+    import soundfile as sf
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Requires FFmpeg and ffprobe")
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _tela_inputs()
+    info = inputs["tracks_info"][0]
+    info["tracks"][0]["segments"][0]["content"].update(
+        images=[{"media_index": i} for i in range(3)], ref_image_size="max")
+    for kind in ("audio", "video", "audio", "video"):
+        info["tracks"].append(dict(type=kind, segments=[dict(start_frame=0, end_frame=24, content={})]))
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    plan["turbo"] = True
+    assert plan["ref_image_size"] == "max"
+    loader = inputs["model_loader"][0]
+    images = [torch.stack([torch.zeros(8, 16, 3), torch.ones(8, 16, 3)]), torch.ones(1, 20, 14, 3)]
+    audio = [dict(waveform=torch.full((1, 1, 1600), v), sample_rate=16000) for v in (0.25, -0.5)]
+    saved = []
+
+    class Clip:
+        def __init__(self, width):
+            self.width = width
+
+        def save_to(self, path, format):
+            assert format == "mp4"
+            saved.append(Path(path))
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            f"color=size={self.width}x64:rate=24", "-f", "lavfi", "-i", "sine",
+                            "-t", "0.5", "-c:v", "mpeg4", "-c:a", "aac", path], check=True)
+
+    prompt = "<Picture 1> <Picture 2> <Picture 3> <Video 1> <Video 2> <Audio 1>"
+    task, media = project.EasyTelaTask.execute([loader], [plan], [prompt], [243], images,
+                                                videos=[Clip(96), Clip(128)], audios=audio).values
+    payload, _ = sdk.build_request(loader["engine"], task, media)
+    assert payload["prompt"] == prompt and payload["audio"] == "generate"
+    assert not any(path.exists() for path in saved)
+
+    def decode(item):
+        return base64.b64decode(item["data"].split(",", 1)[1])
+
+    pictures = [Image.open(BytesIO(decode(item))) for item in payload["refs"]]
+    assert [im.size for im in pictures] == [(16, 8), (16, 8), (14, 20)]
+    assert [im.getpixel((0, 0))[0] for im in pictures] == [0, 255, 255]
+    assert all(item["size"] == "max" for item in payload["refs"])
+    assert len(payload["videos"]) == len(payload["audios"]) == 2
+    for i, item in enumerate(payload["videos"]):
+        clip = tmp_path / f"clip{i}.mp4"
+        clip.write_bytes(decode(item))
+        probe = import_module("easy_media.utils.video").ffprobe_info(str(clip))
+        assert probe["width"] == [96, 128][i] and probe["has_audio"] and probe["frame_count"] == 12
+    for i, item in enumerate(payload["audios"]):
+        samples, rate = sf.read(BytesIO(decode(item)))
+        assert rate == 16000 and len(samples) == 1600 and samples[0] == [0.25, -0.5][i]
+
+    for refs, key in [(sdk.References(videos=(b"v",)), "videos"), (sdk.References(audios=(b"a",)), "audios")]:
+        payload, _ = sdk.build_request(loader["engine"], task, (refs,))
+        assert key in payload and "refs" not in payload
+    with pytest.raises(ValueError, match="至少"):
+        sdk.build_request(loader["engine"], task, (sdk.References(),))
+
+
+def test_tela_window_reference_scope_and_limits(monkeypatch):
+    _load_minimax_node(monkeypatch)
+    media = import_module("easy_media.utils.tela_sdk.references")
+    shared = dict(images=(b"one", b"two"), audios=(b"voice",))
+    a = media.References(**shared, videos=(b"first",))
+    b = media.References(**shared, videos=(b"second", b"third"))
+    fields = media.reference_fields((a, b))
+    assert len(fields["refs"]) == 2 and len(fields["audios"]) == 1
+    assert all("window" not in item for item in fields["audios"] + fields["refs"])
+    assert [item["window"] for item in fields["videos"]] == ["0", "1", "1"]
+    with pytest.raises(ValueError, match="音频"):
+        media.reference_fields((a, media.References(audios=(b"changed",))))
+    for key in ("audios", "videos"):
+        with pytest.raises(ValueError, match="16"):
+            media.reference_fields((media.References(**{key: (b"ref",) * 17}),))
