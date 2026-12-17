@@ -162,6 +162,84 @@ def test_context_tail_noise_is_seeded_tapered_and_used_only_in_forward(monkeypat
     assert float(forward(77, 1.0)[1][:, :, start:7].max()) <= 1.0
 
 
+@pytest.mark.parametrize("masked_hold", [False, True])
+def test_context_hf_damping_damps_only_frozen_prefix_and_chains_existing_patch(masked_hold):
+    class Model:
+        def __init__(self, options=None):
+            self.model_options = options if options is not None else {}
+
+        def clone(self):
+            dit = dict(((self.model_options.get("transformer_options") or {}).get("patches_replace") or {}).get("dit") or {})
+            return Model({"transformer_options": {"patches_replace": {"dit": dit}}} if dit else {})
+
+        def set_model_patch_replace(self, patch, name, block_name, number):
+            topts = self.model_options.setdefault("transformer_options", {})
+            dit = topts.setdefault("patches_replace", {}).setdefault(name, {})
+            dit[(block_name, number)] = patch
+
+    calls = []
+
+    def third_party(args, extra_args):
+        calls.append("third_party")
+        return extra_args["original_block"](args)
+
+    base = Model()
+    base.set_model_patch_replace(third_party, "dit", "double_block", 26)
+    latent = _av_latent(video_steps=12, height=6, width=6)
+
+    assert detail.patch_h3_context_hf_damping(base, latent, 22, masked_hold=masked_hold, strength=0.0) is base
+    with pytest.raises(ValueError, match="HF damping"):
+        detail.patch_h3_context_hf_damping(base, latent, 22, masked_hold=masked_hold, strength=1.5)
+
+    patched = detail.patch_h3_context_hf_damping(base, latent, 22, masked_hold=masked_hold, strength=0.55)
+    patched = detail.patch_h3_context_hf_damping(patched, latent, 22, masked_hold=masked_hold, strength=0.55)
+    dit_patches = patched.model_options["transformer_options"]["patches_replace"]["dit"]
+    assert set(dit_patches) == {("double_block", i) for i in detail.H3_CONTEXT_HF_DAMPING_BLOCKS}
+    assert dit_patches[("double_block", 26)]._previous is third_party
+
+    hp = wp = 3
+    frame_tokens = hp * wp
+    va = 10
+    video_tokens = 12 * frame_tokens
+    layout = types.SimpleNamespace(
+        signature=(6, 12, 6, 6, 4),
+        segments=[(0, 6, "text"), (6, 10, "audio"), (va, va + video_tokens, "video")],
+    )
+    h = torch.zeros(va + video_tokens, 4, dtype=torch.float32)
+    h[:va] = 3.0
+    checker = torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0]).unsqueeze(-1)
+    for step in range(12):
+        step_slice = slice(va + step * frame_tokens, va + (step + 1) * frame_tokens)
+        h[step_slice, :2] = checker
+        h[step_slice, 2:] = 2.0  # spatially flat DC channels
+    original = h.clone()
+
+    # Non-zero context window should skip damping cleanly.
+    skipped = h.clone()
+    dit_patches[("double_block", 26)](
+        {"img": skipped, "layout": layout, "transformer_options": {"context_window": types.SimpleNamespace(index_list=[4, 5])}},
+        {"original_block": lambda a: {"img": a["img"]}},
+    )
+    assert torch.equal(skipped, original)
+
+    calls.clear()
+    out = dit_patches[("double_block", 26)](
+        {"img": h, "layout": layout, "transformer_options": {}},
+        {"original_block": lambda a: {"img": a["img"]}},
+    )["img"]
+    assert calls == ["third_party"]
+
+    start = 0 if masked_hold else 5
+    s0, s1 = va + start * frame_tokens, va + 7 * frame_tokens
+    assert torch.equal(out[:s0], original[:s0])
+    assert torch.equal(out[s1:], original[s1:])
+    assert torch.allclose(out[s0:s1, 2:], original[s0:s1, 2:], atol=1e-6)
+    first_hf = (out[s0 : s0 + frame_tokens, :2] - original[s0 : s0 + frame_tokens, :2]).abs().mean()
+    last_hf = (out[s1 - frame_tokens : s1, :2] - original[s1 - frame_tokens : s1, :2]).abs().mean()
+    assert first_hf > last_hf > 0.0
+    assert out[s0 : s0 + frame_tokens, :2].abs().mean() < original[s0 : s0 + frame_tokens, :2].abs().mean()
+
+
 def test_h3_motion_context_latent_path_uses_native_keyframes_and_keeps_refs():
     target = _av_latent()
     context = _av_latent()
