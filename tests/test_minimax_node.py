@@ -7985,3 +7985,123 @@ def test_tela_window_reference_scope_and_limits(monkeypatch):
     for key in ("audios", "videos"):
         with pytest.raises(ValueError, match="16"):
             media.reference_fields((media.References(**{key: (b"ref",) * 17}),))
+
+
+@pytest.mark.parametrize("system", ["Windows", "Linux"])
+def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
+    from unittest.mock import Mock
+
+    _load_minimax_node(monkeypatch)
+    service = import_module("easy_media.utils.tela_sdk.service")
+    caplog.set_level("INFO", logger="easy_media.tela")
+    monkeypatch.setattr(service.platform, "system", lambda: system)
+    monkeypatch.setenv("TELA_WORK_DIR", str(tmp_path))
+    root = tmp_path / "Comfy temp"
+    monkeypatch.setattr(sys.modules["folder_paths"], "get_temp_directory", lambda: str(root))
+    client = types.SimpleNamespace(
+        profile=dict(id="local", executable=sys.executable, models_dir=str(tmp_path),
+                     residency="park"),
+        endpoint="http://127.0.0.1:8765", key="secret-token",
+    )
+    monkeypatch.setattr(service.subprocess, "run", Mock(return_value=types.SimpleNamespace(
+        returncode=0, stdout=b"sfumato tela 0.6.0 (abi v1)")))
+    child = Mock(pid=123, returncode=1, stdout=BytesIO(b"tela: Access is denied secret-token\n"))
+    child.poll.return_value = 1
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(service.subprocess, "Popen", launch)
+    deadline = service.time.monotonic() + 5
+    service._launch(client, deadline)
+    args = launch.call_args.args[0]
+    assert "--lora" not in args and "--ref-tokens" not in args
+    directory = Path(args[args.index("--work-dir") + 1])
+    assert directory.is_dir() and directory.parent == root.resolve()
+    for key in ("TELA_WORK_DIR", "TEMP", "TMP", "TMPDIR"):
+        assert launch.call_args.kwargs["env"][key] == str(directory)
+    assert os.environ["TELA_WORK_DIR"] == str(tmp_path)
+    assert str(directory) in caplog.text
+    with pytest.raises(service.TelaError, match="exit=1") as exc:
+        service._wait_ready(client, child, deadline, lambda: None)
+    assert "Access is denied" in str(exc.value) and "Access is denied" in caplog.text
+    assert client.key not in str(exc.value) + caplog.text
+
+    launch.reset_mock()
+    for invalid in ("", sys.executable):
+        monkeypatch.setattr(sys.modules["folder_paths"], "get_temp_directory", lambda: invalid)
+        with pytest.raises(service.TelaError, match="ComfyUI temp"):
+            service._launch(client, deadline)
+        launch.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "idle", "legacy", "busy", "queued", "unknown", "shared", "live_parent",
+    "other_exe", "other_args", "other_temp", "other_config", "no_state", "no_pid",
+])
+def test_tela_restart_recovery(monkeypatch, tmp_path, case):
+    from unittest.mock import Mock
+
+    _load_minimax_node(monkeypatch)
+    service = import_module("easy_media.utils.tela_sdk.service")
+    endpoint = "http://127.0.0.1:8765"
+    profile = dict(executable=str(tmp_path / "tela.exe"), models_dir=str(tmp_path / "models"),
+                   residency="park", startup_timeout_s=10, id="local")
+    Path(profile["models_dir"]).mkdir()
+    client = Mock(endpoint=endpoint, profile=profile)
+    health = dict(ready=True, version="0.5.23", jobs_in_progress=int(case == "busy"),
+                  jobs_queued=int(case == "queued"))
+    client.get.return_value = {} if case == "unknown" else dict(health, version="0.5.22")
+    base = tmp_path / "state"
+    legacy = case == "legacy"
+    if case != "no_state":
+        saved = service._signature(profile, legacy=legacy)
+        base.with_suffix(".json").write_text("unrelated" if case == "other_config" else saved)
+    if case == "shared":
+        base.with_suffix(".shared").touch()
+    monkeypatch.setattr(service, "_temp_root", lambda: tmp_path)
+    proc = Mock(pid=321)
+    proc.parent.return_value = Mock(pid=123) if case == "live_parent" else None
+    proc.exe.return_value = sys.executable if case == "other_exe" else profile["executable"]
+    args = service._serve_args(profile, endpoint)
+    if legacy:
+        args.extend(["--lora", "none"])
+    if case == "other_args":
+        args.append("--unexpected")
+    root = tmp_path / "other" if case == "other_temp" else tmp_path
+    proc.cmdline.return_value = [*args, "--work-dir", str(root / "tela_serve_abcdefgh")]
+    connection = types.SimpleNamespace(pid=None if case == "no_pid" else proc.pid,
+                                       status="LISTEN", laddr=("127.0.0.1", 8765))
+    monkeypatch.setattr(service.psutil, "net_connections", lambda kind: [connection])
+    monkeypatch.setattr(service.psutil, "Process", lambda pid=None: proc)
+    if case in {"idle", "legacy"}:
+        from contextlib import nullcontext
+
+        monkeypatch.setattr(service, "_startup_lock", lambda *args: nullcontext(base))
+        monkeypatch.setattr(service, "_owned", {})
+        monkeypatch.setattr(service, "_available", Mock(side_effect=[False, True]))
+        launch = Mock()
+        monkeypatch.setattr(service, "_launch", launch)
+        monkeypatch.setattr(service, "_wait_ready", Mock(return_value=health))
+        assert service._managed(client, lambda: None, []) == (health, False)
+        service._owned.pop(endpoint).lease.close()
+        client.get.assert_called_once_with("/health")
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+        launch.assert_called_once()
+    else:
+        with pytest.raises(service.TelaError):
+            service._recover_orphan(client, base)
+        proc.terminate.assert_not_called()
+
+@pytest.mark.parametrize("version, supported", [
+    ("0.5.22", False), ("0.5.23rc1", False), ("0.5.23", True), ("0.5.100", True),
+    ("0.6.0", True), ("1.0.0", True), ("unknown", False), (None, False),
+])
+def test_tela_minimum_version(monkeypatch, version, supported):
+    _load_minimax_node(monkeypatch)
+    sdk = import_module("easy_media.utils.tela_sdk")
+    client = sdk.Client(dict(endpoint="http://127.0.0.1:8765", request_timeout_s=5))
+    monkeypatch.setattr(client, "get", lambda *_: {"ready": True, "version": version})
+    if supported:
+        assert client.check()["version"] == version
+    else:
+        with pytest.raises(sdk.TelaError, match=">= 0.5.23"):
+            client.check()

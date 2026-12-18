@@ -7,20 +7,24 @@ import os
 import platform
 import socket
 import subprocess
+import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Sequence
 from urllib.parse import SplitResult, urlsplit
 
+import psutil
+
 if os.name == "nt":
     import msvcrt
 else:
     import fcntl
 
-from .client import VERSIONS, Client, HTTPError, TelaError, log
+from .client import MIN_VERSION, Client, HTTPError, TelaError, log, supports_version
 
 
 @dataclass
@@ -81,6 +85,24 @@ def _available(url: SplitResult) -> bool:
         return True
 
 
+def _serve_args(p: dict, endpoint: str) -> list[str]:
+    url = urlsplit(endpoint)
+    listen = url.netloc if url.port else url.netloc + ":80"
+    args = [str(Path(p["executable"])), "serve", "--offline", "--listen", listen, "--models", str(Path(p["models_dir"]))]
+    if p["residency"] != "server":
+        args += ["--residency", p["residency"]]
+    return args
+
+
+def _temp_root() -> Path:
+    from folder_paths import get_temp_directory
+
+    temp_dir = get_temp_directory()
+    if not temp_dir or not str(temp_dir).strip():
+        raise TelaError("ComfyUI temp 目录未设置，无法启动 Tela")
+    return Path(temp_dir).resolve()
+
+
 def _launch(client: Client, deadline: float) -> subprocess.Popen:
     p = client.profile
     exe, models = Path(p.get("executable", "")), Path(p.get("models_dir", ""))
@@ -88,11 +110,8 @@ def _launch(client: Client, deadline: float) -> subprocess.Popen:
         raise TelaError("本机托管需要支持 Tela 的 NVIDIA 主机，请改用外部服务")
     if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
         raise TelaError("请检查 Tela executable 绝对路径和执行权限")
-    url = urlsplit(client.endpoint)
-    listen = url.netloc if url.port else url.netloc + ":80"
-    args = [str(exe), "serve", "--offline", "--listen", listen, "--models", str(models)]
-    if p["residency"] != "server":
-        args += ["--residency", p["residency"]]
+    args = _serve_args(p, client.endpoint)
+    listen = urlsplit(client.endpoint).netloc
     env = os.environ.copy()
     env.pop("TELA_API_KEY", None)
     if client.key:
@@ -104,17 +123,29 @@ def _launch(client: Client, deadline: float) -> subprocess.Popen:
             env=env,
             timeout=min(10, max(0.01, deadline - time.monotonic())),
         )
-        if version.returncode or not any(
-            version.stdout.startswith(f"sfumato tela {v} ".encode()) for v in VERSIONS
-        ):
-            raise TelaError(f"本机托管需要 Tela {' / '.join(VERSIONS)}")
+        fields = version.stdout.decode("utf-8", errors="replace").split()
+        if (version.returncode or len(fields) < 3 or fields[:2] != ["sfumato", "tela"]
+                or not supports_version(fields[2])):
+            raise TelaError(f"本机托管需要 Tela >= {MIN_VERSION}")
+        root = _temp_root()
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            work_dir = tempfile.mkdtemp(prefix="tela_serve_", dir=root)
+        except OSError as exc:
+            raise TelaError(f"无法在 ComfyUI temp 目录 {root} 创建 Tela 工作目录，请检查写入权限") from exc
+        args.extend(["--work-dir", work_dir])
+        env.update(TELA_WORK_DIR=work_dir, TMPDIR=work_dir, TEMP=work_dir, TMP=work_dir)
+        log.info(
+            "Tela %s 启动 %s 监听=%s 模型目录=%s 工作目录=%s 常驻=%s",
+            p["id"], exe, listen, models, work_dir, p["residency"],
+        )
         return subprocess.Popen(
             args,
             shell=False,
             env=env,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise TelaError(f"Tela 启动失败，请检查程序和驱动 ({type(exc).__name__})") from None
@@ -133,10 +164,32 @@ def _terminate(child: subprocess.Popen) -> None:
 def _wait_ready(
     client: Client, child: subprocess.Popen, deadline: float, interrupt: Callable[[], None]
 ) -> dict:
+    started = time.monotonic()
+    ready = threading.Event()
+    tail: deque[str] = deque(maxlen=6)
+
+    def drain() -> None:
+        # Keep draining after startup so a verbose server cannot block on a full pipe.
+        assert child.stdout is not None
+        with child.stdout as stream:
+            for raw in iter(lambda: stream.readline(8192), b""):
+                if ready.is_set():
+                    continue
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line:
+                    if client.key:
+                        line = line.replace(client.key, "***")
+                    tail.append(line[-512:])
+                    log.info("Tela [PID=%s] %s", child.pid, line)
+
+    reader = threading.Thread(target=drain, name=f"tela-log-{child.pid}", daemon=True)
+    reader.start()
     while time.monotonic() < deadline:
         interrupt()
         if child.poll() is not None:
-            raise TelaError(f"Tela 启动提前退出 (exit={child.returncode})，请检查模型、端口及驱动")
+            reader.join(timeout=1)
+            detail = "\n".join(tail.copy()) or "请检查模型、端口及驱动"
+            raise TelaError(f"Tela 启动提前退出 (exit={child.returncode})\n{detail}")
         try:
             health = client.check(min(2, max(0.01, deadline - time.monotonic())))
         except HTTPError as exc:
@@ -146,6 +199,8 @@ def _wait_ready(
             pass
         else:
             if child.poll() is None:
+                ready.set()
+                log.info("Tela 已就绪 %s PID=%s 耗时 %.2fs", client.endpoint, child.pid, time.monotonic() - started)
                 return health
         time.sleep(0.1)
     raise TelaError("Tela 启动超时，请检查服务及 startup_timeout_s")
@@ -160,14 +215,76 @@ def _check_files(p: dict, assets: Sequence[tuple[str, str]]) -> None:
             raise TelaError(f"Tela 本机模型目录缺少 {folder}/{name}，请核对权重映射")
 
 
+def _signature(p: dict, *, legacy: bool = False) -> str:
+    keys = ("executable", "models_dir", "residency", "api_key_env")
+    values = [p.get(k) for k in keys]
+    if legacy:
+        # Previous managed servers launched with an explicit empty LoRA stack.
+        values.extend([None, ["none"]])
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+
+
+def _require_idle(health: dict) -> None:
+    if health.get("jobs_in_progress") != 0 or health.get("jobs_queued") != 0:
+        raise TelaError("Tela 正忙或无法确认空闲，请等待任务结束")
+
+
+def _recover_orphan(client: Client, base: Path) -> None:
+    # Called only under both locks. ComfyUI can delete the previous work directory
+    # on exit, and the old stdout pipe has lost its reader, so start a fresh server.
+    endpoint, p = client.endpoint, client.profile
+    url = urlsplit(endpoint)
+    state = base.with_suffix(".json")
+    conflict = f"{endpoint} 端口已占用，无法确认是已退出宿主的 Tela，未停止任何进程"
+    if not state.is_file() or base.with_suffix(".shared").exists():
+        raise TelaError(conflict)
+    saved = state.read_text()
+    if saved == _signature(p):
+        expected = _serve_args(p, endpoint)
+    elif saved == _signature(p, legacy=True):
+        expected = [*_serve_args(p, endpoint), "--lora", "none"]
+    else:
+        raise TelaError(f"{conflict}，启动配置不匹配")
+    try:
+        listeners = {
+            c.pid for c in psutil.net_connections(kind="tcp")
+            if c.status == psutil.CONN_LISTEN and c.laddr == (url.hostname, url.port or 80)
+        }
+        if len(listeners) != 1 or None in listeners:
+            raise TelaError(conflict)
+        proc = psutil.Process(listeners.pop())
+        parent = proc.parent()
+        if parent is not None and (os.name == "nt" or parent.pid != 1):
+            raise TelaError(f"{conflict}，父进程 PID={parent.pid} 仍在运行")
+        if proc.username() != psutil.Process().username() or Path(proc.exe()) != Path(expected[0]):
+            raise TelaError(conflict)
+        argv = proc.cmdline()
+        if argv[:-1] != [*expected, "--work-dir"]:
+            raise TelaError(conflict)
+        work = Path(argv[-1])
+        if work.parent != _temp_root() or not work.name.startswith("tela_serve_"):
+            raise TelaError(conflict)
+        # An older server may still own the port during an upgrade. Only probe
+        # its idle state here. New launches and all renders check MIN_VERSION.
+        health = client.get("/health")
+        if health.get("ready") is not True or not health.get("version"):
+            raise TelaError(conflict)
+        _require_idle(health)
+        if not proc.is_running():
+            return
+        log.info("Tela 回收已退出宿主的空闲服务 %s PID=%s", endpoint, proc.pid)
+        proc.terminate()
+        proc.wait(timeout=5)
+    except (psutil.Error, OSError) as exc:
+        raise TelaError(f"{endpoint} 无法检查或回收旧 Tela 服务 ({type(exc).__name__})") from exc
+
+
 def _managed(
     client: Client, interrupt: Callable[[], None], assets: Sequence[tuple[str, str]]
 ) -> tuple[dict, bool]:
     p, endpoint = client.profile, client.endpoint
     deadline = time.monotonic() + p["startup_timeout_s"]
-    signature = hashlib.sha256(
-        json.dumps([p.get(k) for k in ("executable", "models_dir", "residency", "api_key_env")]).encode()
-    ).hexdigest()
+    signature = _signature(p)
     with _startup_lock(endpoint, deadline, interrupt) as base:
         service = _owned.get(endpoint)
         if service and (service.owner != os.getpid() or service.process.poll() is not None):
@@ -185,13 +302,16 @@ def _managed(
         except (BlockingIOError, PermissionError):
             lease.close()
             if not state.exists() or state.read_text() != signature:
-                raise TelaError("其他宿主的 Tela 配置不一致，请检查目录、常驻策略或改用外部服务")
+                raise TelaError("其他宿主的 Tela 配置不一致，请检查目录和常驻策略")
             health = client.check()
             base.with_suffix(".shared").touch()
             return health, False
         try:
             if not _available(urlsplit(endpoint)):
-                raise TelaError(f"{endpoint} 端口已占用，无法核实服务配置，请检查端口或改用外部服务")
+                _recover_orphan(client, base)
+                interrupt()
+                if not _available(urlsplit(endpoint)):
+                    raise TelaError(f"{endpoint} 旧 Tela 已退出，端口尚未释放，请稍后重试")
             child = _launch(client, deadline)
             try:
                 health = _wait_ready(client, child, deadline, interrupt)
@@ -201,7 +321,9 @@ def _managed(
             except BaseException:
                 _terminate(child)
                 raise
-        except BaseException:
+        except BaseException as exc:
+            if isinstance(exc, TelaError):
+                log.error("Tela %s 启动失败 %s", p["id"], exc)
             lease.close()
             raise
         return health, False
@@ -261,9 +383,7 @@ def stop(profile: dict) -> None:
             raise TelaError("只能停止当前宿主独占的 Tela 子程序")
         if _active.get(endpoint):
             raise TelaError("Tela 正忙，请等待任务结束")
-        health = Client(profile).check()
-        if health.get("jobs_in_progress") != 0 or health.get("jobs_queued") != 0:
-            raise TelaError("Tela 正忙或无法确认空闲")
+        _require_idle(Client(profile).check())
         _terminate(service.process)
         _owned.pop(endpoint).lease.close()
 

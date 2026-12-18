@@ -9,10 +9,21 @@ from contextlib import contextmanager
 from typing import BinaryIO, Callable, Iterator
 from urllib.parse import urlsplit
 
+from packaging.version import InvalidVersion, Version
+
 from .profiles import api_key
 
-VERSIONS = ("0.5.22", "0.5.23")
+MIN_VERSION = Version("0.5.23")
 log = logging.getLogger("easy_media.tela")
+
+
+def supports_version(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        return Version(value) >= MIN_VERSION
+    except InvalidVersion:
+        return False
 
 
 class TelaError(RuntimeError):
@@ -20,9 +31,24 @@ class TelaError(RuntimeError):
 
 
 class HTTPError(TelaError):
-    def __init__(self, status: int, endpoint: str) -> None:
+    def __init__(self, status: int, endpoint: str, detail: str = "") -> None:
         self.status = status
-        super().__init__(f"{endpoint} HTTP {status}")
+        super().__init__(f"{endpoint} HTTP {status}" + (f" — {detail}" if detail else ""))
+
+
+def _error_detail(response: http.client.HTTPResponse, key: str) -> str:
+    try:
+        error = json.loads(response.read(8192))["error"]
+    except (ValueError, TypeError, KeyError, OSError, http.client.HTTPException):
+        return "未收到有效的 Tela 错误详情"
+    if not isinstance(error, dict):
+        return ""
+    fields = (error.get(k) for k in ("param", "code", "message"))
+    detail = " | ".join(v for v in fields if isinstance(v, str) and v)
+    if key:
+        detail = detail.replace(key, "***")
+    detail = re.sub(r"data:[^,\s]+;base64,[A-Za-z0-9+/=]+", "[media]", detail)
+    return " ".join(detail.split())[:512]
 
 
 class Client:
@@ -49,7 +75,8 @@ class Client:
             conn.request(method, path, body=data, headers=headers)
             with conn.getresponse() as response:
                 if not 200 <= response.status < 300:
-                    raise HTTPError(response.status, self.endpoint)
+                    detail = _error_detail(response, self.key) if method == "POST" and response.status < 500 else ""
+                    raise HTTPError(response.status, self.endpoint, detail)
                 yield response
         except (OSError, http.client.HTTPException) as exc:
             raise TelaError(f"{self.endpoint} {method} {path} 连接异常 ({type(exc).__name__})") from None
@@ -70,8 +97,8 @@ class Client:
         if self.get("/readyz", timeout).get("ready") is not True:
             raise TelaError(f"{self.endpoint} Tela 尚未就绪")
         health = self.get("/health", timeout)
-        if health.get("version") not in VERSIONS or not health.get("ready"):
-            raise TelaError(f"{self.endpoint} 需要就绪的 Tela {' / '.join(VERSIONS)} 服务，请检查版本和端口")
+        if not supports_version(health.get("version")) or not health.get("ready"):
+            raise TelaError(f"{self.endpoint} 需要就绪的 Tela >= {MIN_VERSION} 服务，请检查版本和端口")
         return health
 
     def submit(self, payload: dict) -> str:

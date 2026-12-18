@@ -9,14 +9,14 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .client import VERSIONS, Client, TelaError, log
+from .client import MIN_VERSION, Client, TelaError, log
 from .profiles import profile, register_comfy_models_dir
 from .references import References
 from .request import asset, build_request
 from .service import active_job, ensure_ready, stop
 
 __all__ = [
-    "VERSIONS",
+    "MIN_VERSION",
     "Client",
     "TelaError",
     "asset",
