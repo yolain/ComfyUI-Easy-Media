@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from base64 import b64encode
 import math
 import re
 
@@ -164,6 +165,8 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
     }
     if "window" in task:
         required.add("window")
+    if "extend" in task:
+        required.add("extend")
     if required != task.keys():
         fields = ", ".join(sorted(required.symmetric_difference(task)))
         raise ValueError(f"Easy Media Tela 请检查 Project v1 缺失或不支持的参数 {fields}")
@@ -211,6 +214,18 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
     options = _lora_options(loras)
     if spectral not in ("off", "on", "speed"):
         raise ValueError("Tela Spectral 模式仅支持 off、on 或 speed")
+    if "extend" in task:
+        if spectral != "off" or "window" in task or audio != "generate":
+            raise ValueError("Tela 上下文锚点不能与 Spectral、窗口或锁定音频同时使用。")
+        anchor = task["extend"]
+        prefix = anchor["frames"]
+        if prefix not in (5, 22, 39, 56) or prefix >= task["frames"] or not anchor["video"]:
+            raise ValueError("Tela 上下文锚点无效。")
+        modifiers = "" if anchor["audio"] else ":no-audio"
+        if task["upscale"]:
+            modifiers += ":soft"
+        data = b64encode(anchor["video"]).decode("ascii")
+        options.append(f"extend=data:video/mp4;base64,{data}:{prefix}{modifiers}")
     if spectral != "off":
         options.append(f"spectral={spectral}")
     if "window" in task:
@@ -248,11 +263,14 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         raise ValueError("多个素材组需要上下文（窗口）。")
     if audio != "generate" and (not groups or len(groups[0].audios) != 1):
         raise ValueError("Tela 锁定音频需要且仅支持一条独立音轨。")
+    anchor_only = "extend" in task and len(groups) == 1 and not (
+        groups[0].images or groups[0].videos or groups[0].audios
+    )
     w, h = task["input_size"]
     return {
         "model": asset(engine["model_id"]),
         "prompt": task["prompt"],
-        **reference_fields(groups),
+        **({} if anchor_only else reference_fields(groups)),
         "size": f"{w}x{h}",
         "frames": task["frames"],
         "seed": task["seed"],

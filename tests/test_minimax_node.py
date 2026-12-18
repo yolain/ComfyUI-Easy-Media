@@ -8455,3 +8455,84 @@ def test_tela_spectral_custom_links(monkeypatch):
     plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
     task = project.tela_task(plan, loader, None, "test", 243)
     assert task["sampler"] == "lcm" and task["sigmas"] == [1, 0.5, 0]
+
+
+def test_tela_context_chain_and_restart(monkeypatch, tmp_path):
+    import base64
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Requires FFmpeg and ffprobe")
+    module = _load_minimax_node(monkeypatch)
+    project = module._project_module
+    monkeypatch.delitem(sys.modules, "easy_media.utils.video", raising=False)
+    video = import_module("easy_media.utils.video")
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _with_context_windows(_tela_inputs(), [56, 125], ["shot", "context"])
+    info = inputs["tracks_info"][0]
+    info.update(width=128, height=96)
+    inputs.update(segment_count=[-1], sampling_mode=["single"])
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    plans = [n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert "extend_project" not in plans[0] and plans[1]["extend_project"] == "tela"
+    assert [n["inputs"]["timeline_frames"] for n in graph.values()
+            if n["class_type"] == "easy telaArtifact"] == [0, 125]
+    inputs["segment_start_number"] = [2]
+    with pytest.raises(ValueError, match="恢复第 1 段"):
+        project.EasyMultiTrackProject.execute(**inputs)
+
+    staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
+    staged.parent.mkdir(parents=True)
+    result = dict(version=1, job_id="test", staged_path=str(staged.relative_to(tmp_path)))
+
+    def stage(frames, boundary):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=128x96:rate=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440",
+                        "-vf", f"drawbox=color=white:t=fill:enable='gte(n,{boundary})'",
+                        "-t", str(frames / 24),
+                        "-c:v", "mpeg4", "-c:a", "aac", str(staged)], check=True)
+
+    def first_pixel(path):
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1",
+                                        "-pix_fmt", "gray", "-f", "rawvideo", "-"])[0]
+
+    stage(56, 17)
+    first = dict(output_size=[128, 96], segment_index=0, sampling_mode="single", frames=56, seed=33)
+    module.EasyTelaArtifact.execute("tela", info, first, result)
+    restart = project.EasyMultiTrackProject.execute(**inputs).expand
+    plan = next(n["inputs"]["plan"] for n in restart.values() if n["class_type"] == "easy telaTask")
+    loader = inputs["model_loader"]
+    task, refs = project.EasyTelaTask.execute(
+        loader, [dict(plan, turbo=True)], ["next"], [124], [torch.zeros(1, 8, 8, 3)],
+    ).values
+    payload, _ = sdk.build_request(loader[0]["engine"], task, refs)
+    assert payload["frames"] == 175
+    option = next(o for o in payload["options"] if o.startswith("extend="))
+    assert option.startswith("extend=data:video/mp4;base64,") and option.endswith(":39")
+    anchor = tmp_path / "anchor.mp4"
+    anchor.write_bytes(base64.b64decode(option.split(",")[1].split(":")[0]))
+    assert video.ffprobe_info(str(anchor))["frame_count"] == 39 and first_pixel(anchor) > 240
+    empty = (type(refs[0])(),)
+    anchor_only, _ = sdk.build_request(loader[0]["engine"], task, empty)
+    assert "refs" not in anchor_only and option in anchor_only["options"]
+    with pytest.raises(ValueError, match="Spectral"):
+        sdk.build_request(dict(loader[0]["engine"], spectral="on"), dict(task, sampler="euler"), refs)
+    soft = dict(task, sampling_mode="dual", input_size=[64, 64],
+                upscale=dict(mode="refine", model="up.safetensors", denoise=0.6))
+    assert option + ":soft" in sdk.build_request(loader[0]["engine"], soft, refs)[0]["options"]
+    for length in (5, 22, 56):
+        info["tracks"][0]["segments"][1]["content"]["context_length"] = length
+        graph = project.EasyMultiTrackProject.execute(**inputs).expand
+        custom = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+        changed, _ = project.EasyTelaTask.execute(
+            loader, [dict(custom, turbo=True)], ["next"], [124], [torch.zeros(1, 8, 8, 3)],
+        ).values
+        request, _ = sdk.build_request(loader[0]["engine"], changed, refs)
+        assert any(o.endswith(f":{length}:no-audio") for o in request["options"])
+        assert request["frames"] == project.minimax_frame_count(125 + length, round_up=True)
+    stage(175, 39)
+    module.EasyTelaArtifact.execute("tela", info, task, result, timeline_frames=125)
+    saved = project.tela_previous_video("tela", 2)
+    probe = video.ffprobe_info(str(saved))
+    assert probe["frame_count"] == 125 and probe["has_audio"] and first_pixel(saved) > 240

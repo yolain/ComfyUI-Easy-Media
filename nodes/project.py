@@ -52,6 +52,7 @@ from ..utils.h3_project import (
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.h3_tela import (
     encode_tela_references, tela_audio_lock, tela_engine, tela_policy, tela_task, tela_versions,
+    tela_extend_task, tela_previous_video,
 )
 from ..utils.minimax import flatten_media_inputs
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
@@ -1139,6 +1140,11 @@ class EasyTelaTask(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, plan: list[dict] | dict, **kwargs: Any) -> float:
+        # The active video can change between runs with identical workflow inputs.
+        return float("nan") if "extend_project" in _first_input(plan, {}) else 0.0
+
+    @classmethod
     def execute(
         cls,
         model_loader: list[dict],
@@ -1160,6 +1166,8 @@ class EasyTelaTask(io.ComfyNode):
             raise ValueError("Tela 每次仅处理一个镜头的采样计划。")
         options = plan[0]
         task = tela_task(options, model_loader[0], _first_input(second), text[0], frames[0])
+        if "extend_project" in options:
+            tela_extend_task(task, options["extend_project"], options["duration"], options["context_length"])
         if options.get("video_soundtrack"):
             if prior_task:
                 task["audio"] = prior_task[0]["audio"]
@@ -1283,10 +1291,14 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
     layout = compact_h3_task_segments(info)
     for index, root_entry in selected:
         group = groups[index]
-        if _h3_continuity_mode(root_entry) != "shot":
-            raise ValueError(
-                "Tela 连续生成仅支持上下文（窗口），首段请选择独立镜头，后续段请选择上下文（窗口）。"
-            )
+        continuity = _h3_continuity_mode(root_entry)
+        if continuity not in ("shot", "context") or (index == 0 and continuity != "shot"):
+            raise ValueError("Tela 首段请选择独立镜头，后续段支持上下文或上下文（窗口）。")
+        if continuity == "context":
+            if len(group) > 1:
+                raise ValueError("Tela 上下文锚点不能与窗口合并，请将窗口首段设为独立镜头。")
+            if layout[index]["audio_locked"]:
+                raise ValueError("Tela 上下文锚点暂不支持锁定音频，请解除锁定或改用上下文（窗口）。")
         if len(group) > 1:
             if mode == "selflift":
                 raise ValueError("Tela 上下文（窗口）不支持 SelfLift，请使用 Single 或 Dual Refine。")
@@ -1361,6 +1373,8 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
     root = Path(folder_paths.get_output_directory())
     tela_versions(root / "easy_media" / "projects" / project, target, start)
     validate_h3_window_restart(project, compact_h3_task_segments(output_info), start, root)
+    if _h3_continuity_mode(selected[0][1]) == "context":
+        tela_previous_video(project, start)
     detection = detect_turbo_lora_from_prompt(prompt, uid)
     plan = dict(
         node=str(uid or "project"),
@@ -1389,6 +1403,12 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
         preserve_timing = bool(lock) or any(h3_locked_video_track(member, info) for _, member in groups[index])
         if preserve_timing:
             group_plan["total_frames"] = minimax_frame_count(duration, round_up=True)
+        if _h3_continuity_mode(root_entry) == "context":
+            length = root_entry["task"]["content"].get("context_length", 39)
+            if str(length) not in ("5", "22", "39", "56"):
+                raise ValueError("Tela 上下文锚点帧数仅支持 5、22、39 或 56。")
+            group_plan.update(extend_project=project, duration=duration, context_length=int(length))
+            preserve_timing = True
         if lock:
             lock_start, lock_end = lock[0][0], lock[-1][1]
             group_plan["audio"] = "forced"

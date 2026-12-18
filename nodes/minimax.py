@@ -2912,12 +2912,15 @@ class EasyTelaArtifact(io.ComfyNode):
                 or probe.get("fps") != 24
             ):
                 raise ValueError("请检查 ffprobe、视频尺寸、帧数、帧率和音轨。")
-            if timeline_frames > task["frames"]:
-                raise ValueError("Tela 返回的视频短于锁定音频的时间线。")
+            prefix = task.get("extend", {}).get("frames", 0)
+            if prefix and not timeline_frames:
+                raise ValueError("Tela 上下文缺少时间线长度。")
+            if timeline_frames + prefix > task["frames"]:
+                raise ValueError("Tela 返回的视频短于所需的时间线。")
             if 0 < timeline_frames < task["frames"]:
-                from ..utils.h3_tela import trim_tela_locked_video
+                from ..utils.h3_tela import trim_tela_video
 
-                trim_tela_locked_video(source, timeline_frames, task["output_size"])
+                trim_tela_video(source, timeline_frames, task["output_size"], prefix)
             info = parse_tracks_info(tracks_info)
             name = safe_h3_project_name(project_name)
             directory = root / "easy_media" / "projects" / name
@@ -2949,7 +2952,7 @@ class EasyTelaArtifact(io.ComfyNode):
                 None,
                 None,
                 False,
-                "context_window" if "window" in task else "shot",
+                "context_window" if "window" in task else "context" if prefix else "shot",
                 "single" if task["sampling_mode"] == "single" else "second",
                 task["seed"],
                 False,

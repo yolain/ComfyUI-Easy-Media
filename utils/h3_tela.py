@@ -39,16 +39,53 @@ def tela_audio_lock(
     return spans
 
 
-def trim_tela_locked_video(source: Path, frames: int, size: list[int]) -> None:
-    """Drop the H3 grid tail before committing a locked segment to the timeline."""
+def tela_previous_video(project: str, index: int) -> Path:
+    from .h3_project import _load_h3_manifest, _project_child_path
+
+    try:
+        directory, manifest = _load_h3_manifest(project)
+        segment = manifest["segments"][str(index - 1)]
+        generation = segment["generations"][str(segment["active_generation"])]
+        return _project_child_path(directory, generation["video"])
+    except (FileNotFoundError, KeyError) as error:
+        raise ValueError(f"Tela 上下文需要先生成或恢复第 {index} 段视频。") from error
+
+
+def tela_extend_task(task: dict[str, Any], project: str, duration: int, length: int) -> None:
+    """Send only the active clip's tail. Locked AV boundaries start at 39 frames."""
+    from tempfile import TemporaryDirectory
+    from .h3_project import minimax_frame_count
+    from .video import ffprobe_info, render_single_video_segment_with_ffmpeg
+
+    source = tela_previous_video(project, task["segment_index"])
+    probe = ffprobe_info(str(source))
+    count = probe.get("frame_count") or 0
+    if probe.get("fps") != 24 or count < 5:
+        raise ValueError("Tela 上下文需要上一段视频为 24 fps 且至少有 5 帧。")
+    prefix = min(length, 5 + (count - 5) // 17 * 17)
+    with TemporaryDirectory() as tmp:
+        clip = Path(tmp) / "anchor.mp4"
+        if not render_single_video_segment_with_ffmpeg(
+            str(source), count - prefix, prefix, 24, *task["output_size"], "stretch", destination=clip,
+        ):
+            raise RuntimeError("Tela 上下文需要 FFmpeg 提取上一段视频的尾帧。")
+        anchor = ffprobe_info(str(clip))
+        if anchor.get("frame_count") != prefix:
+            raise RuntimeError("Tela 上下文锚点帧数异常。")
+        task["extend"] = dict(frames=prefix, video=clip.read_bytes(), audio=bool(anchor.get("has_audio") and prefix == 39))
+    task["frames"] = minimax_frame_count(duration + prefix, round_up=True)
+
+
+def trim_tela_video(source: Path, frames: int, size: list[int], start: int = 0) -> None:
+    """Drop continuation anchors and grid padding before saving the segment."""
     from .video import ffprobe_info, render_single_video_segment_with_ffmpeg
 
     trimmed = source.with_suffix(".trim.mp4")
     try:
         if not render_single_video_segment_with_ffmpeg(
-            str(source), 0, frames, 24, *size, "stretch", destination=trimmed,
+            str(source), start, frames, 24, *size, "stretch", destination=trimmed,
         ):
-            raise RuntimeError("Tela 锁定音频需要 FFmpeg 将视频裁剪至时间线长度。")
+            raise RuntimeError("Tela 需要 FFmpeg 将视频裁剪至时间线长度。")
         probe = ffprobe_info(str(trimmed))
         if probe.get("frame_count") != frames or not probe.get("has_audio"):
             raise RuntimeError("Tela 裁剪后的视频长度或音轨异常。")
