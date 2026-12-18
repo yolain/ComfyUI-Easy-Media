@@ -15,15 +15,20 @@ from .minimax import selflift_transition_step
 
 def tela_audio_lock(
     group: list[tuple[int, dict[str, Any]]], info: dict[str, Any], mode: str,
-) -> tuple[int, int]:
-    """Map locked tasks to one contiguous span relative to the Tela job."""
+) -> list[tuple[int, int, str]]:
+    """Keep the source for each part of the contiguous Tela audio lock."""
     from .h3_project import h3_locked_audio_track
 
     origin = group[0][1]["start_frame"]
-    spans = [
-        (entry["start_frame"] - origin, entry["end_frame"] - origin)
-        for _, entry in group if h3_locked_audio_track(entry, info) is not None
-    ]
+    spans = []
+    for _, entry in group:
+        track = h3_locked_audio_track(entry, info)
+        if track is None:
+            continue
+        start, end = entry["start_frame"] - origin, entry["end_frame"] - origin
+        if spans and spans[-1][1] == start and spans[-1][2] == track["type"]:
+            start = spans.pop()[0]
+        spans.append((start, end, track["type"]))
     if not spans:
         raise ValueError("Tela 未找到有效的锁定音轨。")
     if any(left[1] < right[0] for left, right in zip(spans, spans[1:])):
@@ -31,7 +36,7 @@ def tela_audio_lock(
     start, end = spans[0][0], spans[-1][1]
     if mode != "single" and (start or end != group[-1][1]["end_frame"] - origin):
         raise ValueError("Tela 两阶段采样需要锁定整组窗口的音频，局部锁定请使用 Single。")
-    return start, end
+    return spans
 
 
 def trim_tela_locked_video(source: Path, frames: int, size: list[int]) -> None:

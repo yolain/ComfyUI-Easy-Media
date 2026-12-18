@@ -7716,6 +7716,24 @@ def test_tela_window_audio_lock_shares_one_wav(monkeypatch, start, expected):
             sdk.build_request(loader["engine"], dict(task, audio=invalid), refs)
 
 
+def test_tela_video_lock_uses_soundtrack_when_available(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _tela_inputs()
+    video = _add_tela_lock(inputs, 0, 240)
+    video["type"] = video["segments"][0]["content"]["media_type"] = "video"
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    node = _graph_node(result, "easy telaTask")["inputs"]
+    loader = inputs["model_loader"][0]
+    args = ([loader], [dict(node["plan"], turbo=True)], ["shot"], [243], [torch.zeros(1, 8, 8, 3)])
+    audio = dict(waveform=torch.full((1, 1, 240000), 0.25), sample_rate=24000)
+    for source, mode in [(audio, "forced"), (None, "generate")]:
+        task, refs = project.EasyTelaTask.execute(*args, locked_audio=[source]).values
+        payload, _ = sdk.build_request(loader["engine"], task, refs)
+        assert payload["audio"] == mode
+        assert len(payload.get("audios", [])) == (1 if source else 0)
+
+
 def test_tela_audio_lock_guards(monkeypatch):
     project = _load_minimax_node(monkeypatch)._project_module
     inputs = _with_context_windows(_tela_inputs(), [124] * 3, ["shot", "context_window", "context_window"])
@@ -7731,8 +7749,39 @@ def test_tela_audio_lock_guards(monkeypatch):
     with pytest.raises(ValueError, match="连续音频"):
         project.EasyMultiTrackProject.execute(**inputs)
     track["type"] = track["segments"][0]["content"]["media_type"] = "video"
-    with pytest.raises(ValueError, match="锁定视频"):
-        project.EasyMultiTrackProject.execute(**inputs)
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    first = _graph_node(result, "easy telaTask")["inputs"]
+    assert first["plan"]["audio"] == "forced:0ms-5167ms"
+    assert result.expand[first["locked_audio"][0]]["inputs"]["window_audio_ranges"] == [(0, 124, "video")]
+
+
+@pytest.mark.parametrize("continuity", ["shot", "context_window"])
+def test_tela_locked_video_soundtrack_and_audio_priority(monkeypatch, continuity):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _with_context_windows(_tela_inputs(), [125, 125], ["shot", continuity])
+    inputs["segment_count"] = [-1]
+    video = _add_tela_lock(inputs, 0, 250)
+    video["type"] = video["segments"][0]["content"]["media_type"] = "video"
+    _add_tela_lock(inputs, 125, 250)
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    first, second = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert first["plan"]["audio"] == second["plan"]["audio"] == "forced"
+    assert first["videos"][1] == 6
+    ranges = graph[first["locked_audio"][0]]["inputs"]["window_audio_ranges"]
+    if continuity == "shot":
+        assert ranges == [(0, 125, "video")]
+        assert graph[second["locked_audio"][0]]["inputs"]["task_start_frame"] == 125
+    else:
+        assert ranges == [(0, 125, "video"), (125, 250, "audio")]
+        assert "locked_audio" not in second
+
+    video["muted"] = True
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    first = next(n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    if continuity == "shot":
+        assert "locked_audio" not in first and first["plan"]["total_frames"] == 141
+    else:
+        assert first["plan"]["audio"] == "forced:5208ms-10417ms"
 
 
 @pytest.mark.parametrize("mode,source,target", [

@@ -1160,6 +1160,12 @@ class EasyTelaTask(io.ComfyNode):
             raise ValueError("Tela 每次仅处理一个镜头的采样计划。")
         options = plan[0]
         task = tela_task(options, model_loader[0], _first_input(second), text[0], frames[0])
+        if options.get("video_soundtrack"):
+            if prior_task:
+                task["audio"] = prior_task[0]["audio"]
+            elif _first_input(locked_audio) is None:
+                log_node_info("Tela", "锁定视频未提取到原声，保留视频时长并生成音频。")
+                task["audio"] = "generate"
         forced = task["audio"] != "generate"
         if forced:
             if flatten_media_inputs(audios):
@@ -1295,8 +1301,6 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
             )
         for _, entry in group:
             content = entry["task"]["content"]
-            if h3_locked_video_track(entry, info):
-                raise ValueError("Tela 暂不支持锁定视频。要锁定音频，请将声音放在独立音轨上并锁定该音轨。")
             if (
                 (info["width"], info["height"]) == (32, 32)
                 or content.get("ref_image_size", "match") not in ("match", "max")
@@ -1371,9 +1375,13 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
         group_plan = dict(plan, index=index, **windows.get(index, {}))
         duration = groups[index][-1][1]["end_frame"] - root_entry["start_frame"]
         lock = audio_locks.get(index)
+        preserve_timing = bool(lock) or any(h3_locked_video_track(member, info) for _, member in groups[index])
+        if preserve_timing:
+            group_plan["total_frames"] = minimax_frame_count(duration, round_up=True)
         if lock:
-            lock_start, lock_end = lock
-            group_plan.update(audio="forced", total_frames=minimax_frame_count(duration, round_up=True))
+            lock_start, lock_end = lock[0][0], lock[-1][1]
+            group_plan["audio"] = "forced"
+            group_plan["video_soundtrack"] = all(kind == "video" for _, _, kind in lock)
             if (lock_start, lock_end) != (0, duration):
                 group_plan["audio"] = f"forced:{round(lock_start * 1000 / 24)}ms-{round(lock_end * 1000 / 24)}ms"
         for source_index, entry in groups[index]:
@@ -1391,7 +1399,7 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
             )
             if lock and not prior:
                 audio_source = segment
-                if index in windows:
+                if index in windows or lock[0][2] == "video":
                     audio_source = graph.node(
                         "easy h3ProjectStaticPrepare",
                         id=f"tela_window_audio_{index}",
@@ -1399,7 +1407,7 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
                         task_start_frame=root_entry["start_frame"],
                         task_duration_frames=duration,
                         fps=24.0,
-                        window_audio_ranges=[(*lock, "audio")],
+                        window_audio_ranges=lock,
                         **previous,
                     )
                 prior["locked_audio"] = audio_source.out(8)
@@ -1435,7 +1443,7 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
             project_save=save_mode,
             reset_versions=save_mode == "override" and option("segment_count", -1) == -1,
             last_segment=index == selected[-1][0],
-            timeline_frames=duration if lock else 0,
+            timeline_frames=duration if preserve_timing else 0,
         )
         done = graph.node("easy telaRelease", result=result.out(0), project_name=saved.out(0))
         previous = {"previous": done.out(0)}
