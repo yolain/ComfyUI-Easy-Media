@@ -239,12 +239,6 @@ def _recover_orphan(client: Client, base: Path) -> None:
     if not state.is_file() or base.with_suffix(".shared").exists():
         raise TelaError(conflict)
     saved = state.read_text()
-    if saved == _signature(p):
-        expected = _serve_args(p, endpoint)
-    elif saved == _signature(p, legacy=True):
-        expected = [*_serve_args(p, endpoint), "--lora", "none"]
-    else:
-        raise TelaError(f"{conflict}，启动配置不匹配")
     try:
         listeners = {
             c.pid for c in psutil.net_connections(kind="tcp")
@@ -256,9 +250,25 @@ def _recover_orphan(client: Client, base: Path) -> None:
         parent = proc.parent()
         if parent is not None and (os.name == "nt" or parent.pid != 1):
             raise TelaError(f"{conflict}，父进程 PID={parent.pid} 仍在运行")
-        if proc.username() != psutil.Process().username() or Path(proc.exe()) != Path(expected[0]):
+        if proc.username() != psutil.Process().username():
             raise TelaError(conflict)
         argv = proc.cmdline()
+        # A profile edit can change the next launch. Authenticate the previous
+        # launch against its saved digest and verify the entire command below.
+        if len(argv) < 9 or Path(proc.exe()) != Path(argv[0]):
+            raise TelaError(conflict)
+        residency = argv[8] if argv[7] == "--residency" else "server"
+        if residency not in ("server", "keep", "park"):
+            raise TelaError(conflict)
+        previous = dict(p, executable=argv[0], models_dir=argv[6], residency=residency)
+        legacy = argv[-4:-2] == ["--lora", "none"]
+        if saved == _signature(p, legacy=legacy):
+            previous = p
+        elif saved != _signature(previous, legacy=legacy):
+            raise TelaError(f"{conflict}，旧进程启动参数与托管记录不匹配")
+        expected = _serve_args(previous, endpoint)
+        if legacy:
+            expected.extend(["--lora", "none"])
         if argv[:-1] != [*expected, "--work-dir"]:
             raise TelaError(conflict)
         work = Path(argv[-1])

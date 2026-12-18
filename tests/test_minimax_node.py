@@ -8238,7 +8238,7 @@ def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
 
 
 @pytest.mark.parametrize("case", [
-    "idle", "legacy", "busy", "queued", "unknown", "shared", "live_parent",
+    "idle", "legacy", "changed_profile", "changed_busy", "busy", "queued", "unknown", "shared", "live_parent",
     "other_exe", "other_args", "other_temp", "other_config", "no_state", "no_pid",
 ])
 def test_tela_restart_recovery(monkeypatch, tmp_path, case):
@@ -8251,7 +8251,7 @@ def test_tela_restart_recovery(monkeypatch, tmp_path, case):
                    residency="park", startup_timeout_s=10, id="local")
     Path(profile["models_dir"]).mkdir()
     client = Mock(endpoint=endpoint, profile=profile)
-    health = dict(ready=True, version="0.5.23", jobs_in_progress=int(case == "busy"),
+    health = dict(ready=True, version="0.5.23", jobs_in_progress=int(case in {"busy", "changed_busy"}),
                   jobs_queued=int(case == "queued"))
     client.get.return_value = {} if case == "unknown" else dict(health, version="0.5.22")
     base = tmp_path / "state"
@@ -8276,7 +8276,10 @@ def test_tela_restart_recovery(monkeypatch, tmp_path, case):
                                        status="LISTEN", laddr=("127.0.0.1", 8765))
     monkeypatch.setattr(service.psutil, "net_connections", lambda kind: [connection])
     monkeypatch.setattr(service.psutil, "Process", lambda pid=None: proc)
-    if case in {"idle", "legacy"}:
+    if case in {"changed_profile", "changed_busy"}:
+        client.profile = dict(profile, executable=str(tmp_path / "new-tela.exe"),
+                              models_dir=str(tmp_path), residency="server")
+    if case in {"idle", "legacy", "changed_profile"}:
         from contextlib import nullcontext
 
         monkeypatch.setattr(service, "_startup_lock", lambda *args: nullcontext(base))
