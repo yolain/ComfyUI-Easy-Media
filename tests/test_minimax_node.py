@@ -7846,32 +7846,43 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path):
     monkeypatch.setattr(project.folder_paths, "models_dir", str(tmp_path), raising=False)
     monkeypatch.setattr(sys.modules["comfy.model_management"], "throw_exception_if_processing_interrupted",
                         lambda: None, raising=False)
-    monkeypatch.setattr(project, "ProgressBar", lambda total, node_id: _ProgressBar(total))
+    polls = iter([("queued", 0), ("in_progress", 37), ("in_progress", 82), ("completed", 100)])
+    client_module = import_module("easy_media.utils.tela_sdk.client")
+    monkeypatch.setattr(client_module, "time", types.SimpleNamespace(
+        monotonic=client_module.time.monotonic, sleep=lambda _: None,
+    ))
     calls = []
     payloads = []
 
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, value):
+        def reply(self, value, status=200):
             calls.append((self.command, self.path))
             binary = isinstance(value, bytes)
             data = value if binary else json.dumps(value).encode()
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "video/mp4" if binary else "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
         def do_GET(self):
+            if self.path == "/v1/videos/vid_test":
+                status, progress = next(polls)
+                self.reply({"id": "vid_test", "status": status, "progress": progress})
+                return
             self.reply({
                 "/readyz": {"ready": True},
                 "/health": {"ready": True, "version": "0.5.23"},
                 "/v1/models": {"data": [{"id": "h3"}]},
-                "/v1/videos/vid_test": {"id": "vid_test", "status": "completed"},
                 "/v1/videos/vid_test/content": b"local fixture",
             }[self.path])
 
         def do_POST(self):
             payloads.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if "invalid=1" in payloads[-1]["options"]:
+                self.reply({"error": {"param": "options", "code": "invalid_value",
+                                      "message": "option 'invalid' is not allowed over HTTP secret-token"}}, 400)
+                return
             self.reply({"id": "vid_test"})
 
         def do_DELETE(self):
@@ -7891,6 +7902,10 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path):
             task = project.tela_task(plan, loader, None, "shot", 124)
             refs = project.encode_tela_references([torch.zeros(2, 32, 32, 3)], [], [], "match")
             result, = project.EasyTelaRender.execute(loader, task, (refs,)).values
+            bar = _ProgressBar.instances[-1]
+            assert bar.total == 100
+            assert [value for value, _ in bar.updates] == [0, 37, 82, 100]
+            assert payloads[0]["options"][0] == "lora=none"
             assert len(payloads[0]["refs"]) == 2
             assert (tmp_path / result["staged_path"]).read_bytes() == b"local fixture"
             assert len(payloads) == 1 and payloads[0]["seed"] == plan["seed"]
@@ -7898,6 +7913,13 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path):
             assert not any(method == "DELETE" for method, _ in calls)
             assert project.EasyTelaRelease.execute(result, "demo").values == ("demo",)
             assert calls[-1] == ("DELETE", "/v1/videos/vid_test")
+            sdk = import_module("easy_media.utils.tela_sdk")
+            client = sdk.Client(sdk.profile("local"))
+            client.key = "secret-token"
+            with pytest.raises(sdk.TelaError, match="HTTP 400.*options.*invalid_value.*not allowed") as exc:
+                client.submit({"options": ["invalid=1"]})
+            assert client.key not in str(exc.value)
+            assert len(payloads) == 2
         finally:
             server.shutdown()
             worker.join()

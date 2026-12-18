@@ -1201,7 +1201,9 @@ class EasyTelaRender(io.ComfyNode):
         from ..utils import tela_sdk
 
         tela_sdk.register_comfy_models_dir(folder_paths.models_dir)
-        progress = ProgressBar(100, node_id=task["project_node_id"])
+        # ComfyUI maps this expanded node to the project. Updating the parent
+        # directly leaves the running render at 0%, masking the project's bar.
+        progress = ProgressBar(100)
         result = tela_sdk.render(
             tela_engine(model_loader),
             task,
