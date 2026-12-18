@@ -2864,6 +2864,7 @@ class EasyTelaArtifact(io.ComfyNode):
                 io.Combo.Input("project_save", options=["new", "override"], default="new"),
                 io.Boolean.Input("reset_versions", default=False),
                 io.Boolean.Input("last_segment", default=False),
+                io.Int.Input("timeline_frames", default=0, min=0, optional=True),
             ],
             hidden=[io.Hidden.extra_pnginfo],
             outputs=[io.String.Output("project_name")],
@@ -2879,6 +2880,7 @@ class EasyTelaArtifact(io.ComfyNode):
         project_save: str = "new",
         reset_versions: bool = False,
         last_segment: bool = False,
+        timeline_frames: int = 0,
     ) -> io.NodeOutput:
         from ..utils.h3_project import clear_h3_project_segments_from
         from ..utils.video import ffprobe_info
@@ -2910,6 +2912,12 @@ class EasyTelaArtifact(io.ComfyNode):
                 or probe.get("fps") != 24
             ):
                 raise ValueError("请检查 ffprobe、视频尺寸、帧数、帧率和音轨。")
+            if timeline_frames > task["frames"]:
+                raise ValueError("Tela 返回的视频短于锁定音频的时间线。")
+            if 0 < timeline_frames < task["frames"]:
+                from ..utils.h3_tela import trim_tela_locked_video
+
+                trim_tela_locked_video(source, timeline_frames, task["output_size"])
             info = parse_tracks_info(tracks_info)
             name = safe_h3_project_name(project_name)
             directory = root / "easy_media" / "projects" / name

@@ -13,6 +13,45 @@ from .h3_presets import load_h3_presets, parse_h3_sigmas, select_h3_preset
 from .minimax import selflift_transition_step
 
 
+def tela_audio_lock(
+    group: list[tuple[int, dict[str, Any]]], info: dict[str, Any], mode: str,
+) -> tuple[int, int]:
+    """Map locked tasks to one contiguous span relative to the Tela job."""
+    from .h3_project import h3_locked_audio_track
+
+    origin = group[0][1]["start_frame"]
+    spans = [
+        (entry["start_frame"] - origin, entry["end_frame"] - origin)
+        for _, entry in group if h3_locked_audio_track(entry, info) is not None
+    ]
+    if not spans:
+        raise ValueError("Tela 未找到有效的锁定音轨。")
+    if any(left[1] < right[0] for left, right in zip(spans, spans[1:])):
+        raise ValueError("Tela 每组窗口只能锁定一段连续音频，请将不连续的部分拆成独立镜头。")
+    start, end = spans[0][0], spans[-1][1]
+    if mode != "single" and (start or end != group[-1][1]["end_frame"] - origin):
+        raise ValueError("Tela 两阶段采样需要锁定整组窗口的音频，局部锁定请使用 Single。")
+    return start, end
+
+
+def trim_tela_locked_video(source: Path, frames: int, size: list[int]) -> None:
+    """Drop the H3 grid tail before committing a locked segment to the timeline."""
+    from .video import ffprobe_info, render_single_video_segment_with_ffmpeg
+
+    trimmed = source.with_suffix(".trim.mp4")
+    try:
+        if not render_single_video_segment_with_ffmpeg(
+            str(source), 0, frames, 24, *size, "stretch", destination=trimmed,
+        ):
+            raise RuntimeError("Tela 锁定音频需要 FFmpeg 将视频裁剪至时间线长度。")
+        probe = ffprobe_info(str(trimmed))
+        if probe.get("frame_count") != frames or not probe.get("has_audio"):
+            raise RuntimeError("Tela 裁剪后的视频长度或音轨异常。")
+        trimmed.replace(source)
+    finally:
+        trimmed.unlink(missing_ok=True)
+
+
 def tela_versions(directory: Path, target: list[int], index: int) -> dict[str, Any]:
     """Check before rendering and again when committing the downloaded video."""
     manifest = directory / "project.json"
@@ -110,10 +149,10 @@ def tela_task(
         project_node_id=plan["node"],
         segment_index=plan["index"],
         prompt=prompt,
-        frames=frames,
+        frames=plan.get("total_frames", frames),
         seed=plan["seed"],
         fps=24,
-        audio="generate",
+        audio=plan.get("audio", "generate"),
         ref_image_size=plan.get("ref_image_size", "match"),
         sampling_mode=mode,
         input_size=source,

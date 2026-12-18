@@ -92,7 +92,8 @@ def upscale_option(task: dict, count: int, warnings: list[str]) -> str:
             raise ValueError("Project Refine 的 denoise 必须大于 0 且不超过 1")
         modifier = f"denoise={strength}"
         steps = max(min(count, 4), math.ceil(count * strength - 1e-6))
-        warnings.append(f"Tela Refine 二阶预计 {steps} 步，满足条件时锁定首阶音频 latent。")
+        audio_note = "满足条件时锁定首阶音频 latent" if task["audio"] == "generate" else "沿用锁定音频"
+        warnings.append(f"Tela Refine 二阶预计 {steps} 步，{audio_note}。")
     else:
         raise ValueError("Project 放大只支持 Split 的 steps 或 Refine 的 denoise，不能混用")
     return f"latent-upscaler={name}:{modifier}:size={dst[0]}x{dst[1]}"
@@ -157,18 +158,22 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         or task["segment_index"] < 0
     ):
         raise ValueError("Project 请提供有效的 project_node_id 和 segment_index")
-    if (
-        task.get("fps") != 24
-        or task.get("audio") != "generate"
-        or task.get("ref_image_size") not in ("match", "max")
-    ):
-        raise ValueError("Project 仅支持 24 fps、生成音频和match 或 max 参考图")
+    if task["fps"] != 24 or task["ref_image_size"] not in ("match", "max"):
+        raise ValueError("Project 仅支持 24 fps 和 match 或 max 参考图")
     if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
         raise ValueError("Project 请提供 USER_PROMPT")
     if type(task.get("seed")) is not int or not 0 <= task["seed"] < 2**64:
         raise ValueError("Project seed 必须为非负 64 位整数")
     if type(task.get("frames")) is not int or task["frames"] <= 0:
         raise ValueError("Project frames 必须为正整数")
+    audio = task["audio"]
+    if audio not in ("generate", "forced"):
+        match = re.fullmatch(r"forced:([0-9]{1,10})ms-([0-9]{1,10})ms", audio) if isinstance(audio, str) else None
+        if not match or "window" not in task or task["upscale"]:
+            raise ValueError("Tela 音频仅支持生成、锁定或 Single 窗口内连续区间锁定。")
+        start, end = map(int, match.groups())
+        if not 0 <= start < end <= round(task["frames"] * 1000 / 24):
+            raise ValueError("Tela 锁定音频时间范围无效。")
     if task.get("sampler") not in SAMPLERS:
         raise ValueError("Project 请选择 Tela 支持的 H3 采样器")
     sigmas = task["sigmas"]
@@ -212,6 +217,8 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
     groups = (References(images=(png,), size=task["ref_image_size"]),) if isinstance(png, bytes) else png
     if len(groups) > 1 and "window" not in task:
         raise ValueError("多个素材组需要上下文（窗口）。")
+    if audio != "generate" and (not groups or len(groups[0].audios) != 1):
+        raise ValueError("Tela 锁定音频需要且仅支持一条独立音轨。")
     w, h = task["input_size"]
     return {
         "model": asset(engine["model_id"]),
@@ -220,6 +227,6 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         "size": f"{w}x{h}",
         "frames": task["frames"],
         "seed": task["seed"],
-        "audio": "generate",
+        "audio": audio,
         "options": options,
     }, warnings

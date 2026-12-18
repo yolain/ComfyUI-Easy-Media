@@ -7637,6 +7637,104 @@ def _tela_inputs():
     return inputs
 
 
+def _add_tela_lock(inputs, start, end):
+    track = dict(type="audio", audio_locked=True, segments=[
+        dict(start_frame=start, end_frame=end, content={"media_type": "audio"}),
+    ])
+    inputs["tracks_info"][0]["tracks"].append(track)
+    return track
+
+
+@pytest.mark.parametrize("mode", ["single", "dual", "selflift"])
+def test_tela_audio_lock_uses_only_the_active_shot(monkeypatch, mode):
+    import base64
+    import soundfile as sf
+
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _with_context_windows(_tela_inputs(), [124, 125], ["shot", "shot"])
+    inputs.update(segment_count=[-1], sampling_mode=[mode], upscale_model=["up.safetensors"])
+    loader = inputs["model_loader"][0]
+    loader["engine"]["two_stage_policy"] = "tela_shared"
+    _add_tela_lock(inputs, 124, 249)
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    graph = result.expand
+    tasks = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert "locked_audio" not in tasks[0]
+    segment = graph[tasks[1]["locked_audio"][0]]["inputs"]
+    assert tasks[1]["locked_audio"][1] == 8 and result.values[1] == [segment["project_static"][0], 8]
+    assert (segment["task_start_frame"], segment["task_duration_frames"]) == (124, 125)
+    assert [n["inputs"]["timeline_frames"] for n in graph.values()
+            if n["class_type"] == "easy telaArtifact"] == [0, 125]
+
+    waveform = torch.full((1, 1, 249000), -0.5)
+    waveform[..., 124000:] = 0.25
+    audio = import_module("easy_media.utils.multitrack")._trim_track_audio(
+        dict(waveform=waveform, sample_rate=24000), segment["task_start_frame"],
+        segment["task_duration_frames"], segment["fps"])
+    args = ([loader], [dict(tasks[1]["plan"], turbo=True)], ["shot"], [124], [torch.zeros(1, 8, 8, 3)])
+    execute = project.EasyTelaTask.execute
+    task, refs = execute(*args, audios=[None], locked_audio=[audio]).values
+    payload, _ = sdk.build_request(loader["engine"], task, refs)
+    assert payload["audio"] == "forced" and payload["frames"] == 141 and len(payload["audios"]) == 1
+    samples, rate = sf.read(BytesIO(base64.b64decode(payload["audios"][0]["data"].split(",")[1])))
+    assert rate == 24000 and len(samples) == 125000 and (samples == 0.25).all()
+    with pytest.raises(ValueError, match="未读取到锁定音频"):
+        execute(*args, locked_audio=[None])
+    with pytest.raises(ValueError, match="独立参考音频"):
+        execute(*args, audios=[audio], locked_audio=[audio])
+    for sounds in [(), (b"one", b"two")]:
+        with pytest.raises(ValueError, match="一条独立音轨"):
+            sdk.build_request(loader["engine"], task, (sdk.References(audios=sounds),))
+
+
+@pytest.mark.parametrize("start,expected", [(0, "forced"), (124, "forced:5167ms-10333ms")])
+def test_tela_window_audio_lock_shares_one_wav(monkeypatch, start, expected):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _with_context_windows(_tela_inputs(), [124, 124], ["shot", "context_window"])
+    _add_tela_lock(inputs, start, 248)
+    loader = inputs["model_loader"][0]
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    first, second = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    prep = graph[first["locked_audio"][0]]["inputs"]
+    assert prep["task_duration_frames"] == 248 and prep["window_audio_ranges"] == [(start, 248, "audio")]
+    assert "locked_audio" not in second
+    audio = dict(waveform=torch.full((1, 1, 248000), 0.25), sample_rate=24000)
+    image = torch.zeros(1, 8, 8, 3)
+    execute = project.EasyTelaTask.execute
+    task, refs = execute([loader], [dict(first["plan"], turbo=True)], ["one"], [124],
+                         [image], locked_audio=[audio]).values
+    task, refs = execute([loader], [dict(second["plan"], turbo=True)], ["two"], [124],
+                         [image + 1], prior_task=[task], prior_refs=[refs]).values
+    payload, _ = sdk.build_request(loader["engine"], task, refs)
+    assert payload["audio"] == expected and len(payload["audios"]) == 1
+    assert "window" not in payload["audios"][0] and payload["frames"] == 260
+    assert payload["prompt"] == "one || two"
+    for invalid in ["forced:5ms-1ms", "forced:0ms-20000ms", "track.wav"]:
+        with pytest.raises(ValueError, match="音频"):
+            sdk.build_request(loader["engine"], dict(task, audio=invalid), refs)
+
+
+def test_tela_audio_lock_guards(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _with_context_windows(_tela_inputs(), [124] * 3, ["shot", "context_window", "context_window"])
+    track = _add_tela_lock(inputs, 0, 124)
+    track["muted"] = True
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    assert result.values[1] is None
+    assert "locked_audio" not in _graph_node(result, "easy telaTask")["inputs"]
+    track["muted"] = False
+    with pytest.raises(ValueError, match="Single"):
+        project.EasyMultiTrackProject.execute(**inputs, sampling_mode=["dual"])
+    track["segments"].append(dict(start_frame=248, end_frame=372, content={"media_type": "audio"}))
+    with pytest.raises(ValueError, match="连续音频"):
+        project.EasyMultiTrackProject.execute(**inputs)
+    track["type"] = track["segments"][0]["content"]["media_type"] = "video"
+    with pytest.raises(ValueError, match="锁定视频"):
+        project.EasyMultiTrackProject.execute(**inputs)
+
+
 @pytest.mark.parametrize("mode,source,target", [
     ("single", [1376, 768], [1376, 768]),
     ("dual", [1376, 768], [1920, 1088]),
@@ -7720,7 +7818,8 @@ def test_tela_artifact_preserves_active_version_on_failure(monkeypatch, tmp_path
     assert not staged.exists() and manifest.read_bytes() == before
 
 
-def test_tela_video_round_trip(monkeypatch, tmp_path):
+@pytest.mark.parametrize("frames,timeline", [(24, 0), (141, 125)])
+def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
     import shutil
     import subprocess
 
@@ -7730,18 +7829,20 @@ def test_tela_video_round_trip(monkeypatch, tmp_path):
     monkeypatch.delitem(sys.modules, "easy_media.utils.video", raising=False)
     video = import_module("easy_media.utils.video")
     info = dict(_tela_inputs()["tracks_info"][0], width=128, height=96)
+    if timeline:
+        _add_tela_lock({"tracks_info": [info]}, 0, timeline)
     staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
     staged.parent.mkdir(parents=True)
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=128x96:rate=24",
-                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", "1", "-c:v", "mpeg4",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", str(frames / 24), "-c:v", "mpeg4",
                     "-c:a", "aac", str(staged)], check=True)
-    task = dict(output_size=[128, 96], segment_index=0, sampling_mode="single", frames=24, seed=33)
+    task = dict(output_size=[128, 96], segment_index=0, sampling_mode="single", frames=frames, seed=33)
     result = dict(version=1, job_id="test-job", staged_path=str(staged.relative_to(tmp_path)))
-    module.EasyTelaArtifact.execute("roundtrip", info, task, result)
+    module.EasyTelaArtifact.execute("roundtrip", info, task, result, timeline_frames=timeline)
     composed = module._project_module.compose_h3_project_video("roundtrip")
     try:
         probe = video.ffprobe_info(str(composed))
-        assert probe["has_audio"] and probe["frame_count"] == 24
+        assert probe["has_audio"] and probe["frame_count"] == (timeline or frames)
     finally:
         composed.unlink(missing_ok=True)
 
@@ -7838,7 +7939,8 @@ def test_tela_override_restores_previous_video(monkeypatch, tmp_path):
     assert target.read_bytes() == b"second" and not staged.exists()
 
 
-def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path):
+@pytest.mark.parametrize("audio_mode", ["generate", "forced"])
+def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -7899,13 +8001,24 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path):
             loader = _tela_inputs()["model_loader"][0]
             plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
                         seed=99717929091005, size=[128, 96], target=[128, 96])
-            task = project.tela_task(plan, loader, None, "shot", 124)
-            refs = project.encode_tela_references([torch.zeros(2, 32, 32, 3)], [], [], "match")
-            result, = project.EasyTelaRender.execute(loader, task, (refs,)).values
+            locked = None
+            if audio_mode == "forced":
+                plan["audio"] = "forced"
+                locked = [dict(waveform=torch.full((1, 1, 124000), 0.25), sample_rate=24000)]
+            task, refs = project.EasyTelaTask.execute(
+                [loader], [plan], ["shot"], [124], [torch.zeros(2, 32, 32, 3)], locked_audio=locked,
+            ).values
+            result, = project.EasyTelaRender.execute(loader, task, refs).values
             bar = _ProgressBar.instances[-1]
             assert bar.total == 100
             assert [value for value, _ in bar.updates] == [0, 37, 82, 100]
             assert payloads[0]["options"][0] == "lora=none"
+            assert payloads[0]["audio"] == audio_mode
+            if locked:
+                assert len(payloads[0]["audios"]) == 1
+                assert payloads[0]["audios"][0]["data"].startswith("data:audio/wav;base64,")
+            else:
+                assert "audios" not in payloads[0]
             assert len(payloads[0]["refs"]) == 2
             assert (tmp_path / result["staged_path"]).read_bytes() == b"local fixture"
             assert len(payloads) == 1 and payloads[0]["seed"] == plan["seed"]
