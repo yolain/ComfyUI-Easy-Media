@@ -229,6 +229,13 @@ def _require_idle(health: dict) -> None:
         raise TelaError("Tela 正忙或无法确认空闲，请等待任务结束")
 
 
+def _listener_pids(url: SplitResult) -> set[int | None]:
+    return {
+        c.pid for c in psutil.net_connections(kind="tcp")
+        if c.status == psutil.CONN_LISTEN and c.laddr == (url.hostname, url.port or 80)
+    }
+
+
 def _recover_orphan(client: Client, base: Path) -> None:
     # Called only under both locks. ComfyUI can delete the previous work directory
     # on exit, and the old stdout pipe has lost its reader, so start a fresh server.
@@ -239,22 +246,26 @@ def _recover_orphan(client: Client, base: Path) -> None:
     if not state.is_file() or base.with_suffix(".shared").exists():
         raise TelaError(conflict)
     saved = state.read_text()
+    stage = "查询监听进程"
+    pid = None
     try:
-        listeners = {
-            c.pid for c in psutil.net_connections(kind="tcp")
-            if c.status == psutil.CONN_LISTEN and c.laddr == (url.hostname, url.port or 80)
-        }
+        listeners = _listener_pids(url)
         if len(listeners) != 1 or None in listeners:
             raise TelaError(conflict)
-        proc = psutil.Process(listeners.pop())
+        pid = listeners.pop()
+        stage = "检查进程和父进程"
+        proc = psutil.Process(pid)
         parent = proc.parent()
         if parent is not None and (os.name == "nt" or parent.pid != 1):
             raise TelaError(f"{conflict}，父进程 PID={parent.pid} 仍在运行")
+        stage = "检查进程用户"
         if proc.username() != psutil.Process().username():
             raise TelaError(conflict)
+        stage = "读取启动参数"
         argv = proc.cmdline()
         # A profile edit can change the next launch. Authenticate the previous
         # launch against its saved digest and verify the entire command below.
+        stage = "检查可执行文件"
         if len(argv) < 9 or Path(proc.exe()) != Path(argv[0]):
             raise TelaError(conflict)
         residency = argv[8] if argv[7] == "--residency" else "server"
@@ -276,6 +287,7 @@ def _recover_orphan(client: Client, base: Path) -> None:
             raise TelaError(conflict)
         # An older server may still own the port during an upgrade. Only probe
         # its idle state here. New launches and all renders check MIN_VERSION.
+        stage = "检查服务状态"
         health = client.get("/health")
         if health.get("ready") is not True or not health.get("version"):
             raise TelaError(conflict)
@@ -283,10 +295,37 @@ def _recover_orphan(client: Client, base: Path) -> None:
         if not proc.is_running():
             return
         log.info("Tela 回收已退出宿主的空闲服务 %s PID=%s", endpoint, proc.pid)
+        stage = "终止旧进程"
         proc.terminate()
-        proc.wait(timeout=5)
+        stage = "等待旧进程退出"
+        try:
+            proc.wait(timeout=5)
+        except psutil.TimeoutExpired:
+            if _available(url):
+                return
+            stage = "再次确认旧进程空闲"
+            if _listener_pids(url) != {pid} or not proc.is_running():
+                raise TelaError(f"{endpoint} 监听进程已变化，取消强制终止")
+            current = client.get("/health")
+            if current.get("ready") is not True or current.get("version") != health["version"]:
+                raise TelaError(f"{endpoint} 无法确认旧服务状态，取消强制终止")
+            _require_idle(current)
+            stage = "强制终止旧进程"
+            proc.kill()
+            stage = "等待强制终止完成"
+            proc.wait(timeout=5)
+    except psutil.NoSuchProcess:
+        # The caller rechecks port availability before launching.
+        log.info("Tela %s 进程 PID=%s 已退出", endpoint, pid)
     except (psutil.Error, OSError) as exc:
-        raise TelaError(f"{endpoint} 无法检查或回收旧 Tela 服务 ({type(exc).__name__})") from exc
+        if _available(url):
+            log.info("Tela %s 端口已释放，%s 时发生 %s", endpoint, stage, type(exc).__name__)
+            return
+        hint = "，请检查 ComfyUI 与 Tela 的用户和权限" if isinstance(
+            exc, (psutil.AccessDenied, PermissionError)
+        ) else ""
+        log.exception("Tela %s %s失败 PID=%s", endpoint, stage, pid)
+        raise TelaError(f"{endpoint} {stage}失败，{type(exc).__name__}，PID={pid}{hint}") from exc
 
 
 def _managed(

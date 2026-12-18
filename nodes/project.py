@@ -1321,16 +1321,26 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
     save_mode = option("project_save", "new")
     if save_mode not in ("new", "override"):
         raise ValueError("无效的项目保存方式。")
+    sampling = {}
+    for key in ("sampler", "sigmas", "sampler_2nd", "sigmas_2nd"):
+        link = _raw_project_input(config.get(key, kwargs.get(key)))
+        if link is None:
+            continue
+        kind, field = ("KSamplerSelect", "sampler_name") if key.startswith("sampler") else ("ManualSigmas", "sigmas")
+        node = prompt.get(str(link[0]), {}) if is_link(link) and link[1] == 0 else {}
+        value = node.get("inputs", {}).get(field)
+        if node.get("class_type") != kind or not isinstance(value, str):
+            raise ValueError(f"Tela 自定义 {key} 请直接连接 {kind} 并填写固定值。")
+        sampling[key] = value
     if (
         mode not in ("single", "dual", "selflift")
-        or option("sampling_plan") == "custom"
         or option("1st_pass_only")
         or option("disable_2nd_noise")
         or _h3_tiling_config(kwargs.get("enabled_tiling"))[0]
         or option("highres_tiling")
-        or any(option(k) is not None for k in ("sampler", "sigmas", "sampler_2nd", "sigmas_2nd"))
+        or (mode == "selflift" and (sampling or option("sampling_plan") == "custom"))
     ):
-        raise ValueError("Tela 请使用预设采样计划，关闭分块、仅首阶和禁用二阶噪声。")
+        raise ValueError("Tela 请关闭分块、仅首阶和禁用二阶噪声，SelfLift 请使用预设。")
     upscaler = option("upscale_model", "None")
     if mode != "single" and upscaler in ("None", "", None):
         raise ValueError("Tela 两阶段采样需要选择 latent 放大模型。")
@@ -1362,6 +1372,7 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
         scale=float(option("lowres_scale", 0.6)),
         upscaler=upscaler,
         preset=option("sampling_plan", "light"),
+        sampling=sampling,
         seed=int(option("seed", 42)),
         turbo=bool(detection and detection.is_turbo),
     )

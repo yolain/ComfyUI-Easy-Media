@@ -19,6 +19,16 @@ SAMPLERS = {
 }
 
 
+SPECTRAL_SAMPLERS = ("lcm", "euler", "piflow", "res_multistep", "dpmpp_2m")
+
+
+def validate_spectral_sampler(sampler: str, field: str = "sampler") -> None:
+    if sampler not in SPECTRAL_SAMPLERS:
+        raise ValueError(
+            f"Tela Spectral 不支持 {field}={sampler}，请选择 " + "、".join(SPECTRAL_SAMPLERS)
+        )
+
+
 def asset(name: str) -> str:
     if (
         not isinstance(name, str)
@@ -181,6 +191,9 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         start, end = map(int, match.groups())
         if not 0 <= start < end <= round(task["frames"] * 1000 / 24):
             raise ValueError("Tela 锁定音频时间范围无效。")
+    spectral = engine.get("spectral", "off")
+    if spectral in ("on", "speed"):
+        validate_spectral_sampler(task.get("sampler", ""))
     if task.get("sampler") not in SAMPLERS:
         raise ValueError("Project 请选择 Tela 支持的 H3 采样器")
     sigmas = task["sigmas"]
@@ -196,7 +209,6 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
     warnings = list(engine["warnings"])
     loras = request_loras(engine, task)
     options = _lora_options(loras)
-    spectral = engine.get("spectral", "off")
     if spectral not in ("off", "on", "speed"):
         raise ValueError("Tela Spectral 模式仅支持 off、on 或 speed")
     if spectral != "off":

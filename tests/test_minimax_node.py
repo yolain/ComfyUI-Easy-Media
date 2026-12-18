@@ -8238,6 +8238,7 @@ def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
 
 
 @pytest.mark.parametrize("case", [
+    "timeout", "exited", "denied", "timeout_busy",
     "idle", "legacy", "changed_profile", "changed_busy", "busy", "queued", "unknown", "shared", "live_parent",
     "other_exe", "other_args", "other_temp", "other_config", "no_state", "no_pid",
 ])
@@ -8279,7 +8280,29 @@ def test_tela_restart_recovery(monkeypatch, tmp_path, case):
     if case in {"changed_profile", "changed_busy"}:
         client.profile = dict(profile, executable=str(tmp_path / "new-tela.exe"),
                               models_dir=str(tmp_path), residency="server")
-    if case in {"idle", "legacy", "changed_profile"}:
+    if case in {"timeout", "timeout_busy"}:
+        proc.wait.side_effect = [service.psutil.TimeoutExpired(5), None]
+        monkeypatch.setattr(service, "_available", lambda url: False)
+        client.get.side_effect = [health, dict(health, jobs_queued=int(case == "timeout_busy"))]
+        if case == "timeout_busy":
+            with pytest.raises(service.TelaError, match="正忙"):
+                service._recover_orphan(client, base)
+            proc.kill.assert_not_called()
+        else:
+            service._recover_orphan(client, base)
+            proc.kill.assert_called_once()
+            assert proc.wait.call_count == 2
+        return
+    if case == "denied":
+        proc.cmdline.side_effect = service.psutil.AccessDenied(proc.pid)
+        monkeypatch.setattr(service, "_available", lambda url: False)
+        with pytest.raises(service.TelaError, match="读取启动参数失败.*AccessDenied.*321"):
+            service._recover_orphan(client, base)
+        proc.terminate.assert_not_called()
+        return
+    if case == "exited":
+        proc.wait.side_effect = service.psutil.NoSuchProcess(proc.pid)
+    if case in {"idle", "legacy", "changed_profile", "exited"}:
         from contextlib import nullcontext
 
         monkeypatch.setattr(service, "_startup_lock", lambda *args: nullcontext(base))
@@ -8390,3 +8413,45 @@ def test_tela_managed_executable_paths(monkeypatch, tmp_path, binary):
     assert len(loaded) == 3
     assert {service._serve_args(p, endpoint)[0] for p in loaded.values()} == {str(exe)}
     assert len({service._signature(p) for p in loaded.values()}) == 1
+
+
+@pytest.mark.parametrize("spectral", ["on", "speed"])
+def test_tela_spectral_sampling(monkeypatch, spectral):
+    project = _load_minimax_node(monkeypatch)._project_module
+    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _: False, raising=False)
+    helper = sys.modules["easy_media.utils.h3_tela"]
+    loader = _tela_inputs()["model_loader"][0]
+    loader["engine"].update(spectral=spectral, two_stage_policy="tela_shared")
+    plan = dict(node="24", index=0, policy="tela_shared", seed=7, upscaler="up.safetensors",
+                size=[128, 96], target=[256, 192])
+    for name in helper.DEFAULT_H3_PRESETS:
+        for mode in ("single", "dual"):
+            for turbo in (True, False):
+                plan.update(preset=name, mode=mode, turbo=turbo)
+                assert project.tela_task(plan, loader, None, "test", 243)["sampler"] == "euler"
+    plan.update(preset="custom", sampling=dict(sampler_2nd="euler", sigmas_2nd="0.5,0", sigmas="1,0"))
+    for sampler in ("lcm", "euler", "piflow", "res_multistep", "dpmpp_2m"):
+        plan["sampling"]["sampler"] = sampler
+        assert project.tela_task(plan, loader, None, "test", 243)["sampler"] == sampler
+    for field in ("sampler", "sampler_2nd"):
+        plan["sampling"][field] = "er_sde"
+        with pytest.raises(ValueError, match=field + "=er_sde.*lcm.*euler.*piflow.*res_multistep.*dpmpp_2m"):
+            project.tela_task(plan, loader, None, "test", 243)
+        plan["sampling"][field] = "euler"
+
+
+def test_tela_spectral_custom_links(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _: False, raising=False)
+    inputs = _tela_inputs()
+    inputs.update(sampling_plan=["custom"], sampler=[["1", 0]], sigmas=[["2", 0]])
+    prompt = {"1": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "lcm"}},
+              "2": {"class_type": "ManualSigmas", "inputs": {"sigmas": "1,0.5,0"}}}
+    monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(
+        unique_id=["24"], prompt=[prompt]), raising=False)
+    loader = inputs["model_loader"][0]
+    loader["engine"]["spectral"] = "on"
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    task = project.tela_task(plan, loader, None, "test", 243)
+    assert task["sampler"] == "lcm" and task["sigmas"] == [1, 0.5, 0]

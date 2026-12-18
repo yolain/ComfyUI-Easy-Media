@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from .tela_sdk.references import References
 
-from .h3_presets import load_h3_presets, parse_h3_sigmas, select_h3_preset
+from .h3_presets import DEFAULT_H3_PRESETS, load_h3_presets, parse_h3_sigmas, select_h3_preset
 from .minimax import selflift_transition_step
 
 
@@ -121,9 +121,35 @@ def tela_task(
         turbo = _has_turbo_name(engine["model_id"]) or any(
             _has_turbo_name(item["name"]) for item in engine["loras"]
         )
-    preset = select_h3_preset(
-        load_h3_presets(), plan["preset"], "dual" if mode == "dual" else "single", turbo
-    )
+    name = plan["preset"]
+    overrides = plan.get("sampling", {})
+    spectral = engine.get("spectral", "off") in ("on", "speed")
+    if (overrides or name == "custom") and not spectral:
+        raise ValueError("Tela 请使用预设采样计划，自定义输入需要开启 Spectral。")
+    preset = {}
+    if name != "custom":
+        branch = "dual" if mode == "dual" else "single"
+        preset = select_h3_preset(load_h3_presets(), name, branch, turbo)
+        if spectral and preset == DEFAULT_H3_PRESETS.get(name, {}).get(branch, {}).get(
+            "is_turbo" if turbo else "non_turbo"
+        ):
+            preset["sampler"] = "euler"
+            if "sampler_2nd" in preset:
+                preset["sampler_2nd"] = "euler"
+    if spectral:
+        from .tela_sdk.request import validate_spectral_sampler
+
+        preset.update(overrides)
+        for key in ("sampler", "sampler_2nd"):
+            if key in preset:
+                validate_spectral_sampler(preset[key], key)
+        if not {"sampler", "sigmas"} <= preset.keys():
+            raise ValueError("Tela 自定义采样需要连接 sampler 和 sigmas。")
+        if mode == "dual" and "split_step" not in preset:
+            if not {"sampler_2nd", "sigmas_2nd"} <= preset.keys():
+                raise ValueError("Tela 自定义二采需要连接 sampler_2nd 和 sigmas_2nd。")
+        elif "sampler_2nd" in overrides or "sigmas_2nd" in overrides:
+            raise ValueError("Tela 单采和 split 方案不支持独立二采输入。")
     sigmas = parse_h3_sigmas(preset["sigmas"], "sigmas")
     count = len(sigmas) - 1
     source = plan["size"]
