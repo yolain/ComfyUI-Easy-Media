@@ -98,6 +98,30 @@ def upscale_option(task: dict, count: int, warnings: list[str]) -> str:
     return f"latent-upscaler={name}:{modifier}:size={dst[0]}x{dst[1]}"
 
 
+def _lora_options(engine: dict) -> list[str]:
+    options = ["lora=none"]
+    codec = False
+    seen = set()
+    for item in engine["loras"]:
+        name = asset(item["name"])
+        if name in seen:
+            raise ValueError(f"fast lorasLoader 请合并重复的 {name}，Tela 只会保留最后一项")
+        seen.add(name)
+        if not number(item["strength"]) or item["mode"] not in ("fold", "branch"):
+            raise ValueError("fast lorasLoader 请检查权重和加载方式")
+        strength = int(item["strength"]) if float(item["strength"]).is_integer() else item["strength"]
+        mode = item["mode"]
+        if name.casefold().startswith("codecopsd"):
+            if codec:
+                raise ValueError("Tela 每次只能使用一个 CodecOPSD 参考 LoRA")
+            codec = True
+            mode = "ref"
+        options.append(f"lora={name}:{strength}:{mode}")
+    if codec:
+        options.append("ref-tokens=codec")
+    return options
+
+
 def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...]) -> tuple[dict, list[str]]:
     if engine.get("kind") != "tela" or engine.get("version") != 1 or task.get("version") != 1:
         raise ValueError("Easy Media Tela 需要 Tela v1 模型描述和任务")
@@ -158,17 +182,7 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
     ):
         raise ValueError("Project sigmas 必须在 0 到 1 之间递减且以 0 结束")
     warnings = list(engine["warnings"])
-    options = ["lora=none"]
-    seen = set()
-    for item in engine["loras"]:
-        name = asset(item["name"])
-        if name in seen:
-            raise ValueError(f"fast lorasLoader 请合并重复的 {name}，Tela 只会保留最后一项")
-        seen.add(name)
-        if not number(item["strength"]) or item["mode"] not in ("fold", "branch"):
-            raise ValueError("fast lorasLoader 请检查权重和加载方式")
-        strength = int(item["strength"]) if float(item["strength"]).is_integer() else item["strength"]
-        options.append(f"lora={name}:{strength}:{item['mode']}")
+    options = _lora_options(engine)
     options.append(upscale_option(task, len(sigmas) - 1, warnings))
     options.extend(attention_options(engine.get("attention"), warnings))
     options.extend(["sampler=" + task["sampler"], "knots=" + ",".join(str(float(n)) for n in sigmas)])

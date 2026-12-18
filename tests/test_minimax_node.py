@@ -8105,3 +8105,28 @@ def test_tela_minimum_version(monkeypatch, version, supported):
     else:
         with pytest.raises(sdk.TelaError, match=">= 0.5.23"):
             client.check()
+
+
+def test_tela_lora_stack_is_per_request(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    loader = _tela_inputs()["model_loader"][0]
+    plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
+                seed=42, size=[128, 96], target=[128, 96])
+    task = project.tela_task(plan, loader, None, "shot", 124)
+    normal = dict(name="normal.safetensors", strength=0.75, mode="branch")
+    codec = dict(name="CodecOPSD_H3.safetensors", strength=1.0, mode="fold")
+
+    def options(*stack):
+        engine = dict(loader["engine"], loras=list(stack))
+        return sdk.build_request(engine, task, b"png")[0]["options"]
+
+    assert options(normal, codec)[:4] == [
+        "lora=none", "lora=normal.safetensors:0.75:branch",
+        "lora=CodecOPSD_H3.safetensors:1:ref", "ref-tokens=codec",
+    ]
+    assert options(normal)[:2] == ["lora=none", "lora=normal.safetensors:0.75:branch"]
+    assert "ref-tokens=codec" not in options(normal)
+    assert [o for o in options() if o.startswith(("lora=", "ref-tokens="))] == ["lora=none"]
+    with pytest.raises(ValueError, match="CodecOPSD"):
+        options(codec, dict(codec, name="codecopsd_other.safetensors"))
