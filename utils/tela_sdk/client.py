@@ -41,9 +41,14 @@ def _error_detail(response: http.client.HTTPResponse, key: str) -> str:
         error = json.loads(response.read(8192))["error"]
     except (ValueError, TypeError, KeyError, OSError, http.client.HTTPException):
         return "未收到有效的 Tela 错误详情"
-    if not isinstance(error, dict):
-        return ""
-    fields = (error.get(k) for k in ("param", "code", "message"))
+    return _safe_error_detail(error, key)
+
+
+def _safe_error_detail(error: object, key: str) -> str:
+    if isinstance(error, dict):
+        fields = [error.get(k) for k in ("param", "code", "message")]
+    else:
+        fields = [error]
     detail = " | ".join(v for v in fields if isinstance(v, str) and v)
     if key:
         detail = detail.replace(key, "***")
@@ -138,7 +143,9 @@ class Client:
                 progress(100)
                 return
             if status not in ("in_progress", "queued"):
-                raise TelaError("视频生成失败或状态无效，请在服务端查看任务")
+                detail = _safe_error_detail(job.get("error"), self.key)
+                state = status if isinstance(status, str) and re.fullmatch(r"[a-z_]{1,32}", status) else "unknown"
+                raise TelaError(f"视频任务状态 {state}，{detail or '服务端未返回错误详情，请查看 Tela 日志'}")
             value = job.get("progress", 0)
             if not isinstance(value, (float, int)) or not 0 <= value <= 100:
                 raise TelaError("轮询任务进度无效")

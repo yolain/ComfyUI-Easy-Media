@@ -109,7 +109,7 @@ def _launch(client: Client, deadline: float) -> subprocess.Popen:
     if platform.system() not in ("Windows", "Linux"):
         raise TelaError("本机托管需要支持 Tela 的 NVIDIA 主机，请改用外部服务")
     if not exe.is_absolute() or not exe.is_file() or not os.access(exe, os.X_OK):
-        raise TelaError("请检查 Tela executable 绝对路径和执行权限")
+        raise TelaError("请将 Tela executable 设为安装目录、bin 目录或可执行文件的绝对路径，并检查执行权限")
     args = _serve_args(p, client.endpoint)
     listen = urlsplit(client.endpoint).netloc
     env = os.environ.copy()

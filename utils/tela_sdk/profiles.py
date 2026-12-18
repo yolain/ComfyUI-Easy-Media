@@ -52,6 +52,20 @@ def register_comfy_models_dir(path: str) -> None:
     _comfy_models_dir = str(Path(path).resolve())
 
 
+_TELA_BINARY = "tela.exe" if os.name == "nt" else "tela"
+
+
+def _managed_executable(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    path = Path(value)
+    if path.is_absolute() and path.is_dir():
+        for candidate in (path / "bin" / _TELA_BINARY, path / _TELA_BINARY):
+            if candidate.is_file():
+                return str(candidate)
+    return value
+
+
 def profiles() -> dict[str, dict]:
     path = Path(os.environ.get("TELA_PROFILES_FILE", "~/.config/tela/profiles.json")).expanduser()
     if not path.exists():
@@ -80,8 +94,10 @@ def profiles() -> dict[str, dict]:
             raise ValueError(f"Tela {name} 的模型和 LoRA 映射应为字典")
         if not isinstance(p.get("latent_upscalers", []), list):
             raise ValueError(f"Tela {name} 的 latent_upscalers 应为文件名列表")
-        if p["mode"] == "managed" and _comfy_models_dir and not p.get("models_dir"):
-            p["models_dir"] = _comfy_models_dir
+        if p["mode"] == "managed":
+            p["executable"] = _managed_executable(p.get("executable"))
+            if _comfy_models_dir and not p.get("models_dir"):
+                p["models_dir"] = _comfy_models_dir
         result[name] = p
     return result
 

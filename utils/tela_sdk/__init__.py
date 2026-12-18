@@ -12,7 +12,7 @@ from typing import Callable
 from .client import MIN_VERSION, Client, TelaError, log
 from .profiles import profile, register_comfy_models_dir
 from .references import References
-from .request import asset, build_request
+from .request import asset, build_request, request_loras
 from .service import active_job, ensure_ready, stop
 
 __all__ = [
@@ -51,7 +51,7 @@ def render(
     p = profile(engine["profile"])
     assets = []
     registered = p.get("loras", {}).get(engine["model_id"], {})
-    for item in engine["loras"]:
+    for item in request_loras(engine, task):
         if not any(
             entry.get("model_only") is True
             and entry.get("name") == item["name"]
@@ -77,6 +77,13 @@ def render(
         interrupt()
         job_id = client.submit(payload)
         log.info("Tela Project %s segment %s job %s", task["project_node_id"], task["segment_index"], job_id)
+        if "window" in task:
+            log.info(
+                "Tela %s frames=%s audio=%s sampler=%s steps=%s groups=%s %s",
+                job_id, task["frames"], payload["audio"], task["sampler"], len(task["sigmas"]) - 1,
+                len(png) if isinstance(png, tuple) else 1,
+                " ".join(option for option in payload["options"] if option.startswith(("window-", "ref-tokens="))),
+            )
         deadline = time.monotonic() + p["job_timeout_s"]
         name = _filename(p, job_id, secrets.token_hex(16))
         dest = directory / name

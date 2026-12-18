@@ -135,6 +135,8 @@ def tela_task(
             differences.extend(
                 k for k in ("profile", "model_id", "loras", "attention") if other.get(k) != engine.get(k)
             )
+            if other.get("spectral", "off") != engine.get("spectral", "off"):
+                differences.append("spectral")
         upscale = {"model": plan["upscaler"]}
         if mode == "dual" and "split_step" not in preset:
             if policy == "strict":

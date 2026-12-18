@@ -99,11 +99,18 @@ def upscale_option(task: dict, count: int, warnings: list[str]) -> str:
     return f"latent-upscaler={name}:{modifier}:size={dst[0]}x{dst[1]}"
 
 
-def _lora_options(engine: dict) -> list[str]:
+def request_loras(engine: dict, task: dict) -> list[dict]:
+    """Windowed MultiDiffusion needs full tokens and cannot use the codec reference adapter."""
+    if "window" not in task:
+        return engine["loras"]
+    return [item for item in engine["loras"] if not asset(item["name"]).casefold().startswith("codecopsd")]
+
+
+def _lora_options(loras: list[dict]) -> list[str]:
     options = ["lora=none"]
     codec = False
     seen = set()
-    for item in engine["loras"]:
+    for item in loras:
         name = asset(item["name"])
         if name in seen:
             raise ValueError(f"fast lorasLoader 请合并重复的 {name}，Tela 只会保留最后一项")
@@ -187,7 +194,17 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
     ):
         raise ValueError("Project sigmas 必须在 0 到 1 之间递减且以 0 结束")
     warnings = list(engine["warnings"])
-    options = _lora_options(engine)
+    loras = request_loras(engine, task)
+    options = _lora_options(loras)
+    spectral = engine.get("spectral", "off")
+    if spectral not in ("off", "on", "speed"):
+        raise ValueError("Tela Spectral 模式仅支持 off、on 或 speed")
+    if spectral != "off":
+        options.append(f"spectral={spectral}")
+    if "window" in task:
+        options.append("ref-tokens=full")
+        if len(loras) != len(engine["loras"]):
+            warnings.append("Tela 上下文窗口不支持 CodecOPSD，本组已跳过该 LoRA，使用完整参考特征。")
     options.append(upscale_option(task, len(sigmas) - 1, warnings))
     options.extend(attention_options(engine.get("attention"), warnings))
     options.extend(["sampler=" + task["sampler"], "knots=" + ",".join(str(float(n)) for n in sigmas)])

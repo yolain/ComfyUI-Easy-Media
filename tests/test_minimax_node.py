@@ -7988,6 +7988,27 @@ def test_tela_override_restores_previous_video(monkeypatch, tmp_path):
     assert target.read_bytes() == b"second" and not staged.exists()
 
 
+@pytest.mark.parametrize("status,error,expected", [
+    ("failed", {"param": "window-frames", "code": "render_failed",
+                "message": "bad window\nsecret-token data:audio/wav;base64,QUJD"}, "window-frames | render_failed | bad window"),
+    ("failed", "invalid window size", "invalid window size"),
+    ("cancelled", None, "服务端未返回错误详情"),
+])
+def test_tela_poll_reports_safe_job_error(monkeypatch, status, error, expected):
+    _load_minimax_node(monkeypatch)
+    sdk = import_module("easy_media.utils.tela_sdk")
+    client = sdk.Client({"endpoint": "http://127.0.0.1:8765", "request_timeout_s": 10})
+    client.key = "secret-token"
+    monkeypatch.setattr(client, "get", lambda *_: {
+        "id": "vid_test", "status": status, "error": error, "prompt": "private prompt",
+    })
+    with pytest.raises(sdk.TelaError) as exc:
+        client.wait("vid_test", math.inf, lambda: None, lambda _: None)
+    message = str(exc.value)
+    assert status in message and expected in message
+    assert all(part not in message for part in (client.key, "QUJD", "private prompt", "\n"))
+
+
 @pytest.mark.parametrize("audio_mode", ["generate", "forced"])
 def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8314,3 +8335,55 @@ def test_tela_lora_stack_is_per_request(monkeypatch):
     assert [o for o in options() if o.startswith(("lora=", "ref-tokens="))] == ["lora=none"]
     with pytest.raises(ValueError, match="CodecOPSD"):
         options(codec, dict(codec, name="codecopsd_other.safetensors"))
+
+
+def test_tela_window_skips_codec_only_for_window_job(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    loader = _tela_inputs()["model_loader"][0]
+    engine = loader["engine"]
+    engine["loras"] = [
+        dict(name="turbo.safetensors", strength=1, mode="fold"),
+        dict(name="codecopsd_minimax_h3_ref2va.safetensors", strength=1, mode="fold"),
+        dict(name="motion.safetensors", strength=0.7, mode="fold"),
+    ]
+    plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
+                seed=42, size=[768, 1376], target=[768, 1376], audio="forced")
+    shot = project.tela_task(plan, loader, None, "one", 73)
+    window = dict(shot, frames=158, prompt="one || two",
+                  window=dict(length=73, context_overlap=39, continuation_percent=100))
+    refs = tuple(sdk.References(videos=(v,), audios=(b"wav",)) for v in (b"first", b"second"))
+    payload, warnings = sdk.build_request(engine, window, refs)
+    assert payload["audio"] == "forced" and len(payload["audios"]) == 1
+    assert [o for o in payload["options"] if o.startswith(("lora=", "ref-tokens="))] == [
+        "lora=none", "lora=turbo.safetensors:1:fold", "lora=motion.safetensors:0.7:fold", "ref-tokens=full",
+    ]
+    assert "window-blend=pin:5" in payload["options"]
+    assert any("CodecOPSD" in warning for warning in warnings)
+    options = sdk.build_request(engine, shot, refs[:1])[0]["options"]
+    assert "ref-tokens=codec" in options and "ref-tokens=full" not in options
+    assert "lora=codecopsd_minimax_h3_ref2va.safetensors:1:ref" in options
+
+
+@pytest.mark.parametrize("binary", ["tela.exe", "tela"])
+def test_tela_managed_executable_paths(monkeypatch, tmp_path, binary):
+    _load_minimax_node(monkeypatch)
+    profiles = import_module("easy_media.utils.tela_sdk.profiles")
+    service = import_module("easy_media.utils.tela_sdk.service")
+    monkeypatch.setattr(profiles, "_TELA_BINARY", binary)
+    root = tmp_path / "Tela Install"
+    exe = root / "bin" / binary
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    config = tmp_path / "profiles.json"
+    monkeypatch.setenv("TELA_PROFILES_FILE", str(config))
+    endpoint = "http://127.0.0.1:8765"
+    entries = [
+        dict(id=str(i), mode="managed", executable=str(path), endpoint=endpoint, models_dir=str(tmp_path))
+        for i, path in enumerate((root, exe.parent, exe))
+    ]
+    config.write_text(json.dumps({"profiles": entries}), encoding="utf-8")
+    loaded = profiles.profiles()
+    assert len(loaded) == 3
+    assert {service._serve_args(p, endpoint)[0] for p in loaded.values()} == {str(exe)}
+    assert len({service._signature(p) for p in loaded.values()}) == 1
