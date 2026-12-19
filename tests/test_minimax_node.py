@@ -8009,8 +8009,25 @@ def test_tela_poll_reports_safe_job_error(monkeypatch, status, error, expected):
     assert all(part not in message for part in (client.key, "QUJD", "private prompt", "\n"))
 
 
-@pytest.mark.parametrize("audio_mode", ["generate", "forced"])
-def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode):
+def test_tela_upscaler_registration_merges_latest_profile(monkeypatch, tmp_path):
+    _load_minimax_node(monkeypatch)
+    profiles = import_module("easy_media.utils.tela_sdk.profiles")
+    path = tmp_path / "profiles.json"
+    monkeypatch.setenv("TELA_PROFILES_FILE", str(path))
+    local = dict(id="local", endpoint="http://localhost:8080")
+    config = dict(profiles=[local, dict(id="other", endpoint="http://localhost:8081")])
+    path.write_text(json.dumps(config))
+    active = profiles.profile("local")
+    local["latent_upscalers"] = ["existing.safetensors"]
+    path.write_text(json.dumps(config))
+    for _ in range(2):
+        profiles.register_upscaler(active, "up.safetensors")
+    local["latent_upscalers"].append("up.safetensors")
+    assert json.loads(path.read_text()) == config
+
+
+@pytest.mark.parametrize("audio_mode, dual", [("generate", False), ("forced", False), ("generate", True)])
+def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -8071,6 +8088,9 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode):
             loader = _tela_inputs()["model_loader"][0]
             plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
                         seed=99717929091005, size=[128, 96], target=[128, 96])
+            if dual:
+                loader["engine"]["two_stage_policy"] = "tela_shared"
+                plan.update(mode="dual", policy="tela_shared", upscaler="up.safetensors", target=[256, 192])
             locked = None
             if audio_mode == "forced":
                 plan["audio"] = "forced"
@@ -8079,6 +8099,9 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode):
                 [loader], [plan], ["shot"], [124], [torch.zeros(2, 32, 32, 3)], locked_audio=locked,
             ).values
             result, = project.EasyTelaRender.execute(loader, task, refs).values
+            if dual:
+                profile["latent_upscalers"] = ["up.safetensors"]
+            assert json.loads(config.read_text()) == {"profiles": [profile]}
             bar = _ProgressBar.instances[-1]
             assert bar.total == 100
             assert [value for value, _ in bar.updates] == [0, 37, 82, 100]

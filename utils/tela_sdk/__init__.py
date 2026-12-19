@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from .client import MIN_VERSION, Client, TelaError, log
-from .profiles import profile, register_comfy_models_dir
+from .profiles import profile, register_comfy_models_dir, register_upscaler
 from .references import References
 from .request import asset, build_request, request_loras
 from .service import active_job, ensure_ready, stop
@@ -60,11 +60,9 @@ def render(
         ):
             raise ValueError(f"fast lorasLoader 请核对当前模型的 LoRA 映射 {item['name']}")
         assets.append(("loras", item["name"]))
-    if task["upscale"]:
-        name = task["upscale"]["model"]
-        if name not in p.get("latent_upscalers", []):
-            raise ValueError(f"Project 请先在 Tela 配置中登记 latent 放大模型 {name}")
-        assets.append(("latent_upscale_models", name))
+    upscaler = task["upscale"]["model"] if task["upscale"] else None
+    if upscaler:
+        assets.append(("latent_upscale_models", upscaler))
     root = Path(output_dir).resolve()
     directory = root / _staging
     if directory.resolve() != directory:
@@ -105,6 +103,12 @@ def render(
             raise
         finally:
             partial.unlink(missing_ok=True)
+        if upscaler and upscaler not in p.get("latent_upscalers", []):
+            try:
+                register_upscaler(p, upscaler)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                log.warning("Tela %s 自动登记放大模型失败 (%s)", p["id"], exc)
+                warnings.append(f"Tela 已完成渲染，未能保存放大模型 {upscaler} 到配置。")
         return {
             "version": 1,
             "profile": p["id"],

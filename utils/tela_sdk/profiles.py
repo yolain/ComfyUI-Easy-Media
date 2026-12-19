@@ -5,6 +5,8 @@ import json
 import math
 import os
 import re
+import tempfile
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -66,8 +68,42 @@ def _managed_executable(value: object) -> str:
     return value
 
 
+_profile_lock = threading.Lock()
+
+
+def _profiles_path() -> Path:
+    return Path(os.environ.get("TELA_PROFILES_FILE", "~/.config/tela/profiles.json")).expanduser()
+
+
+def register_upscaler(profile: dict, name: str) -> None:
+    """Merge a successfully rendered weight into the original, unexpanded profile."""
+    with _profile_lock:
+        path = _profiles_path().resolve()
+        original = path.read_bytes()
+        config = json.loads(original)
+        entries = config["profiles"]
+        if not isinstance(entries, list) or not all(isinstance(p, dict) for p in entries):
+            raise ValueError("Tela profiles 格式错误")
+        matches = [p for p in entries if p.get("id") == profile["id"]]
+        if len(matches) != 1 or endpoint_url(matches[0].get("endpoint")) != profile["endpoint"]:
+            raise ValueError("Tela 配置已变更")
+        names = matches[0].setdefault("latent_upscalers", [])
+        if not isinstance(names, list):
+            raise ValueError("latent_upscalers 应为文件名列表")
+        if name in names:
+            return
+        names.append(name)
+        with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+            temp = Path(directory) / path.name
+            temp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            temp.chmod(path.stat().st_mode & 0o777)
+            if path.read_bytes() != original:
+                raise ValueError("Tela 配置已变更")
+            os.replace(temp, path)
+
+
 def profiles() -> dict[str, dict]:
-    path = Path(os.environ.get("TELA_PROFILES_FILE", "~/.config/tela/profiles.json")).expanduser()
+    path = _profiles_path()
     if not path.exists():
         return {}
     try:
