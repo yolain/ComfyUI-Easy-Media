@@ -224,7 +224,10 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
             raise ValueError("Tela 上下文锚点不能与 Spectral、窗口或锁定音频同时使用。")
         anchor = task["extend"]
         prefix = anchor["frames"]
-        if prefix not in (5, 22, 39, 56) or prefix >= task["frames"] or not anchor["video"]:
+        if (
+            type(prefix) is not int or prefix not in (5, 22, 39, 56, 73, 90)
+            or prefix >= task["frames"] or not anchor["video"]
+        ):
             raise ValueError("Tela 上下文锚点无效。")
         modifiers = "" if anchor["audio"] else ":no-audio"
         if task["upscale"]:

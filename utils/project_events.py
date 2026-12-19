@@ -1,28 +1,42 @@
+from collections.abc import Callable
 from typing import Any
 
 from .h3_project import safe_h3_project_name
 
 
-def send_project_event(hidden: Any, event: str, **payload: Any) -> None:
-    """Send only to the submitting client, scoped to the queued workflow."""
+def project_event_sender(hidden: Any) -> Callable[..., None]:
+    """Capture the submitting client before sending events from background work."""
+    def ignore(event: str, **payload: Any) -> None:
+        pass
+
     metadata = getattr(hidden, "extra_pnginfo", None)
     workflow = metadata.get("workflow") if isinstance(metadata, dict) else None
     workflow_id = workflow.get("id") if isinstance(workflow, dict) else None
     if not isinstance(workflow_id, str) or not workflow_id:
-        return
+        return ignore
 
     try:
         from server import PromptServer
 
         server = PromptServer.instance
         client_id = getattr(server, "client_id", None)
-        # An omitted socket ID would broadcast the project to every client.
-        if client_id:
-            server.send_sync(event, {**payload, "workflow_id": workflow_id}, client_id)
     except (AttributeError, ImportError, RuntimeError) as error:
-        print(  # noqa: T201 - UI notifications must not interrupt rendering
-            f"[Easy Media][Project] Unable to notify the frontend: {error}"
-        )
+        print(f"[Easy Media][Project] Unable to notify the frontend: {error}")  # noqa: T201
+        return ignore
+    if not client_id:
+        return ignore
+
+    def send(event: str, **payload: Any) -> None:
+        try:
+            server.send_sync(event, {**payload, "workflow_id": workflow_id}, client_id)
+        except (AttributeError, RuntimeError) as error:
+            print(f"[Easy Media][Project] Unable to notify the frontend: {error}")  # noqa: T201
+
+    return send
+
+
+def send_project_event(hidden: Any, event: str, **payload: Any) -> None:
+    project_event_sender(hidden)(event, **payload)
 
 
 def notify_multitrack_project_refresh(

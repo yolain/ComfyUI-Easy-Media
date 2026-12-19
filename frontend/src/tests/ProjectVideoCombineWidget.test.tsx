@@ -77,6 +77,10 @@ function widgetProps(overrides: Partial<ReactWidgetProps<ProjectData>> = {}) {
     widget: {},
     app: {
       api,
+      queuePrompt: vi.fn(async (number: number, _count: number, partialExecutionTargets: string[]) => {
+        await api.queuePrompt(number, structuredClone(await graphToPrompt()), { partialExecutionTargets })
+        return true
+      }),
       graphToPrompt,
       ui: { settings: { settingsValues: { 'Comfy.Locale': 'en' } } },
       extensionManager: { toast, dialog, workflow },
@@ -101,6 +105,38 @@ beforeEach(() => {
 })
 
 describe('ProjectVideoCombineWidget', () => {
+  it('labels the joint preview while leaving a regular preview unlabeled', () => {
+    const { props } = widgetProps()
+    const { rerender } = render(<ProjectVideoCombineWidget {...props} />)
+    const label = 'Quick preview (decoded on combine)'
+    expect(screen.queryByText(label)).toBeNull()
+    rerender(<ProjectVideoCombineWidget {...props} value={{
+      ...projectData, clips: [{ ...projectData.clips[0], joint_decode: true }],
+    }} />)
+    expect(screen.getByText(label)).toBeTruthy()
+  })
+
+  it('shows scoped decode and merge progress and clears it upon completion', () => {
+    const { props, events } = widgetProps()
+    render(<ProjectVideoCombineWidget {...props} />)
+    const sendProgress = (stage: string, percent: number | null, nodeId = '8') => act(() => {
+      events.dispatchEvent(new CustomEvent('easy-media.project.combine-progress', {
+        detail: { workflow_id: 'workflow-a', project_name: 'demo', node_id: nodeId, stage, percent },
+      }))
+    })
+    sendProgress('decoding', 25, '9')
+    expect(screen.queryByRole('progressbar')).toBeNull()
+    sendProgress('audio', null)
+    expect(screen.getByRole('progressbar', { name: 'Decoding audio' }).hasAttribute('aria-valuenow')).toBe(false)
+    sendProgress('decoding', 25)
+    expect(screen.getByRole('progressbar', { name: 'Decoding video' }).getAttribute('aria-valuenow')).toBe('25')
+    sendProgress('merging', 75)
+    expect(screen.getByRole('progressbar', { name: 'Combining video' }).getAttribute('aria-valuenow')).toBe('75')
+    expect((screen.getByRole('button', { name: 'Combine' }) as HTMLButtonElement).disabled).toBe(true)
+    sendProgress('finished', null)
+    expect(screen.queryByRole('progressbar')).toBeNull()
+  })
+
   it('accepts typed addresses in the node while the saved playlist loads', async () => {
     const { props, api } = widgetProps()
     let finishLoad!: (response: Response) => void
@@ -722,10 +758,16 @@ describe('ProjectVideoCombineWidget', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Combine' }))
 
     await waitFor(() => expect(api.queuePrompt).toHaveBeenCalledTimes(1))
+    expect(props.app.queuePrompt).toHaveBeenCalledWith(0, 1, ['10'])
     expect(graphToPrompt).toHaveBeenCalledTimes(1)
     const queued = api.queuePrompt.mock.calls[0][1]
     expect(Object.keys(queued.output)).toEqual(['8', '10'])
-    expect(JSON.parse(queued.output['8'].inputs.project_data)).toEqual(projectData)
+    const request = JSON.parse(queued.output['8'].inputs.project_data)
+    expect(request).toEqual({ ...projectData, manual_request_id: expect.any(String) })
+    fireEvent.click(screen.getByRole('button', { name: 'Combine' }))
+    await waitFor(() => expect(api.queuePrompt).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(api.queuePrompt.mock.calls[1][1].output['8'].inputs.project_data).manual_request_id)
+      .not.toBe(request.manual_request_id)
     expect(queued.output['10'].inputs).toEqual({ video: ['8', 0], filename_prefix: ['8', 1] })
   })
 
@@ -1280,5 +1322,67 @@ describe('ProjectVideoCombineWidget', () => {
       severity: 'error', detail: 'Project manifest was not found',
     })))
     expect(props.onChange).not.toHaveBeenCalled()
+  })
+
+  it('preserves upstream model_loader subgraph when queueing manual combine without generation nodes', async () => {
+    const { props, api, graphToPrompt } = widgetProps()
+    const nodeWithLoader = {
+      ...props.node,
+      graph: {
+        links: new Map([
+          [7, { origin_id: 3, target_id: 8 }],
+          [8, { origin_id: 5, target_id: 8 }],
+          [9, { origin_id: 8, target_id: 10 }],
+          [12, { origin_id: 4, target_id: 5 }],
+        ]),
+        _nodes: [{ id: 3 }, { id: 4 }, { id: 5 }, { id: 8 }, { id: 10 }],
+      },
+    }
+    graphToPrompt.mockResolvedValue({
+      workflow: { nodes: [{ id: 3 }, { id: 4 }, { id: 5 }, { id: 8 }, { id: 10 }] },
+      output: {
+        '3': { inputs: {}, class_type: 'easy multitrackProject' },
+        '4': { inputs: { vae_name: 'h3.safetensors' }, class_type: 'VAELoader' },
+        '5': { inputs: { vae: ['4', 0] }, class_type: 'easy modelLoaderPack' },
+        '8': {
+          inputs: {
+            project_name: ['3', 0],
+            project_data: JSON.stringify(projectData),
+            model_loader: ['5', 0],
+          },
+          class_type: 'easy multitrackProjectVideoCombine',
+        },
+        '10': {
+          inputs: {
+            input_mode: { input_mode: 'video', video: ['8', 0] },
+            filename_prefix: ['8', 1],
+          },
+          class_type: 'easy saveVideo',
+        },
+      },
+    })
+
+    render(<ProjectVideoCombineWidget {...props} node={nodeWithLoader} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Combine' }))
+
+    await waitFor(() => expect(api.queuePrompt).toHaveBeenCalledTimes(1))
+    const queuedOutput = api.queuePrompt.mock.calls[0][1].output
+    expect(Object.keys(queuedOutput).sort()).toEqual(['10', '4', '5', '8'])
+    expect(queuedOutput['8'].inputs.model_loader).toEqual(['5', 0])
+    expect(queuedOutput['8'].inputs.project_name).toBe('demo')
+  })
+
+  it('displays Joint suffix on clip labels when joint_decode is enabled', () => {
+    const { props } = widgetProps()
+    const jointData = {
+      ...projectData,
+      clips: [
+        { ...projectData.clips[0], index: 0, id: 'segment-0', joint_decode: true },
+        { ...projectData.clips[0], index: 1, id: 'segment-1', joint_decode: false },
+      ],
+    }
+    render(<ProjectVideoCombineWidget {...props} value={jointData} />)
+    expect(screen.getByText('Segment 1 (Joint)')).not.toBeNull()
+    expect(screen.getByText('Segment 2')).not.toBeNull()
   })
 })

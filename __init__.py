@@ -109,6 +109,7 @@ class EasyMediaExtension(ComfyExtension):
             MakeVideoList,
             # Common
             EasyModelLoaderPack,
+            EasyTAELoader,
             MatchLine,
             APIWorkflowGate,
             # MiniMax
@@ -130,6 +131,7 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3AudioContextLatent,
             EasyH3LockedAudioDurationAlign,
             EasyH3LockedAudioSelect,
+            EasyH3JointProxyDecode,
             EasyH3ProjectArtifact,
             EasyTelaTask,
             EasyTelaRender,
@@ -139,6 +141,9 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3ProjectContextWindows,
             EasyH3FirstPassCheckpoint,
             EasyH3ContextPrompt,
+            EasyH3ContextSampleSpan,
+            EasyH3FirstVideoToken,
+            EasyH3ContextDetail,
             EasyH3WindowConditioning,
             EasyMultiTrackProject,
             EasyMultiTrackProjectVideoCombine,

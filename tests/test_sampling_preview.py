@@ -439,3 +439,46 @@ def test_preview_callback_isolates_optional_preview_errors(monkeypatch):
     )
 
     callback(0, torch.zeros((1, 4, 2, 2)), None, 8)
+
+
+@pytest.mark.parametrize("temporal", [False, True])
+def test_preview_tae_loads_without_custom_nodes(monkeypatch, temporal):
+    class Temporal(torch.nn.Module):
+        is_h3 = True
+
+        def __init__(self, latent_channels):
+            super().__init__()
+            self.encoder = torch.nn.Identity()
+            self.decoder = torch.nn.Sequential()
+            self.decoder.add_module("1", torch.nn.Conv2d(latent_channels, 3, 1))
+            self.decoder.add_module("22", torch.nn.Conv2d(3, 12, 1))
+
+        def decode(self, video):
+            assert video.shape[2] == 7
+            return torch.full((1, 3, 22, 8, 8), 0.5)
+
+    def conv(src, dst, bias):
+        return torch.nn.Conv2d(src, dst, 1, bias=bias)
+
+    state = Temporal(24).state_dict() if temporal else {
+        "taesd_decoder.1.weight": torch.zeros(3, 24, 1, 1),
+        "taesd_decoder.1.bias": torch.full((3,), 0.5),
+    }
+    mm = types.SimpleNamespace(vae_device=lambda: "cpu", vae_dtype=lambda *_: torch.float32)
+    modules = {
+        "folder_paths": types.SimpleNamespace(get_full_path_or_raise=lambda folder, name: f"{folder}/{name}"),
+        "comfy": types.SimpleNamespace(model_management=mm),
+        "comfy.taesd.taehv": types.SimpleNamespace(TAEHV=Temporal),
+        "comfy.taesd.taesd": types.SimpleNamespace(Block=None, Clamp=torch.nn.Identity, conv=conv),
+        "comfy.utils": types.SimpleNamespace(
+            load_torch_file=lambda path, safe_load: {"vae_approx/test.safetensors": state}[path] if safe_load else {}
+        ),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    decoder = sampling_preview.load_preview_tae("test.safetensors")
+    latent = torch.zeros(1, 24, 7, 8, 8)
+    assert len(sampling_preview.decode_preview_frames(decoder, latent, 3)) == 3
+    proxy = sampling_preview.decode_proxy_video_frames(decoder, latent, 22)
+    assert proxy.shape == (22, 8, 8, 3)
+    torch.testing.assert_close(proxy, torch.full_like(proxy, 0.5), atol=0.003, rtol=0)

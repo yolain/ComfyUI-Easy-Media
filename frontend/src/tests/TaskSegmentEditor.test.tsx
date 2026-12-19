@@ -1911,4 +1911,133 @@ describe('TaskSegmentEditor', () => {
     expect(screen.getByTestId('media-selector-mock').getAttribute('data-slot-items'))
       .toBe('__slot__:image')
   })
+
+  it('renders overlap and joint decode controls for MiniMax tasks and enforces mode/first-segment eligibility', () => {
+    if (typeof window.PointerEvent === 'undefined') {
+      Object.defineProperty(window, 'PointerEvent', { value: window.MouseEvent, configurable: true })
+    }
+    const first = { ...taskSegment(), id: 'seg-1', start_frame: 0, end_frame: 124 }
+    const second = {
+      ...secondTaskSegment(),
+      id: 'seg-2',
+      start_frame: 124,
+      end_frame: 248,
+      content: { ...secondTaskSegment().content, continuity_mode: 'context' as const, context_overlap_frames: 39, joint_decode: true },
+    }
+    const onContentChange = vi.fn()
+    const { rerender } = render(
+      <TaskSegmentEditor
+        format="MiniMax"
+        segment={first}
+        trackSegments={[first, second]}
+        onContentChange={onContentChange}
+      />,
+    )
+
+    expect(screen.queryByTestId('task-motion-context-controls')).toBeNull()
+
+    expect(screen.getByText('Segment 1 (Joint)')).not.toBeNull()
+
+    // Second segment with context mode enables overlap selector and displays Joint label
+    onContentChange.mockClear()
+    rerender(
+      <TaskSegmentEditor
+        format="MiniMax"
+        segment={second}
+        trackSegments={[first, second]}
+        onContentChange={onContentChange}
+      />,
+    )
+    const enabledOverlap = screen.getByRole('combobox', { name: 'Overlap (fr)' })
+    expect((enabledOverlap as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByText('Segment 2 (Joint)')).not.toBeNull()
+
+    fireEvent.click(enabledOverlap)
+    fireEvent.click(screen.getByRole('option', { name: '5' }))
+    expect(onContentChange).toHaveBeenCalledWith({ context_overlap_frames: 5 })
+  })
+
+  it('handles mixed-state bulk edits without overwriting unrelated segment fields', () => {
+    const first = {
+      ...taskSegment(),
+      id: 'seg-1',
+      start_frame: 0,
+      end_frame: 124,
+      content: { ...taskSegment().content, joint_decode: true },
+    }
+    const second = {
+      ...secondTaskSegment(),
+      id: 'seg-2',
+      start_frame: 124,
+      end_frame: 248,
+      content: { ...secondTaskSegment().content, continuity_mode: 'context' as const, context_overlap_frames: 22, joint_decode: false },
+    }
+    const third = {
+      ...secondTaskSegment(),
+      id: 'seg-3',
+      start_frame: 248,
+      end_frame: 372,
+      content: { ...secondTaskSegment().content, continuity_mode: 'context_drift' as const, context_overlap_frames: 56, joint_decode: true },
+    }
+    const onTrackSegmentsContentChange = vi.fn()
+    render(
+      <TaskSegmentEditor
+        format="MiniMax"
+        segment={second}
+        trackSegments={[first, second, third]}
+        selectedSegments={[first, second, third]}
+        onTrackSegmentsContentChange={onTrackSegmentsContentChange}
+        onContentChange={vi.fn()}
+      />,
+    )
+
+    const jointSwitch = screen.getByRole('switch', { name: 'Joint decode' })
+    expect(jointSwitch.getAttribute('aria-checked')).toBe('mixed')
+
+    const overlapCombo = screen.getByRole('combobox', { name: 'Overlap (fr)' })
+    fireEvent.click(overlapCombo)
+    fireEvent.click(screen.getByRole('option', { name: '73' }))
+    // Only non-first context/drift segments receive the overlap patch; first segment untouched
+    expect(onTrackSegmentsContentChange).toHaveBeenLastCalledWith([
+      { segmentId: 'seg-2', patch: { context_overlap_frames: 73 } },
+      { segmentId: 'seg-3', patch: { context_overlap_frames: 73 } },
+    ])
+
+    fireEvent.click(jointSwitch)
+    expect(onTrackSegmentsContentChange).toHaveBeenLastCalledWith([
+      { segmentId: 'seg-2', patch: { joint_decode: true } },
+      { segmentId: 'seg-3', patch: { joint_decode: true } },
+    ])
+  })
+
+  it('keeps Context Window overlap independent and combines window and joint labels', () => {
+    const data = createDefaultTrackData()
+    const root = { ...taskSegment(), id: 'root', start_frame: 0, end_frame: 124 }
+    const child = {
+      ...secondTaskSegment(),
+      id: 'child',
+      start_frame: 124,
+      end_frame: 248,
+      content: {
+        ...secondTaskSegment().content,
+        continuity_mode: 'context_window' as const,
+        joint_decode: true,
+      },
+    }
+    data.tracks[0].segments = [root, child]
+    render(
+      <TaskSegmentEditor
+        format="MiniMax"
+        segment={child}
+        trackSegments={[root, child]}
+        windowTasks={getContextWindowTasks(data)}
+        onTrackSegmentsContentChange={vi.fn()}
+        onContentChange={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('Segment 1-2 (Joint)')).not.toBeNull()
+    expect((screen.getByRole('combobox', { name: 'Overlap (fr)' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('spinbutton', { name: 'Overlap (fr)' }) as HTMLInputElement).value).toBe('39')
+  })
 })
