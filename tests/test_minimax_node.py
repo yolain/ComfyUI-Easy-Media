@@ -8438,6 +8438,31 @@ def test_tela_managed_executable_paths(monkeypatch, tmp_path, binary):
     assert len({service._signature(p) for p in loaded.values()}) == 1
 
 
+@pytest.mark.parametrize("spectral", ["off", "on", "speed"])
+@pytest.mark.parametrize("mode", ["single", "dual", "selflift"])
+def test_tela_spectral_and_upscaler_are_mutually_exclusive(monkeypatch, spectral, mode):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    loader = _tela_inputs()["model_loader"][0]
+    engine = loader["engine"]
+    engine.update(spectral=spectral, two_stage_policy="tela_shared")
+    plan = dict(node="24", index=0, policy="tela_shared", seed=7, preset="light", turbo=True,
+                mode=mode, size=[128, 96], target=[128, 96] if mode == "single" else [256, 192],
+                upscaler="up.safetensors", scale=0.5, ratio=0.5)
+    task = project.tela_task(plan, loader, None, "test", 243)
+    payload, warnings = sdk.build_request(engine, task, b"image")
+    options = payload["options"]
+    use_spectral = mode == "single" and spectral != "off"
+    assert [o for o in options if o.startswith("spectral=")] == ([f"spectral={spectral}"] if use_spectral else [])
+    upscalers = [o for o in options if o.startswith("latent-upscaler=")]
+    if mode == "single":
+        assert upscalers == ([] if use_spectral else ["latent-upscaler=off"])
+    else:
+        assert len(upscalers) == 1 and upscalers[0].startswith("latent-upscaler=up.safetensors:")
+    assert any("关闭 Spectral" in w for w in warnings) == (mode != "single" and spectral != "off")
+    assert engine["spectral"] == spectral
+
+
 @pytest.mark.parametrize("spectral", ["on", "speed"])
 def test_tela_spectral_sampling(monkeypatch, spectral):
     project = _load_minimax_node(monkeypatch)._project_module

@@ -194,8 +194,14 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         start, end = map(int, match.groups())
         if not 0 <= start < end <= round(task["frames"] * 1000 / 24):
             raise ValueError("Tela 锁定音频时间范围无效。")
+    warnings = list(engine["warnings"])
     spectral = engine.get("spectral", "off")
-    if spectral in ("on", "speed"):
+    if spectral not in ("off", "on", "speed"):
+        raise ValueError("Tela Spectral 模式仅支持 off、on 或 speed")
+    if spectral != "off" and task["upscale"] is not None:
+        warnings.append("Tela 不支持同时启用 Spectral 和 latent 放大，本次保留放大并关闭 Spectral。")
+        spectral = "off"
+    if spectral != "off":
         validate_spectral_sampler(task.get("sampler", ""))
     if task.get("sampler") not in SAMPLERS:
         raise ValueError("Project 请选择 Tela 支持的 H3 采样器")
@@ -209,11 +215,8 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         or any(a <= b for a, b in zip(sigmas, sigmas[1:]))
     ):
         raise ValueError("Project sigmas 必须在 0 到 1 之间递减且以 0 结束")
-    warnings = list(engine["warnings"])
     loras = request_loras(engine, task)
     options = _lora_options(loras)
-    if spectral not in ("off", "on", "speed"):
-        raise ValueError("Tela Spectral 模式仅支持 off、on 或 speed")
     if "extend" in task:
         if spectral != "off" or "window" in task or audio != "generate":
             raise ValueError("Tela 上下文锚点不能与 Spectral、窗口或锁定音频同时使用。")
@@ -232,7 +235,10 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         options.append("ref-tokens=full")
         if len(loras) != len(engine["loras"]):
             warnings.append("Tela 上下文窗口不支持 CodecOPSD，本组已跳过该 LoRA，使用完整参考特征。")
-    options.append(upscale_option(task, len(sigmas) - 1, warnings))
+    # Validate Single dimensions even when omitting the explicit latent-upscaler=off flag.
+    upscale = upscale_option(task, len(sigmas) - 1, warnings)
+    if spectral == "off":
+        options.append(upscale)
     options.extend(attention_options(engine.get("attention"), warnings))
     options.extend(["sampler=" + task["sampler"], "knots=" + ",".join(str(float(n)) for n in sigmas)])
     if "window" in task:
