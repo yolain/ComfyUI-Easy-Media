@@ -104,7 +104,9 @@ def upscale_option(task: dict, count: int, warnings: list[str]) -> str:
         modifier = f"denoise={strength}"
         steps = max(min(count, 4), math.ceil(count * strength - 1e-6))
         audio_note = "满足条件时锁定首阶音频 latent" if task["audio"] == "generate" else "沿用锁定音频"
-        warnings.append(f"Tela Refine 二阶预计 {steps} 步，{audio_note}。")
+        warnings.append(
+            f"Tela Refine 沿用主采样器，仅取二阶首个 sigma 作为降噪强度，预计 {steps} 步，{audio_note}。"
+        )
     else:
         raise ValueError("Project 放大只支持 Split 的 steps 或 Refine 的 denoise，不能混用")
     return f"latent-upscaler={name}:{modifier}:size={dst[0]}x{dst[1]}"

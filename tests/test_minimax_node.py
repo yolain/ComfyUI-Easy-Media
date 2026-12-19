@@ -7822,7 +7822,7 @@ def test_tela_expansion(monkeypatch, tmp_path, mode, source, target):
         assert task["upscale"]["denoise"] == 0.6316
         loader["engine"]["two_stage_policy"] = plan["policy"] = "strict"
         other = {"engine": dict(loader["engine"], loras=[{}], attention={})}
-        with pytest.raises(ValueError, match="loras, attention.*sigmas_2nd"):
+        with pytest.raises(ValueError, match="loras, attention"):
             project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [torch.zeros(1, 16, 16, 3)], [other])
     elif mode == "selflift":
         assert task["upscale"]["steps"] == [4, 2] and task["sampler"] == "euler"
@@ -8089,8 +8089,8 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual):
             plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
                         seed=99717929091005, size=[128, 96], target=[128, 96])
             if dual:
-                loader["engine"]["two_stage_policy"] = "tela_shared"
-                plan.update(mode="dual", policy="tela_shared", upscaler="up.safetensors", target=[256, 192])
+                loader["engine"]["spectral"] = "on"
+                plan.update(mode="dual", upscaler="up.safetensors", target=[256, 192])
             locked = None
             if audio_mode == "forced":
                 plan["audio"] = "forced"
@@ -8100,6 +8100,9 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual):
             ).values
             result, = project.EasyTelaRender.execute(loader, task, refs).values
             if dual:
+                assert "latent-upscaler=up.safetensors:denoise=0.6316:size=256x192" in payloads[0]["options"]
+                assert "sampler=euler" in payloads[0]["options"]
+                assert not any(o.startswith("spectral=") for o in payloads[0]["options"])
                 profile["latent_upscalers"] = ["up.safetensors"]
             assert json.loads(config.read_text()) == {"profiles": [profile]}
             bar = _ProgressBar.instances[-1]
@@ -8445,8 +8448,8 @@ def test_tela_spectral_and_upscaler_are_mutually_exclusive(monkeypatch, spectral
     sdk = import_module("easy_media.utils.tela_sdk")
     loader = _tela_inputs()["model_loader"][0]
     engine = loader["engine"]
-    engine.update(spectral=spectral, two_stage_policy="tela_shared")
-    plan = dict(node="24", index=0, policy="tela_shared", seed=7, preset="light", turbo=True,
+    engine.update(spectral=spectral)
+    plan = dict(node="24", index=0, policy="strict", seed=7, preset="light", turbo=True,
                 mode=mode, size=[128, 96], target=[128, 96] if mode == "single" else [256, 192],
                 upscaler="up.safetensors", scale=0.5, ratio=0.5)
     task = project.tela_task(plan, loader, None, "test", 243)
@@ -8486,6 +8489,20 @@ def test_tela_spectral_sampling(monkeypatch, spectral):
         with pytest.raises(ValueError, match=field + "=er_sde.*lcm.*euler.*piflow.*res_multistep.*dpmpp_2m"):
             project.tela_task(plan, loader, None, "test", 243)
         plan["sampling"][field] = "euler"
+
+
+def test_tela_strict_custom_refine_sampler(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    loader = _tela_inputs()["model_loader"][0]
+    loader["engine"]["spectral"] = "on"
+    sampling = dict(sampler="euler", sigmas="1,0.5,0", sampler_2nd="euler", sigmas_2nd="0.6,0.2,0")
+    plan = dict(node="24", index=0, policy="strict", seed=7, preset="custom", turbo=True,
+                mode="dual", size=[128, 96], target=[256, 192], upscaler="up.safetensors", sampling=sampling)
+    task = project.tela_task(plan, loader, loader, "test", 243)
+    assert task["upscale"] == dict(model="up.safetensors", mode="refine", denoise=0.6)
+    sampling["sampler_2nd"] = "lcm"
+    with pytest.raises(ValueError, match="sampler_2nd"):
+        project.tela_task(plan, loader, loader, "test", 243)
 
 
 def test_tela_spectral_custom_links(monkeypatch):

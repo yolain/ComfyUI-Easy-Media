@@ -164,12 +164,14 @@ def tela_task(
     if (overrides or name == "custom") and not spectral:
         raise ValueError("Tela 请使用预设采样计划，自定义输入需要开启 Spectral。")
     preset = {}
+    builtin = False
     if name != "custom":
         branch = "dual" if mode == "dual" else "single"
         preset = select_h3_preset(load_h3_presets(), name, branch, turbo)
-        if spectral and preset == DEFAULT_H3_PRESETS.get(name, {}).get(branch, {}).get(
+        builtin = preset == DEFAULT_H3_PRESETS.get(name, {}).get(branch, {}).get(
             "is_turbo" if turbo else "non_turbo"
-        ):
+        )
+        if spectral and builtin:
             preset["sampler"] = "euler"
             if "sampler_2nd" in preset:
                 preset["sampler_2nd"] = "euler"
@@ -200,8 +202,9 @@ def tela_task(
             )
         upscale = {"model": plan["upscaler"]}
         if mode == "dual" and "split_step" not in preset:
-            if policy == "strict":
-                differences.append(f"{preset['sampler_2nd']} / sigmas_2nd")
+            # Refine shares the main sampler. Preserve strict checks for custom sampler pairs.
+            if policy == "strict" and (not builtin or overrides) and preset["sampler_2nd"] != preset["sampler"]:
+                differences.append("sampler_2nd")
             upscale.update(mode="refine", denoise=parse_h3_sigmas(preset["sigmas_2nd"], "sigmas_2nd")[0])
         else:
             if mode == "selflift":
