@@ -211,6 +211,7 @@
     "applyPromptToAllConfirm": "确认覆盖",
     "taskNumber": "片段 {n}",
     "contextWindowContinuation": "动作接续 (%)",
+    "telaAnchorFrames": "Tela 锚点（帧）",
     "contextWindowOverlap": "上下文重叠（帧）",
     "contextWindowUnavailable": "上下文(窗口)需要前一个生成片段和足够的时长。延长已有窗口组时，前两个片段的时长和帧数必须相同。",
     "taskMode": "任务模式",

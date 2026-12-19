@@ -3,6 +3,8 @@ from __future__ import annotations
 import copy
 import json
 import math
+from dataclasses import replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import folder_paths
@@ -48,6 +50,11 @@ from ..utils.h3_project import (
     validate_h3_window_restart,
 )
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
+from ..utils.h3_tela import (
+    encode_tela_references, tela_audio_lock, tela_engine, tela_policy, tela_task, tela_versions,
+    tela_extend_task, tela_previous_video, tela_second_loader,
+)
+from ..utils.minimax import flatten_media_inputs
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
 from ..utils.project_events import notify_multitrack_project_refresh, send_project_event
 from ..utils.project_memory import (
@@ -1105,6 +1112,376 @@ def _h3_combine_window_conditions(
     return root
 
 
+class EasyTelaTask(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy telaTask",
+            category="Easy Media/Internal",
+            is_dev_only=True,
+            is_input_list=True,
+            inputs=[
+                TYPE_FAST_MODEL_LOADER.Input("model_loader"),
+                io.AnyType.Input("plan"),
+                io.String.Input("text", force_input=True),
+                io.Int.Input("frames", force_input=True),
+                io.Image.Input("images"),
+                io.Audio.Input("audios"),
+                io.Video.Input("videos"),
+                TYPE_FAST_MODEL_LOADER.Input("second", optional=True),
+                io.Custom(io_type="EASY_TELA_TASK").Input("prior_task", optional=True),
+                io.Custom(io_type="EASY_TELA_REFS").Input("prior_refs", optional=True),
+                io.Audio.Input("locked_audio", optional=True),
+            ],
+            outputs=[
+                io.Custom(io_type="EASY_TELA_TASK").Output("task"),
+                io.Custom(io_type="EASY_TELA_REFS").Output("refs"),
+            ],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, plan: list[dict] | dict, **kwargs: Any) -> float:
+        # The active video can change between runs with identical workflow inputs.
+        return float("nan") if "extend_project" in _first_input(plan, {}) else 0.0
+
+    @classmethod
+    def execute(
+        cls,
+        model_loader: list[dict],
+        plan: list[dict],
+        text: list[str],
+        frames: list[int],
+        images: list[Any],
+        second: list[dict] | None = None,
+        prior_task: list[dict] | None = None,
+        prior_refs: list[tuple] | None = None,
+        audios: list[Any] | None = None,
+        videos: list[Any] | None = None,
+        locked_audio: list[dict] | None = None,
+    ) -> io.NodeOutput:
+        # Task Output returns a list. Never let ComfyUI fan it out into multiple renders.
+        if any(len(items) != 1 for items in (model_loader, plan, text, frames)) or (
+            second is not None and len(second) != 1
+        ):
+            raise ValueError("Tela 每次仅处理一个镜头的采样计划。")
+        options = plan[0]
+        task = tela_task(options, model_loader[0], _first_input(second), text[0], frames[0])
+        if "extend_project" in options:
+            tela_extend_task(task, options["extend_project"], options["duration"], options["context_length"])
+        if options.get("video_soundtrack"):
+            if prior_task:
+                task["audio"] = prior_task[0]["audio"]
+            elif _first_input(locked_audio) is None:
+                log_node_info("Tela", "锁定视频未提取到原声，保留视频时长并生成音频。")
+                task["audio"] = "generate"
+        forced = task["audio"] != "generate"
+        if forced:
+            if flatten_media_inputs(audios):
+                raise ValueError("Tela 锁定音频时不能同时使用其他独立参考音频，请移除额外的音频参考。")
+            if not prior_task:
+                if not locked_audio or len(locked_audio) != 1 or not isinstance(locked_audio[0], dict):
+                    raise ValueError("Tela 未读取到锁定音频，请检查音轨素材和时间范围。")
+                audios = locked_audio
+        refs = (encode_tela_references(images, videos, audios, task["ref_image_size"]),)
+        if "window" in options:
+            if not text[0].strip() or "||" in text[0] or " | " in text[0]:
+                raise ValueError("窗口提示词不能为空或包含 Tela 窗口分隔符。")
+            if task["upscale"] and task["upscale"]["mode"] == "split":
+                raise ValueError("Tela 上下文（窗口）不支持 Split，请使用 Single 或 Dual Refine。")
+            task["window"] = options["window"]
+            if prior_task:
+                if not prior_refs:
+                    raise ValueError("缺少前一窗口的参考素材。")
+                if forced:
+                    # The entire window group uses one WAV, encoded by the first task.
+                    refs = (replace(refs[0], audios=prior_refs[0][0].audios),)
+                refs = prior_refs[0] + refs
+                task["prompt"] = prior_task[0]["prompt"] + " || " + text[0]
+        if options["policy"] == "tela_shared" and options["mode"] != "single":
+            log_node_info(
+                "Tela",
+                "共用主分支的模型、LoRA 和注意力，跳过独立二阶配置。"
+                f"采样器 {task['sampler']}，放大参数 {task['upscale']}",
+            )
+        return io.NodeOutput(task, refs)
+
+
+class EasyTelaRender(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy telaRender",
+            category="Easy Media/Internal",
+            is_dev_only=True,
+            not_idempotent=True,
+            inputs=[
+                TYPE_FAST_MODEL_LOADER.Input("model_loader"),
+                io.Custom(io_type="EASY_TELA_TASK").Input("task"),
+                io.Custom(io_type="EASY_TELA_REFS").Input("refs"),
+            ],
+            outputs=[io.Custom(io_type="EASY_TELA_RESULT").Output("result")],
+        )
+
+    @classmethod
+    def fingerprint_inputs(cls, **kwargs: Any) -> float:
+        return float("nan")
+
+    @classmethod
+    def execute(cls, model_loader: dict, task: dict, refs: tuple) -> io.NodeOutput:
+        from comfy.model_management import throw_exception_if_processing_interrupted
+        from ..utils import tela_sdk
+
+        tela_sdk.register_comfy_models_dir(folder_paths.models_dir)
+        # ComfyUI maps this expanded node to the project. Updating the parent
+        # directly leaves the running render at 0%, masking the project's bar.
+        progress = ProgressBar(100)
+        result = tela_sdk.render(
+            tela_engine(model_loader),
+            task,
+            refs,
+            folder_paths.get_output_directory(),
+            throw_exception_if_processing_interrupted,
+            progress.update_absolute,
+        )
+        for warning in result["warnings"]:
+            log_node_info("Tela", warning)
+        return io.NodeOutput(result)
+
+
+class EasyTelaRelease(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="easy telaRelease",
+            category="Easy Media/Internal",
+            is_dev_only=True,
+            not_idempotent=True,
+            inputs=[
+                io.Custom(io_type="EASY_TELA_RESULT").Input("result"),
+                io.String.Input("project_name", force_input=True),
+            ],
+            outputs=[io.String.Output("project_name")],
+        )
+
+    @classmethod
+    def execute(cls, result: dict, project_name: str) -> io.NodeOutput:
+        from ..utils import tela_sdk
+
+        try:
+            tela_sdk.release(result)
+        except (tela_sdk.TelaError, OSError, ValueError, KeyError, TypeError) as error:
+            log_node_info("Tela", f"项目已保存，任务 {result.get('job_id')} 清理失败：{error}")
+        return io.NodeOutput(project_name)
+
+
+def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: dict) -> io.NodeOutput:
+    info = parse_tracks_info(kwargs["tracks_info"])
+    uid = _first_input(getattr(hidden, "unique_id", None))
+    validate_h3_project_outputs(info, prompt, uid)
+    mode, config = _h3_sampling_mode_config(kwargs.get("sampling_mode"))
+
+    def option(name: str, default: Any = None) -> Any:
+        return _first_input(config.get(name), _first_input(kwargs.get(name), default))
+
+    groups = h3_context_window_groups(info)
+    start = int(option("segment_start_number", 1)) - 1
+    selected = select_h3_task_entries([g[0][1] for g in groups], start, int(option("segment_count", -1)))
+    windows = {}
+    audio_locks = {}
+    layout = compact_h3_task_segments(info)
+    for index, root_entry in selected:
+        group = groups[index]
+        continuity = _h3_continuity_mode(root_entry)
+        if continuity not in ("shot", "context") or (index == 0 and continuity != "shot"):
+            raise ValueError("Tela 首段请选择独立镜头，后续段支持上下文或上下文（窗口）。")
+        if continuity == "context":
+            if len(group) > 1:
+                raise ValueError("Tela 上下文锚点不能与窗口合并，请将窗口首段设为独立镜头。")
+            if layout[index]["audio_locked"]:
+                raise ValueError("Tela 上下文锚点暂不支持锁定音频，请解除锁定或改用上下文（窗口）。")
+        if len(group) > 1:
+            if mode == "selflift":
+                raise ValueError("Tela 上下文（窗口）不支持 SelfLift，请使用 Single 或 Dual Refine。")
+            length = h3_context_window_length(group, index)
+            settings = layout[index]["window_settings"]
+            if settings["context_overlap"] >= length:
+                raise ValueError("窗口重叠帧数必须小于窗口长度。")
+            duration = group[-1][1]["end_frame"] - root_entry["start_frame"]
+            windows[index] = dict(
+                window=dict(settings, length=length),
+                total_frames=minimax_frame_count(duration, round_up=True),
+            )
+        for _, entry in group:
+            content = entry["task"]["content"]
+            if (
+                (info["width"], info["height"]) == (32, 32)
+                or content.get("ref_image_size", "match") not in ("match", "max")
+                or entry.get("marker_mode")
+                or Ref2VAOptions.parse(kwargs.get("ref2va_mode")).mode != "auto"
+                or h3_task_type(entry, info) not in ("r2v", "rv2v")
+                or h3_task_is_passthrough(entry)
+                or task_refmod_names(info, entry)
+                or float(info["frame_rate"]) != 24
+            ):
+                raise ValueError(
+                    "Tela 请使用 24 fps 参考模式和自动 Ref2VA。暂不支持 RefMod 或标记模式。"
+                )
+        if layout[index]["audio_locked"]:
+            audio_locks[index] = tela_audio_lock(group, info, mode)
+    if not selected or start < 0:
+        raise ValueError("请选择有效的起始片段和片段数量。")
+    save_mode = option("project_save", "new")
+    if save_mode not in ("new", "override"):
+        raise ValueError("无效的项目保存方式。")
+    sampling = {}
+    for key in ("sampler", "sigmas", "sampler_2nd", "sigmas_2nd"):
+        link = _raw_project_input(config.get(key, kwargs.get(key)))
+        if link is None:
+            continue
+        kind, field = ("KSamplerSelect", "sampler_name") if key.startswith("sampler") else ("ManualSigmas", "sigmas")
+        node = prompt.get(str(link[0]), {}) if is_link(link) and link[1] == 0 else {}
+        value = node.get("inputs", {}).get(field)
+        if node.get("class_type") != kind or not isinstance(value, str):
+            raise ValueError(f"Tela 自定义 {key} 请直接连接 {kind} 并填写固定值。")
+        sampling[key] = value
+    if (
+        mode not in ("single", "dual", "selflift")
+        or option("1st_pass_only")
+        or option("disable_2nd_noise")
+        or _h3_tiling_config(kwargs.get("enabled_tiling"))[0]
+        or option("highres_tiling")
+        or (mode == "selflift" and (sampling or option("sampling_plan") == "custom"))
+    ):
+        raise ValueError("Tela 请关闭分块、仅首阶和禁用二阶噪声，SelfLift 请使用预设。")
+    upscaler = option("upscale_model", "None")
+    if mode != "single" and upscaler in ("None", "", None):
+        raise ValueError("Tela 两阶段采样需要选择 latent 放大模型。")
+    extra = {}
+    if mode != "single" and policy == "strict":
+        second = _raw_project_input(config.get("model_loader_2nd", kwargs.get("model_loader_2nd")))
+        if second is not None:
+            if tela_policy(second, prompt) is None:
+                raise ValueError("Tela 严格匹配需要二阶也使用 Tela 模型加载器。")
+            extra["second"] = tela_second_loader(second, prompt)
+
+    size = [int(info["width"]), int(info["height"])]
+    target = list(
+        h3_second_pass_dimensions(*size, mode == "dual", float(option("upscale_by", H3_DEFAULT_UPSCALE_BY)))
+    )
+    project = safe_h3_project_name(option("project_name"))
+    output_info = dict(info, width=target[0], height=target[1])
+    root = Path(folder_paths.get_output_directory())
+    tela_versions(root / "easy_media" / "projects" / project, target, start)
+    validate_h3_window_restart(project, compact_h3_task_segments(output_info), start, root)
+    if _h3_continuity_mode(selected[0][1]) == "context":
+        tela_previous_video(project, start)
+    detection = detect_turbo_lora_from_prompt(prompt, uid)
+    plan = dict(
+        node=str(uid or "project"),
+        policy=policy,
+        mode=mode,
+        size=size,
+        target=target,
+        ratio=float(option("transition_ratio", 0.6)),
+        scale=float(option("lowres_scale", 0.6)),
+        upscaler=upscaler,
+        preset=option("sampling_plan", "light"),
+        sampling=sampling,
+        seed=int(option("seed", 42)),
+        turbo=bool(detection and detection.is_turbo),
+    )
+    graph = GraphBuilder()
+    media = graph.node(
+        "easy h3ProjectStaticPrepare", tracks_info=_hidden_project_input_link(hidden, "tracks_info") or info
+    )
+    previous = {}
+    for index, root_entry in selected:
+        prior = {}
+        group_plan = dict(plan, index=index, **windows.get(index, {}))
+        duration = groups[index][-1][1]["end_frame"] - root_entry["start_frame"]
+        lock = audio_locks.get(index)
+        preserve_timing = bool(lock) or any(h3_locked_video_track(member, info) for _, member in groups[index])
+        if preserve_timing:
+            group_plan["total_frames"] = minimax_frame_count(duration, round_up=True)
+        if _h3_continuity_mode(root_entry) == "context":
+            length = root_entry["task"]["content"].get("context_length", 39)
+            if str(length) not in ("5", "22", "39", "56"):
+                raise ValueError("Tela 上下文锚点帧数仅支持 5、22、39 或 56。")
+            group_plan.update(extend_project=project, duration=duration, context_length=int(length))
+            preserve_timing = True
+        if lock:
+            lock_start, lock_end = lock[0][0], lock[-1][1]
+            group_plan["audio"] = "forced"
+            group_plan["video_soundtrack"] = all(kind == "video" for _, _, kind in lock)
+            if (lock_start, lock_end) != (0, duration):
+                group_plan["audio"] = f"forced:{round(lock_start * 1000 / 24)}ms-{round(lock_end * 1000 / 24)}ms"
+        for source_index, entry in groups[index]:
+            segment = graph.node(
+                "easy h3ProjectStaticPrepare",
+                id=f"tela_segment_{source_index}",
+                project_static=media.out(0),
+                task_index=source_index,
+                task_start_frame=entry["start_frame"],
+                task_duration_frames=entry["end_frame"] - entry["start_frame"],
+                fps=24.0,
+                generation_mode="reference",
+                window_member=index in windows,
+                **previous,
+            )
+            if lock and not prior:
+                audio_source = segment
+                if index in windows or lock[0][2] == "video":
+                    audio_source = graph.node(
+                        "easy h3ProjectStaticPrepare",
+                        id=f"tela_window_audio_{index}",
+                        project_static=media.out(0),
+                        task_start_frame=root_entry["start_frame"],
+                        task_duration_frames=duration,
+                        fps=24.0,
+                        window_audio_ranges=lock,
+                        **previous,
+                    )
+                prior["locked_audio"] = audio_source.out(8)
+            output = graph.node(
+                "easy multiTrackTaskOutput",
+                tracks_info=segment.out(1),
+                task_index=source_index,
+                prompt_format="default",
+            )
+            task = graph.node(
+                "easy telaTask",
+                model_loader=loader,
+                plan=dict(
+                    group_plan,
+                    ref_image_size=entry["task"]["content"].get("ref_image_size", "match"),
+                ),
+                text=output.out(1),
+                frames=output.out(3),
+                images=output.out(4),
+                audios=output.out(5),
+                videos=output.out(6),
+                **extra,
+                **prior,
+            )
+            prior = dict(prior_task=task.out(0), prior_refs=task.out(1))
+        result = graph.node("easy telaRender", model_loader=loader, task=task.out(0), refs=task.out(1))
+        saved = graph.node(
+            "easy telaArtifact",
+            project_name=project,
+            tracks_info=output_info,
+            task=task.out(0),
+            result=result.out(0),
+            project_save=save_mode,
+            reset_versions=save_mode == "override" and option("segment_count", -1) == -1,
+            last_segment=index == selected[-1][0],
+            timeline_frames=duration if preserve_timing else 0,
+        )
+        done = graph.node("easy telaRelease", result=result.out(0), project_name=saved.out(0))
+        previous = {"previous": done.out(0)}
+    full_locked_audio = media.out(8) if any(item["audio_locked"] for item in layout) else None
+    return io.NodeOutput(done.out(0), full_locked_audio, expand=graph.finalize())
+
+
 class EasyMultiTrackProject(io.ComfyNode):
     @classmethod
     def _sampling_plan_options(cls) -> list[str]:
@@ -1316,6 +1693,12 @@ class EasyMultiTrackProject(io.ComfyNode):
         uses_linked_prepare = is_link(selected_model_loader)
         if not uses_linked_prepare and not isinstance(selected_model_loader, dict):
             raise TypeError("model_loader must contain a FAST_MODEL_LOADER dictionary.")
+
+        hidden = getattr(cls, "hidden", None)
+        prompt = _first_input(getattr(hidden, "prompt", None)) or {}
+        policy = tela_policy(selected_model_loader, prompt)
+        if policy:
+            return _tela_project(kwargs, hidden, selected_model_loader, policy, prompt)
 
         model = None if uses_linked_prepare else selected_model_loader.get("model")
         clip = None if uses_linked_prepare else selected_model_loader.get("clip")

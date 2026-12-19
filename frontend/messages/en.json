@@ -211,6 +211,7 @@
     "applyPromptToAllConfirm": "Replace all",
     "taskNumber": "Segment {n}",
     "contextWindowContinuation": "Carry (%)",
+    "telaAnchorFrames": "Tela anchor (fr)",
     "contextWindowOverlap": "Overlap (fr)",
     "contextWindowUnavailable": "Context Window needs a preceding generated task and a long enough span. The two preceding tasks in an existing window group must have the same duration.",
     "taskMode": "Task mode",

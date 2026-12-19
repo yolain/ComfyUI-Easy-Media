@@ -1,0 +1,128 @@
+"""Easy Media Tela SDK, adapted from the FastUse v1 protocol. No ComfyUI or tensor dependencies."""
+
+from __future__ import annotations
+
+import hmac
+import os
+import secrets
+import time
+from pathlib import Path
+from typing import Callable
+
+from .client import MIN_VERSION, Client, TelaError, log
+from .profiles import profile, register_comfy_models_dir, register_upscaler
+from .references import References
+from .request import asset, build_request, request_loras
+from .service import active_job, ensure_ready, stop
+
+__all__ = [
+    "MIN_VERSION",
+    "Client",
+    "TelaError",
+    "asset",
+    "build_request",
+    "ensure_ready",
+    "register_comfy_models_dir",
+    "profile",
+    "release",
+    "render",
+    "stop",
+]
+__version__ = "1.0.0"
+_staging = Path("easy_media/.tela-staging")
+_signing_key = secrets.token_bytes(32)
+
+
+def _filename(p: dict, job_id: str, nonce: str) -> str:
+    # The result can pass through other nodes. Bind DELETE to the original server and job.
+    data = "\0".join((p["id"], p["endpoint"], job_id, nonce)).encode()
+    return nonce + "-" + hmac.digest(_signing_key, data, "sha256").hex() + ".mp4"
+
+
+def render(
+    engine: dict,
+    task: dict,
+    png: bytes | tuple[References, ...],
+    output_dir: str | Path,
+    interrupt: Callable[[], None],
+    progress: Callable[[int], None],
+) -> dict:
+    payload, warnings = build_request(engine, task, png)
+    p = profile(engine["profile"])
+    assets = []
+    registered = p.get("loras", {}).get(engine["model_id"], {})
+    for item in request_loras(engine, task):
+        if not any(
+            entry.get("model_only") is True
+            and entry.get("name") == item["name"]
+            and entry.get("mode") == item["mode"]
+            for entry in registered.values()
+        ):
+            raise ValueError(f"fast lorasLoader 请核对当前模型的 LoRA 映射 {item['name']}")
+        assets.append(("loras", item["name"]))
+    upscaler = task["upscale"]["model"] if task["upscale"] else None
+    if upscaler:
+        assets.append(("latent_upscale_models", upscaler))
+    root = Path(output_dir).resolve()
+    directory = root / _staging
+    if directory.resolve() != directory:
+        raise TelaError("Tela 暂存目录不能经过符号链接")
+    directory.mkdir(parents=True, exist_ok=True)
+    client = Client(p)
+    with active_job(client.endpoint):
+        if ensure_ready(client, payload["model"], interrupt, assets):
+            warnings.append("Tela 常驻策略或目录变更待重启，沿用当前服务。")
+        interrupt()
+        job_id = client.submit(payload)
+        log.info("Tela Project %s segment %s job %s", task["project_node_id"], task["segment_index"], job_id)
+        if "window" in task:
+            log.info(
+                "Tela %s frames=%s audio=%s sampler=%s steps=%s groups=%s %s",
+                job_id, task["frames"], payload["audio"], task["sampler"], len(task["sigmas"]) - 1,
+                len(png) if isinstance(png, tuple) else 1,
+                " ".join(option for option in payload["options"] if option.startswith(("window-", "ref-tokens="))),
+            )
+        deadline = time.monotonic() + p["job_timeout_s"]
+        name = _filename(p, job_id, secrets.token_hex(16))
+        dest = directory / name
+        partial = dest.with_suffix(".part")
+        try:
+            client.wait(job_id, deadline, interrupt, progress)
+            with partial.open("xb") as file:
+                client.download(job_id, file, deadline, interrupt)
+            interrupt()
+            os.replace(partial, dest)
+        except (TelaError, OSError) as exc:
+            raise TelaError(f"Tela {job_id} 渲染或下载失败 ({exc})，请核对该任务") from None
+        except BaseException:
+            log.warning("Tela 中断，尝试清理 %s", job_id)
+            try:
+                client.delete(job_id)
+            except TelaError as exc:
+                log.warning("Tela 中断，未能清理 %s (%s)，请稍后检查", job_id, exc)
+            raise
+        finally:
+            partial.unlink(missing_ok=True)
+        if upscaler and upscaler not in p.get("latent_upscalers", []):
+            try:
+                register_upscaler(p, upscaler)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                log.warning("Tela %s 自动登记放大模型失败 (%s)", p["id"], exc)
+                warnings.append(f"Tela 已完成渲染，未能保存放大模型 {upscaler} 到配置。")
+        return {
+            "version": 1,
+            "profile": p["id"],
+            "job_id": job_id,
+            "staged_path": (_staging / name).as_posix(),
+            "warnings": warnings,
+        }
+
+
+def release(result: dict) -> None:
+    p = profile(result["profile"])
+    path = Path(result["staged_path"])
+    nonce = path.name.partition("-")[0]
+    job_id = result["job_id"]
+    if result.get("version") != 1 or path.parent != _staging or path.name != _filename(p, job_id, nonce):
+        raise TelaError("无法确认本次渲染的服务和任务，已跳过清理")
+    Client(p).delete(job_id)
