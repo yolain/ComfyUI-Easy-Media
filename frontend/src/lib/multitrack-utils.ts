@@ -1910,8 +1910,13 @@ function normalizeTaskSegmentContent(content: MultiTrackSegment['content']): Mul
     ref_image_size: normalizeRefImageSize(content.ref_image_size),
     images: Array.isArray(content.images) ? content.images : [],
   }
-  if (content.context_overlap_frames !== undefined) {
-    normalized.context_overlap_frames = normalizeContextOverlapFrames(content.context_overlap_frames)
+  // Older Tela workflows stored the overlap as context_length.
+  const overlap = content.context_overlap_frames ?? (
+    content.context_length === undefined ? undefined : Number(content.context_length)
+  )
+  delete normalized.context_length
+  if (overlap !== undefined) {
+    normalized.context_overlap_frames = normalizeContextOverlapFrames(overlap)
   } else {
     delete normalized.context_overlap_frames
   }

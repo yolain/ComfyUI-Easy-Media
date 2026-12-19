@@ -2485,7 +2485,11 @@ def prepare_multitrack_project_media(
     shared_video: list[object] = []
     locked_audio: dict | None = None
     locked_audio_priority = 0
-    keep_window_audio_sources = any(len(group) > 1 for group in h3_context_window_groups(info))
+    # Separate shots can switch between a locked video soundtrack and a locked audio track.
+    keep_window_audio_sources = any(len(group) > 1 for group in h3_context_window_groups(info)) or any(
+        isinstance(track, dict) and track.get("type") == "video" and track.get("audio_locked") is True
+        for track in tracks
+    )
     locked_audio_sources: dict[str, dict] = {}
     shared_image_identities: set[tuple[str, str]] = set()
     shared_image_sources: list[tuple[str, str] | None] = []

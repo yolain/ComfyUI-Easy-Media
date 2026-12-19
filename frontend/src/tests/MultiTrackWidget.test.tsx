@@ -571,7 +571,7 @@ describe('MultiTrackWidget', () => {
     vi.mocked(loadBrowserVideoMetadata).mockResolvedValue({ duration: 1, width: 1920, height: 1080 })
   })
 
-  it('renders localized timeline markers after toggling joint decode', () => {
+  it.each([['zh', '01'], ['en', '01 (Joint)']])('renders %s timeline markers after toggling joint decode', (locale, label) => {
     const data = createDefaultTrackData()
     data.tracks[0].segments = [{
       id: 'joint-task', start_frame: 0, end_frame: 124, color: data.tracks[0].color,
@@ -580,7 +580,7 @@ describe('MultiTrackWidget', () => {
     const onChange = vi.fn()
     const props = {
       ...widgetProps(),
-      app: { ui: { settings: { settingsValues: { 'Comfy.Locale': 'zh' } } } } as ReactWidgetProps<TrackData>['app'],
+      app: { ui: { settings: { settingsValues: { 'Comfy.Locale': locale } } } } as ReactWidgetProps<TrackData>['app'],
       node: { widgets: [{ name: 'format', value: 'MiniMax' }] } as ReactWidgetProps<TrackData>['node'],
       onChange,
     }
@@ -591,7 +591,7 @@ describe('MultiTrackWidget', () => {
     const enabled = onChange.mock.lastCall?.[0] as TrackData
     expect(enabled.tracks[0].segments[0].content.joint_decode).toBe(true)
     view.rerender(<MultiTrackWidget {...props} value={enabled} />)
-    expect(screen.getByTestId('task-marker-labels').textContent).toBe('01（后解）')
+    expect(screen.getByTestId('task-marker-labels').textContent).toBe(label)
 
     fireEvent.click(screen.getByRole('button', { name: 'toggle joint decode' }))
     const disabled = onChange.mock.lastCall?.[0] as TrackData

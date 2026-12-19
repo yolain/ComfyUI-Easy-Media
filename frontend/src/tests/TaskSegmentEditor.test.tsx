@@ -280,6 +280,16 @@ describe('TaskSegmentEditor', () => {
     }
   })
 
+  it('hides Tela anchor frames on the context task', () => {
+    const root = taskSegment()
+    const child = secondTaskSegment()
+    child.content.task_mode = 'ref'
+    child.content.continuity_mode = 'context'
+    render(<TaskSegmentEditor format="MiniMax" segment={child} trackSegments={[root, child]}
+      onContentChange={vi.fn()} />)
+    expect(screen.queryByRole('spinbutton', { name: 'Tela anchor (fr)' })).toBeNull()
+  })
+
   it('edits the group settings on the starting task from a window child', () => {
     const data = createDefaultTrackData()
     const root = { ...taskSegment(), id: 'root', start_frame: 0, end_frame: 124 }

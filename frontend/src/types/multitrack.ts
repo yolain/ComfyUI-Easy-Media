@@ -61,6 +61,8 @@ export interface MultiTrackSegmentContent {
   context_overlap_frames?: number
   joint_decode?: boolean
   context_window_continuation?: number
+  /** Legacy Tela overlap, migrated on load. */
+  context_length?: number | string
   context_window_overlap?: number
   ref_image_size?: MultiTrackRefImageSize
   images?: MultiTrackTaskImage[]

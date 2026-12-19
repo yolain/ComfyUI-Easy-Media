@@ -2321,6 +2321,14 @@ describe('multitrack utilities', () => {
     expect('context_overlap_frames' in normalizedLegacy.tracks[0].segments[0].content).toBe(false)
     expect('joint_decode' in normalizedLegacy.tracks[0].segments[0].content).toBe(false)
 
+    const tela = legacy.tracks[0].segments[0].content
+    tela.context_length = '39'
+    const migrated = normalizeTrackData(legacy).tracks[0].segments[0].content
+    expect(migrated.context_overlap_frames).toBe(39)
+    expect(migrated).not.toHaveProperty('context_length')
+    tela.context_overlap_frames = 90
+    expect(normalizeTrackData(legacy).tracks[0].segments[0].content.context_overlap_frames).toBe(90)
+
     const data = createDefaultTrackData()
     data.tracks[0].segments = [
       {
