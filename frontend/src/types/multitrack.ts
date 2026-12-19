@@ -59,6 +59,7 @@ export interface MultiTrackSegmentContent {
   task_mode?: MultiTrackTaskMode
   continuity_mode?: MultiTrackContinuityMode
   context_window_continuation?: number
+  context_length?: number
   context_window_overlap?: number
   ref_image_size?: MultiTrackRefImageSize
   images?: MultiTrackTaskImage[]
