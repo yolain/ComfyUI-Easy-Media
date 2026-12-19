@@ -1175,25 +1175,6 @@ export function TaskSegmentEditor({
               </div>
             </div>
           )}
-          {format === 'MiniMax' && mode === 'ref' && continuityMode === 'context'
-            && !hasMixedContinuity && !windowRoot && (taskIndex > 0 || hasSelectedContinuityTargets) && (
-            <div className="flex shrink-0 items-center gap-2 border-t border-border px-3 py-2">
-              <span className="text-xs text-muted-foreground">{t('multitrack.telaAnchorFrames')}</span>
-              <NumberInput
-                key={segment.id}
-                aria-label={t('multitrack.telaAnchorFrames')}
-                className="w-24"
-                value={segment.content.context_length ?? 39}
-                min={5}
-                max={56}
-                step={17}
-                commitOnBlur
-                onChange={(next) => handleDropdownContentChange({
-                  context_length: 5 + Math.round((next - 5) / 17) * 17,
-                })}
-              />
-            </div>
-          )}
           {windowRoot && (windowRoot.id === segment.id || onTrackSegmentsContentChange) && (
             <div className="flex shrink-0 flex-nowrap items-center gap-4 overflow-x-auto border-t border-border px-3 py-2">
               {([

@@ -280,18 +280,14 @@ describe('TaskSegmentEditor', () => {
     }
   })
 
-  it('edits Tela anchor frames on the context task', () => {
+  it('hides Tela anchor frames on the context task', () => {
     const root = taskSegment()
     const child = secondTaskSegment()
     child.content.task_mode = 'ref'
     child.content.continuity_mode = 'context'
-    const onContentChange = vi.fn()
     render(<TaskSegmentEditor format="MiniMax" segment={child} trackSegments={[root, child]}
-      onContentChange={onContentChange} />)
-    const input = screen.getByRole('spinbutton', { name: 'Tela anchor (fr)' })
-    expect((input as HTMLInputElement).value).toBe('39')
-    fireEvent.keyDown(input, { key: 'ArrowUp' })
-    expect(onContentChange).toHaveBeenCalledWith({ context_length: 56 })
+      onContentChange={vi.fn()} />)
+    expect(screen.queryByRole('spinbutton', { name: 'Tela anchor (fr)' })).toBeNull()
   })
 
   it('edits the group settings on the starting task from a window child', () => {
