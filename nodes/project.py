@@ -52,7 +52,7 @@ from ..utils.h3_project import (
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.h3_tela import (
     encode_tela_references, tela_audio_lock, tela_engine, tela_policy, tela_task, tela_versions,
-    tela_extend_task, tela_previous_video,
+    tela_extend_task, tela_previous_video, tela_second_loader,
 )
 from ..utils.minimax import flatten_media_inputs
 from ..utils.models import detect_turbo_lora_from_prompt, detect_turbo_model
@@ -1362,7 +1362,7 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
         if second is not None:
             if tela_policy(second, prompt) is None:
                 raise ValueError("Tela 严格匹配需要二阶也使用 Tela 模型加载器。")
-            extra["second"] = second
+            extra["second"] = tela_second_loader(second, prompt)
 
     size = [int(info["width"]), int(info["height"])]
     target = list(

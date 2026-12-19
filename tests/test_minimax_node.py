@@ -7822,7 +7822,7 @@ def test_tela_expansion(monkeypatch, tmp_path, mode, source, target):
         assert task["upscale"]["denoise"] == 0.6316
         loader["engine"]["two_stage_policy"] = plan["policy"] = "strict"
         other = {"engine": dict(loader["engine"], loras=[{}], attention={})}
-        with pytest.raises(ValueError, match="loras, attention"):
+        with pytest.raises(ValueError, match="无法严格匹配 attention"):
             project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [torch.zeros(1, 16, 16, 3)], [other])
     elif mode == "selflift":
         assert task["upscale"]["steps"] == [4, 2] and task["sampler"] == "euler"
@@ -8362,6 +8362,39 @@ def test_tela_minimum_version(monkeypatch, version, supported):
     else:
         with pytest.raises(sdk.TelaError, match=">= 0.5.23"):
             client.check()
+
+
+@pytest.mark.parametrize("mode", ["dual", "selflift"])
+def test_tela_strict_shares_main_loras(monkeypatch, mode):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _tela_inputs()
+    loader = inputs["model_loader"][0]
+    prompt = {
+        "11": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["26", 0]}},
+        "26": {"class_type": "fast telaConfig", "inputs": {"enabled": True}},
+        "10": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["11", 0]}},
+        "21": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["22", 0]}},
+        "22": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["11", 0]}},
+    }
+    monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(
+        unique_id=["24"], prompt=[prompt]), raising=False)
+    monkeypatch.setattr(project, "detect_turbo_lora_from_prompt", lambda *_: types.SimpleNamespace(is_turbo=True))
+    inputs.update(model_loader=[["10", 0]], model_loader_2nd=[["21", 0]], sampling_mode=[mode],
+                  upscale_by=[1.4], upscale_model=["up.safetensors"])
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    args = next(n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    assert args["second"] == ["11", 0]
+    assert args["model_loader"] == ["10", 0]
+    main = dict(name="main.safetensors", strength=0.75, mode="branch")
+    second = {"engine": dict(loader["engine"], loras=[dict(main, name="other.safetensors")])}
+    for stack in ([], [main]):
+        loader["engine"]["loras"] = stack
+        task = project.tela_task(args["plan"], loader, second, "shot", 124)
+        options = sdk.build_request(loader["engine"], task, b"png")[0]["options"]
+        expected = ["lora=none"] + (["lora=main.safetensors:0.75:branch"] if stack else [])
+        assert [o for o in options if o.startswith("lora=")] == expected
+    assert second["engine"]["loras"][0]["name"] == "other.safetensors"
 
 
 def test_tela_lora_stack_is_per_request(monkeypatch):

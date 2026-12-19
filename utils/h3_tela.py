@@ -143,6 +143,22 @@ def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
     return None
 
 
+def tela_second_loader(loader: Any, prompt: dict[str, Any]) -> Any:
+    """Skip second-pass LoRA nodes before FastUse resolves their unused weights."""
+    seen = set()
+    while isinstance(loader, (tuple, list)) and len(loader) == 2 and loader[1] == 0:
+        key = str(loader[0])
+        node = prompt.get(key, {})
+        if node.get("class_type") != "fast lorasLoader":
+            break
+        if key in seen:
+            raise ValueError("模型加载器存在循环连接")
+        seen.add(key)
+        inputs = node.get("inputs", {})
+        loader = inputs.get("模型加载器", inputs.get("model_loader"))
+    return loader
+
+
 def tela_task(
     plan: dict[str, Any], loader: dict[str, Any], second: dict[str, Any] | None, prompt: str, frames: int
 ) -> dict[str, Any]:
@@ -198,7 +214,7 @@ def tela_task(
         if second is not None and policy == "strict":
             other = tela_engine(second)
             differences.extend(
-                k for k in ("profile", "model_id", "loras", "attention") if other.get(k) != engine.get(k)
+                k for k in ("profile", "model_id", "attention") if other.get(k) != engine.get(k)
             )
         upscale = {"model": plan["upscaler"]}
         if mode == "dual" and "split_step" not in preset:
