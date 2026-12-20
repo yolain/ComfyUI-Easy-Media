@@ -218,7 +218,7 @@
     "jointTaskSuffix": "{n}",
     "contextOverlapFrames": "重叠帧数",
     "contextOverlapFramesTooltip": "上下文或漂移控制模式继承上一段的 H3 网格重叠帧数（默认 22 帧）。",
-    "jointDecode": "启用联合解码",
+    "jointDecode": "启用后解码",
     "jointDecodeTooltip": "保留采样完成的完整音视频潜空间，生成阶段使用 TAE 快速预览，合并时使用正式 VAE 对兼容的连续链统一解码。",
     "mixedValue": "混合",
     "contextWindowContinuation": "动作接续 (%)",

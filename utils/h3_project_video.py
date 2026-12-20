@@ -10,20 +10,21 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from ..modules.motion_context.core import AUDIO_HZ, FPS, trim_motion_context_latent
+from .h3_conditioning_cache import load_project_conditioning
 from .h3_project import (
     _frame_value,
     _load_h3_manifest,
     _project_child_path,
     choose_h3_generation,
     h3_project_directory,
+    h3_artifact_file_sha256,
+    h3_latent_stream_summary,
     h3_project_task_layout,
     h3_window_layout_matches,
     load_h3_latent,
     publish_h3_project_artifacts,
     save_h3_latent,
 )
-from .minimax import H3_VAE_FRAME_REMAINDER, H3_VAE_TOKENS_PER_CHUNK
 from .video import ffprobe_info, render_single_video_segment_with_ffmpeg
 
 if TYPE_CHECKING:
@@ -75,56 +76,24 @@ def load_h3_project_video_paths(
     ]
 
 
-def _replacement_context(
-    project_dir: Path,
-    previous_filename: str | None,
-    latent: dict[str, Any],
-) -> dict[str, Any]:
-    from comfy.nested_tensor import NestedTensor
-
-    samples = latent.get("samples")
-    joint_av = getattr(samples, "is_nested", False)
-    if joint_av:
-        streams = tuple(samples.unbind())
-        if len(streams) != 2:
-            raise ValueError("The joint H3 latent must contain both video and audio streams")
-        video, audio = streams
-    else:
-        video = samples
-        audio = None
-    if (
-        not isinstance(video, torch.Tensor) or getattr(video, "is_nested", False)
-        or video.ndim != 5 or video.shape[1] != 24
-    ):
-        raise ValueError("The H3 video stream must have shape [B, 24, T, H, W]")
-    if not joint_av:
-        missing_audio = "Supply a joint H3 AV latent when the segment has no saved audio context"
-        if not previous_filename:
-            raise ValueError(missing_audio)
-        try:
-            previous_path = _project_child_path(project_dir, previous_filename)
-        except FileNotFoundError as error:
-            raise ValueError(missing_audio) from error
-        saved = load_h3_latent(previous_path)["samples"]
-        streams = tuple(saved.unbind()) if getattr(saved, "is_nested", False) else ()
-        if len(streams) != 2:
-            raise ValueError(missing_audio)
-        audio = streams[1]
-    if (
-        not isinstance(audio, torch.Tensor) or getattr(audio, "is_nested", False)
-        or audio.ndim != 4 or audio.shape[1:3] != (32, 2)
-    ):
-        raise ValueError("The H3 audio stream must have shape [B, 32, 2, T]")
-    if (
-        video.shape[0] != 1 or audio.shape[0] != 1
-        or video.shape[2] % H3_VAE_TOKENS_PER_CHUNK != 2
-    ):
-        raise ValueError("Supply one H3 latent per video, aligned to the H3 temporal grid")
-    context_frames = H3_VAE_FRAME_REMAINDER if video.shape[2] == 2 else 22
-    if audio.shape[-1] < round(context_frames * AUDIO_HZ / FPS):
-        raise ValueError("The H3 audio stream is too short for the segment context")
-    return trim_motion_context_latent(
-        {**latent, "samples": NestedTensor((video, audio))}, context_frames,
+def load_h3_project_segment(
+    project_name: str, segment_number: int,
+) -> tuple[Path, dict[str, Any] | None, list[Any] | None, int, int, int]:
+    directory, manifest = _load_h3_manifest(project_name)
+    _, _, _, version = _active_video_generations(manifest, segment_number, 1)[0]
+    path = _project_child_path(directory, version["video"])
+    info = ffprobe_info(str(path))
+    width, height, frames = (int(info.get(key) or 0) for key in ("width", "height", "frame_count"))
+    if min(width, height, frames) <= 0:
+        raise ValueError(f"Unable to probe dimensions or frame count for {path.name}")
+    stage = "render" if version.get("joint_decode") is True else "context"
+    latent = version.get(f"{stage}_latent")
+    conditioning = version.get(f"{stage}_conditioning")
+    return (
+        path,
+        load_h3_latent(_project_child_path(directory, latent)) if latent else None,
+        load_project_conditioning(_project_child_path(directory, conditioning)) if conditioning else None,
+        width, height, frames,
     )
 
 
@@ -132,10 +101,9 @@ def _stage_replacement_video(
     video: Input.Video, original: Path, locked_audio: Path | None, staged: Path,
 ) -> None:
     info = ffprobe_info(str(original))
-    frame_count = info.get("frame_count")
     fps = info.get("fps")
     width, height = info.get("width"), info.get("height")
-    if not frame_count or not fps or not width or not height:
+    if not fps or not width or not height:
         raise ValueError(f"Unable to determine the original timing and dimensions of {original.name}")
 
     from comfy_api.latest import InputImpl, Types
@@ -152,7 +120,7 @@ def _stage_replacement_video(
                 source_info = raw_info
                 if (
                     locked_audio is None and source.suffix.lower() == ".mp4"
-                    and raw_info.get("frame_count") == frame_count
+                    and raw_info.get("frame_count")
                     and raw_info.get("fps") == fps
                     and dimensions == (width, height)
                 ):
@@ -167,8 +135,9 @@ def _stage_replacement_video(
         source_info = ffprobe_info(str(source))
     input_fps = source_info.get("fps")
     input_frames = source_info.get("frame_count")
-    if not input_fps or not input_frames or round(input_frames / input_fps * fps) < frame_count:
-        raise ValueError(f"Replacement video is too short for {original.name} ({frame_count} frames)")
+    if not input_fps or not input_frames:
+        raise ValueError(f"Unable to determine replacement video duration for {original.name}")
+    frame_count = max(1, round(input_frames / input_fps * fps))
     result = render_single_video_segment_with_ffmpeg(
         str(source), 0, frame_count, fps, width, height, "pad",
         audio_source=str(locked_audio) if locked_audio is not None else None,
@@ -185,7 +154,7 @@ def save_h3_project_videos(
     segment_count: int,
     videos: list[Input.Video],
     *,
-    project_save: str = "new",
+    project_save: str = "override",
     latents: list[dict[str, Any]] | None = None,
 ) -> int:
     """Save generations in segment order and publish the batch together."""
@@ -218,7 +187,7 @@ def save_h3_project_videos(
         if isinstance(segment, dict) and isinstance(segment.get("generations"), dict)
         for generation in segment["generations"].values()
         if isinstance(generation, dict)
-        for field in ("video", "render_latent", "context_latent", "context_latent_low")
+        for field in ("video", "render_latent", "context_latent", "context_latent_low", "render_conditioning", "context_conditioning")
         if isinstance(generation.get(field), str) and generation[field]
     )
     now = time.time()
@@ -234,11 +203,9 @@ def save_h3_project_videos(
                     project_dir, index, override=False,
                     preserve_generations=(int(version) for version in versions if version.isdecimal()),
                 ))
-                generation = {
-                    field: source_generation[field]
-                    for field in ("continuity_mode", "task_mode", "sampling_pass", "seed", "source_task_index", "window_members")
-                    if field in source_generation
-                }
+                generation = dict(source_generation)
+                for field in ("render_latent", "render_latent_hash", "latent_streams", "render_context_frames"):
+                    generation.pop(field, None)
                 versions[key] = generation
                 segment["active_generation"] = int(key)
             filename = f"video_{index}_{key}.mp4"
@@ -260,30 +227,35 @@ def save_h3_project_videos(
             _stage_replacement_video(videos[position], original, locked_audio, staging / filename)
             artifacts[destination] = staging / filename
             generation["video"] = filename
-            if source_generation.get("joint_decode") is True or source_generation.get("render_latent"):
-                # The edited video is now the authoritative export source. Keep the
-                # original latent and context available to project recovery tools.
+            if latents is None:
+                # A video-only edit must not decode the old render over the replacement.
                 generation["joint_decode"] = False
-            if latents is not None:
-                latent_filename = f"context_latent_{index}_{key}.safetensors"
+            else:
+                latent = latents[position]
+                samples = latent.get("samples")
+                if getattr(samples, "is_nested", False):
+                    streams = tuple(samples.unbind())
+                    if len(streams) != 2:
+                        raise ValueError("The joint H3 latent must contain both video and audio streams")
+                    samples = streams[0]
+                if not isinstance(samples, torch.Tensor) or samples.ndim != 5:
+                    raise ValueError("The H3 video stream must be a 5D tensor")
+                latent_filename = f"render_latent_{index}_{key}.safetensors"
                 destination = project_dir / latent_filename
-                previous_filename = source_generation.get("context_latent")
-                previous_path = (project_dir / previous_filename).resolve() if previous_filename else None
-                resolved_destination = destination.resolve()
-                owns_context = not create_generation and previous_path == resolved_destination
-                if artifact_references[resolved_destination] > int(owns_context):
-                    raise ValueError(f"Project context {latent_filename} is shared with another generation")
-                context = _replacement_context(project_dir, previous_filename, latents[position])
-                save_h3_latent(context, staging / latent_filename)
-                artifacts[destination] = staging / latent_filename
-                generation["context_latent"] = latent_filename
-                generation.pop("context_latent_low", None)
-                # The trimmed replacement context cannot resume an old sampling pass.
-                if generation.get("sampling_pass") == "first":
-                    generation["sampling_pass"] = "single"
-                    generation.pop("first_pass_full_span", None)
-            elif create_generation:
-                for field in ("context_latent", "context_latent_low"):
+                owns_render = not create_generation and source_generation.get("render_latent") == latent_filename
+                if artifact_references[destination.resolve()] > int(owns_render):
+                    raise ValueError(f"Project latent {latent_filename} is shared with another generation")
+                staged = staging / latent_filename
+                save_h3_latent(latent, staged)
+                artifacts[destination] = staged
+                generation["render_latent"] = latent_filename
+                generation["render_latent_hash"] = h3_artifact_file_sha256(staged)
+                generation["latent_streams"] = h3_latent_stream_summary(latent)["streams"]
+                if source_generation.get("render_context_frames"):
+                    generation["render_context_frames"] = source_generation["render_context_frames"]
+            if create_generation:
+                for field in ("context_latent", "context_latent_low", "context_conditioning", "render_conditioning"):
+                    generation.pop(field, None)
                     previous_filename = source_generation.get(field)
                     if not previous_filename:
                         continue

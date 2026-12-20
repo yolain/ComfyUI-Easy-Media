@@ -1683,7 +1683,7 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
         done = graph.node("easy telaRelease", result=result.out(0), project_name=saved.out(0))
         previous = {"previous": done.out(0)}
     full_locked_audio = media.out(8) if any(item["audio_locked"] for item in layout) else None
-    return io.NodeOutput(done.out(0), full_locked_audio, expand=graph.finalize())
+    return io.NodeOutput(done.out(0), full_locked_audio, start + 1, len(selected), expand=graph.finalize())
 
 
 class EasyMultiTrackProject(io.ComfyNode):
@@ -1861,6 +1861,8 @@ class EasyMultiTrackProject(io.ComfyNode):
             outputs=[
                 io.String.Output("PROJECT_NAME"),
                 io.Audio.Output("LOCKED_AUDIO"),
+                io.Int.Output("SEGMENT_NUMBER"),
+                io.Int.Output("SEGMENT_COUNT"),
             ],
         )
 
@@ -3690,6 +3692,8 @@ class EasyMultiTrackProject(io.ComfyNode):
                 "seed": first_pass_seed,
                 "sampling_pass": completed_sampling_pass,
             }
+            if not audio_only:
+                artifact_inputs["conditioning"] = second_pass_positive if run_second_pass else positive
             if save_context_frames != H3_CONTEXT_SOURCE_FRAMES:
                 artifact_inputs["context_length"] = str(save_context_frames)
             timing_metadata = (
@@ -3756,6 +3760,8 @@ class EasyMultiTrackProject(io.ComfyNode):
         return io.NodeOutput(
             last_project_output,
             full_locked_audio,
+            segment_start_number,
+            segment_total,
             expand=_timed_h3_project_graph(graph, safe_project_name, segment_nodes),
         )
 
@@ -3928,14 +3934,10 @@ class EasyMultiTrackProjectVideoCombine(io.ComfyNode):
         )
 
 
-def _project_video_range_inputs() -> list[io.Input]:
+def _project_segment_inputs() -> list[io.Input]:
     return [
         io.String.Input("project_name", default=""),
-        io.Int.Input("segment_start_number", default=1, min=1, max=0x7FFFFFFF, step=1),
-        io.Int.Input(
-            "segment_count", default=-1, min=-1, max=0x7FFFFFFF, step=1,
-            tooltip="Maximum segment range from the start number. Use -1 for all remaining segments.",
-        ),
+        io.Int.Input("segment_number", default=1, min=1, max=0x7FFFFFFF, step=1),
     ]
 
 
@@ -3944,15 +3946,17 @@ class EasyGetVideosFromProject(io.ComfyNode):
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="easy getVideosFromProject",
-            display_name="Get Videos from Project",
+            display_name="Get Video from Project",
             category="EasyUse/MultiTrackEditor",
-            description="Output the active H3 project videos in segment order and pass through the project and segment range.",
-            inputs=_project_video_range_inputs(),
+            description="Read the selected version of a single project segment.",
+            inputs=_project_segment_inputs(),
             outputs=[
-                io.Video.Output("VIDEO", is_output_list=True),
-                io.String.Output("project_name"),
-                io.Int.Output("segment_start_number"),
-                io.Int.Output("segment_count"),
+                io.Video.Output("VIDEO"),
+                io.Latent.Output("LATENT"),
+                io.Conditioning.Output("CONDITIONING"),
+                io.Int.Output("width"),
+                io.Int.Output("height"),
+                io.Int.Output("frames"),
             ],
             not_idempotent=True,
         )
@@ -3962,12 +3966,16 @@ class EasyGetVideosFromProject(io.ComfyNode):
         return float("nan")
 
     @classmethod
-    def execute(cls, project_name: str, segment_start_number: int, segment_count: int) -> io.NodeOutput:
-        from ..utils.h3_project_video import load_h3_project_video_paths
+    def execute(cls, project_name: str, segment_number: int) -> io.NodeOutput:
+        from ..utils.h3_project_video import load_h3_project_segment
 
-        paths = load_h3_project_video_paths(project_name, segment_start_number, segment_count)
-        videos = [InputImpl.VideoFromFile(str(path)) for path in paths]
-        return io.NodeOutput(videos, project_name, segment_start_number, segment_count)
+        path, latent, conditioning, width, height, frames = load_h3_project_segment(project_name, segment_number)
+        return io.NodeOutput(
+            InputImpl.VideoFromFile(str(path)),
+            latent if latent is not None else ExecutionBlocker(None),
+            conditioning if conditioning is not None else ExecutionBlocker(None),
+            width, height, frames,
+        )
 
 
 class EasySaveVideosToProject(io.ComfyNode):
@@ -3975,27 +3983,17 @@ class EasySaveVideosToProject(io.ComfyNode):
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="easy saveProjectVideos",
-            display_name="Save Videos to Project",
+            display_name="Save Video to Project",
             category="EasyUse/MultiTrackEditor",
-            description="Save H3 project videos as new versions or overwrite the active versions.",
+            description="Replace the selected version or create a new version of one project segment.",
             inputs=[
-                io.Video.Input("video", tooltip="One replacement video per segment, in project order."),
-                io.Latent.Input(
-                    "latent", optional=True,
-                    tooltip=(
-                        "H3 video or joint audiovisual latent per replacement video. "
-                        "A video latent reuses the saved H3 audio context."
-                    ),
-                ),
-                *_project_video_range_inputs(),
-                io.Combo.Input(
-                    "project_save", options=["new", "override"], default="new", optional=True,
-                    tooltip="Save a new version or overwrite the active version of each segment.",
-                ),
+                io.Video.Input("video"),
+                io.Latent.Input("latent", optional=True, tooltip="Full render latent for this version."),
+                *_project_segment_inputs(),
+                io.Combo.Input("project_save", options=["override", "new"], default="override"),
             ],
             hidden=[io.Hidden.extra_pnginfo],
             outputs=[io.String.Output("project_name")],
-            is_input_list=True,
             is_output_node=True,
             not_idempotent=True,
         )
@@ -4006,26 +4004,15 @@ class EasySaveVideosToProject(io.ComfyNode):
 
     @classmethod
     def execute(
-        cls,
-        video: list[Input.Video],
-        project_name: list[str],
-        segment_start_number: list[int],
-        segment_count: list[int],
-        latent: list[dict[str, Any]] | None = None,
-        project_save: list[str] | None = None,
+        cls, video: Input.Video, project_name: str, segment_number: int,
+        project_save: str = "override", latent: dict[str, Any] | None = None,
     ) -> io.NodeOutput:
         from ..utils.h3_project_video import save_h3_project_videos
 
-        save_modes = ["new"] if project_save is None else project_save
-        if any(len(value) != 1 for value in (project_name, segment_start_number, segment_count, save_modes)):
-            raise ValueError("Save Videos to Project accepts one project, segment range, and save mode per run")
-        safe_name = safe_h3_project_name(project_name[0])
+        safe_name = safe_h3_project_name(project_name)
         index = save_h3_project_videos(
-            safe_name, segment_start_number[0], segment_count[0], video,
-            project_save=save_modes[0], latents=latent,
+            safe_name, segment_number, 1, [video], project_save=project_save,
+            latents=[latent] if latent is not None else None,
         )
-        # The combine widget reloads the whole project once the batch is published.
-        notify_multitrack_project_refresh(
-            getattr(cls, "hidden", None), safe_name, "after_save", index
-        )
+        notify_multitrack_project_refresh(getattr(cls, "hidden", None), safe_name, "after_save", index)
         return io.NodeOutput(safe_name)
