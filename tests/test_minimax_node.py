@@ -8205,6 +8205,20 @@ def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
         composed.unlink(missing_ok=True)
 
 
+@pytest.mark.parametrize(("enabled", "policy", "expected"), [
+    (False, "共用主分支", None),
+    (True, "严格匹配", "strict"),
+    (True, "共用主分支", "tela_shared"),
+])
+def test_tela_fastuse_prompt_fields(monkeypatch, enabled, policy, expected):
+    project = _load_minimax_node(monkeypatch)._project_module
+    graph = {
+        "1": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["2", 0]}},
+        "2": {"class_type": "fast telaConfig", "inputs": {"启用Tela": enabled, "两阶段策略": policy}},
+    }
+    assert project.tela_policy(["1", 0], graph) == expected
+
+
 def test_tela_split_and_loader_guards(monkeypatch):
     project = _load_minimax_node(monkeypatch)._project_module
     inputs = _tela_inputs()
