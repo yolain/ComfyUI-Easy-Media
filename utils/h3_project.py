@@ -1881,6 +1881,10 @@ def _resolve_h3_combine_clips(
             source_end = max(source_start + 1, min(source_count, int(clip.get("source_end_frame", source_count))))
         except (TypeError, ValueError, OverflowError) as error:
             raise ValueError(f"H3 project segment {index} has invalid trim frames") from error
+        # Preserve explicit timeline trims on regeneration, but expand an
+        # untrimmed snapshot to the newly selected version's full duration.
+        if source_start == 0 and clip.get("source_end_frame") == clip.get("source_frame_count"):
+            source_start, source_end = 0, source_count
         duration = source_end - source_start
         source_path = output_dir / selected_file["file_path"]
         # Match the selected video file back to its manifest generation entry.

@@ -1034,7 +1034,7 @@ describe('ProjectVideoCombineWidget', () => {
             file_path: alternatePath,
             file_name: 'video_0_2.mp4',
             media_revision: '1000000002',
-            source_frame_count: 96,
+            source_frame_count: 196,
             continuity_mode: 'context_swap',
           },
           {
@@ -1077,8 +1077,8 @@ describe('ProjectVideoCombineWidget', () => {
         file_path: alternatePath,
         file_name: 'video_0_2.mp4',
         media_revision: '1000000002',
-        source_end_frame: 96,
-        source_frame_count: 96,
+        source_end_frame: 196,
+        source_frame_count: 196,
         continuity_mode: 'context_swap',
       })],
     })
@@ -1197,7 +1197,7 @@ describe('ProjectVideoCombineWidget', () => {
     await waitFor(() => expect(props.onChange).toHaveBeenCalledWith(expect.objectContaining({
       auto_combine: false,
       updated_at: 123,
-      clips: [expect.objectContaining({ ...alternate, source_start_frame: 12, source_end_frame: 96, video_files: [alternate] })],
+      clips: [expect.objectContaining({ ...alternate, source_start_frame: 0, source_end_frame: 96, video_files: [alternate] })],
     })))
     expect(api.fetchApi).toHaveBeenCalledWith('/easy-media/project/video', {
       method: 'DELETE',

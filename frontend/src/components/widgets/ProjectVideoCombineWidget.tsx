@@ -246,14 +246,15 @@ function projectVideoFiles(clip: ProjectClip): ProjectVideoFile[] {
 
 function selectProjectVideoFile(clip: ProjectClip, file: ProjectVideoFile): ProjectClip {
   const sourceFrameCount = Math.max(MIN_CLIP_FRAMES, file.source_frame_count)
-  const sourceStartFrame = Math.min(clip.source_start_frame, sourceFrameCount - 1)
+  const changed = file.file_path !== clip.file_path || file.media_revision !== clip.media_revision
+  const sourceStartFrame = changed ? 0 : Math.min(clip.source_start_frame, sourceFrameCount - 1)
   return {
     ...clip,
     file_path: file.file_path,
     file_name: file.file_name,
     media_revision: file.media_revision,
     source_start_frame: sourceStartFrame,
-    source_end_frame: Math.max(sourceStartFrame + 1, Math.min(clip.source_end_frame, sourceFrameCount)),
+    source_end_frame: changed ? sourceFrameCount : Math.max(sourceStartFrame + 1, Math.min(clip.source_end_frame, sourceFrameCount)),
     source_frame_count: sourceFrameCount,
     continuity_mode: file.continuity_mode ?? clip.continuity_mode,
     joint_decode: file.joint_decode ?? (file.file_path === clip.file_path && clip.joint_decode === true),

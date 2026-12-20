@@ -843,7 +843,7 @@ def test_compose_h3_project_video_uses_selected_file_for_same_index(monkeypatch,
     manifest["segments"]["0"]["updated_at"] = 100.0
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     monkeypatch.setattr("utils.h3_project.folder_paths.get_output_directory", lambda: str(tmp_path))
-    monkeypatch.setattr("utils.video.ffprobe_info", lambda _path: {"frame_count": 120})
+    monkeypatch.setattr("utils.video.ffprobe_info", lambda path: {"frame_count": 196 if Path(path) == alternate else 120})
     captured = {}
 
     def fake_merge(segments, total_length, frame_rate, width, height):
@@ -859,9 +859,11 @@ def test_compose_h3_project_video_uses_selected_file_for_same_index(monkeypatch,
             "updated_at": 100.0,
             "source_start_frame": 0,
             "source_end_frame": 120,
+            "source_frame_count": 120,
         }],
     })
 
+    assert captured["segments"][0]["end_frame"] == 196
     assert captured["segments"][0]["source"] == str(alternate)
     assert captured["segments"][0]["audio_locked"] is True
     assert captured["segments"][0]["audio_source"] == str(alternate_audio)
@@ -1128,3 +1130,34 @@ def test_h3_context_overlap_and_joint_decode_validation_and_snapshot():
     assert compact[0]["joint_decode"] is True
     assert compact[1]["context_overlap_frames"] == 56
     assert compact[1]["joint_decode"] is True
+
+
+def test_merge_selected_longer_version_real_ffmpeg(monkeypatch, tmp_path):
+    import shutil
+    import subprocess
+
+    from utils import video
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and ffprobe required")
+    directory = _write_render_project(tmp_path)
+    monkeypatch.setattr("utils.h3_project.folder_paths.get_output_directory", lambda: str(tmp_path))
+    monkeypatch.setattr(video.folder_paths, "get_temp_directory", lambda: str(tmp_path), raising=False)
+    manifest_path = directory / "project.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.update(width=64, height=64, task_segments=[])
+    versions = manifest["segments"]["0"]["generations"]
+    versions["1"].pop("locked_audio")
+    versions["2"] = {"video": "video_0_2.mp4"}
+    manifest_path.write_text(json.dumps(manifest))
+    for name, count in (("video_0_1", 8), ("video_0_2", 31), ("video_1_1", 12)):
+        subprocess.run([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=24",
+            "-frames:v", str(count), "-c:v", "mpeg4", str(directory / f"{name}.mp4"),
+        ], check=True)
+    data = load_h3_project_data("demo")
+    clip = data["clips"][0]
+    assert clip["source_end_frame"] == 8
+    clip["file_path"] = (directory / "video_0_2.mp4").relative_to(tmp_path).as_posix()
+    output = compose_h3_project_video("demo", data)
+    assert video.ffprobe_info(str(output))["frame_count"] == 43
