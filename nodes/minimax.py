@@ -64,6 +64,7 @@ from ..utils.h3_conditioning_cache import (
     load_h3_conditioning_cache,
     prepare_h3_conditioning_cache_pool,
     save_h3_conditioning_cache,
+    save_project_conditioning,
     stage_h3_conditioning_cache,
     touch_h3_conditioning_cache,
 )
@@ -3196,7 +3197,10 @@ class EasyTelaArtifact(io.ComfyNode):
                 for number in obsolete:
                     if not number.isdecimal():
                         continue
-                    for prefix in ("video", "audio", "locked_audio", "context_latent", "context_latent_low"):
+                    for prefix in (
+                        "video", "audio", "locked_audio", "context_latent", "context_latent_low",
+                        "render_latent", "render_conditioning", "context_conditioning",
+                    ):
                         for path in directory.glob(f"{prefix}_{index}_{number}.*"):
                             if path != target:
                                 path.unlink()
@@ -3253,6 +3257,7 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 io.Boolean.Input("geiru_drop", default=False, optional=True),
                 io.Int.Input("geiru_context_frames", default=0, min=0, optional=True),
                 io.Latent.Input("render_latent", optional=True),
+                io.Conditioning.Input("conditioning", optional=True),
                 io.String.Input("context_length", default="22", optional=True),
                 io.String.Input("joint_metadata", default="", optional=True),
                 io.String.Input("preview_decoder", default="", optional=True),
@@ -3293,6 +3298,7 @@ class EasyH3ProjectArtifact(io.ComfyNode):
         audio_vae: Any | None = None,
         render_trim_frames: int = 0,
         render_valid_frames: int | None = None,
+        conditioning: list[Any] | None = None,
     ) -> io.NodeOutput:
         del previous
         safe_name = safe_h3_project_name(project_name)
@@ -3468,7 +3474,8 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                     if isinstance(parent_versions, dict):
                         parent_manifest = parent_versions.get(str(prev_active))
             protected = {
-                "render_context_frames", "context_latent", "context_latent_low", "video", "audio", "render_latent",
+                "render_conditioning", "context_conditioning", "render_context_frames",
+                "context_latent", "context_latent_low", "video", "audio", "render_latent",
                 "render_latent_hash", "parent_segment_index", "parent_generation_id", "parent_render_latent_hash",
                 "continuity_mode",
             }
@@ -3496,6 +3503,12 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                     generation_manifest["video_vae_id"] = h3_vae_fingerprint(vae)
                 if audio_vae is not None and not generation_manifest.get("audio_vae_id"):
                     generation_manifest["audio_vae_id"] = h3_vae_fingerprint(audio_vae)
+            if conditioning is not None:
+                field = "render_conditioning" if target_render_latent is not None else "context_conditioning"
+                filename = f"{field}_{int(segment_index)}_{generation}.safetensors"
+                save_project_conditioning(conditioning, staging / filename)
+                artifacts[project_dir / filename] = staging / filename
+                generation_manifest[field] = filename
             versions[str(generation)] = generation_manifest
             segment_manifest["active_generation"] = generation
             segment_manifest["continuity_mode"] = continuity_mode
@@ -3504,6 +3517,8 @@ class EasyH3ProjectArtifact(io.ComfyNode):
             segment_manifest["updated_at"] = time.time()
             obsolete = {
                 target_context_latent,
+                project_dir / f"render_conditioning_{int(segment_index)}_{generation}.safetensors",
+                project_dir / f"context_conditioning_{int(segment_index)}_{generation}.safetensors",
                 *project_dir.glob(f"video_{int(segment_index)}_{generation}.*"),
                 *project_dir.glob(f"audio_{int(segment_index)}_{generation}.*"),
                 project_dir / f"locked_audio_{int(segment_index)}_{generation}.wav",
@@ -3516,7 +3531,10 @@ class EasyH3ProjectArtifact(io.ComfyNode):
                 for segment in segments.values() if isinstance(segment, dict)
                 if isinstance(other_versions := segment.get("generations"), dict)
                 for version in other_versions.values() if isinstance(version, dict)
-                for field in ("video", "audio", "locked_audio", "context_latent", "context_latent_low", "render_latent")
+                for field in (
+                    "video", "audio", "locked_audio", "context_latent", "context_latent_low",
+                    "render_latent", "render_conditioning", "context_conditioning",
+                )
                 if isinstance(name := version.get(field), str)
             }
             publish_h3_project_artifacts(

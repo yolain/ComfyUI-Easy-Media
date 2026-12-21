@@ -499,6 +499,16 @@ def test_loader01_non_joint_project_never_requests_lazy_model_loader(monkeypatch
     assert needed == []
 
 
+def _attach_render_conditioning(project_dir: Path) -> Path:
+    manifest_path = project_dir / "project.json"
+    manifest = json.loads(manifest_path.read_text())
+    conditioning = project_dir / "render_conditioning_0_1.safetensors"
+    conditioning.write_bytes(b"conditioning")
+    manifest["segments"]["0"]["generations"]["1"]["render_conditioning"] = conditioning.name
+    manifest_path.write_text(json.dumps(manifest))
+    return conditioning
+
+
 def test_loader02_unconnected_joint_combine_returns_empty_lazy_and_raises_clean_error(monkeypatch, tmp_path):
     from test_minimax_node import _load_minimax_node
 
@@ -510,7 +520,7 @@ def test_loader02_unconnected_joint_combine_returns_empty_lazy_and_raises_clean_
         lambda _path: {"has_video": True, "frame_count": 22, "fps": 24.0, "width": 32, "height": 64},
         raising=False,
     )
-    _setup_joint_project_on_disk(tmp_path, joint=True)
+    conditioning = _attach_render_conditioning(_setup_joint_project_on_disk(tmp_path, joint=True))
 
     # Unconnected model_loader in prompt!
     prompt = {
@@ -533,6 +543,8 @@ def test_loader02_unconnected_joint_combine_returns_empty_lazy_and_raises_clean_
         module.EasyMultiTrackProjectVideoCombine.execute(
             "joint-combine", {"project_name": "joint-combine", "clips": []}, model_loader=None
         )
+
+    assert conditioning.is_file()
 
     # Also verify TAE/preview VAE is explicitly rejected as official decoder
     class _TinyTAE:
@@ -650,6 +662,9 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
         unique_id="20", prompt=prompt, extra_pnginfo=None
     )
 
+    conditioning = _attach_render_conditioning(project_dir)
+    manifest_path = project_dir / "project.json"
+
     # 1) Cache MISS -> check_lazy_status requests ["model_loader"]
     assert module.EasyMultiTrackProjectVideoCombine.check_lazy_status(
         "joint-combine", {"project_name": "joint-combine", "clips": []}, model_loader=None
@@ -666,6 +681,8 @@ def test_loader03_and_cache01_lazy_decode_cache_hit_and_invalidation(monkeypatch
     )
     assert vae_calls == 1
     assert audio_calls == 1
+    assert not conditioning.exists()
+    assert "render_conditioning" not in json.loads(manifest_path.read_text())["segments"]["0"]["generations"]["1"]
     assert encoded_frames_seen == [44]
     assert len(merged_calls[-1]) == 1  # single continuous joint chain MP4 passed to FFmpeg!
     report_path = project_dir / ".joint_decode_cache" / "joint_decode_report.json"

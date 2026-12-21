@@ -1934,7 +1934,9 @@ describe('TaskSegmentEditor', () => {
       />,
     )
 
-    expect(screen.queryByTestId('task-motion-context-controls')).toBeNull()
+    expect((screen.getByRole('combobox', { name: 'Overlap (fr)' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByTestId('task-motion-context-controls').querySelector('[role="switch"]')!)
+    expect(onContentChange).toHaveBeenCalledWith({ joint_decode: true })
 
     expect(screen.getByText('Segment 1 (Joint)')).not.toBeNull()
 
@@ -1955,6 +1957,25 @@ describe('TaskSegmentEditor', () => {
     fireEvent.click(enabledOverlap)
     fireEvent.click(screen.getByRole('option', { name: '5' }))
     expect(onContentChange).toHaveBeenCalledWith({ context_overlap_frames: 5 })
+  })
+
+  it('shows disabled overlap and an editable joint decode switch on later shots', () => {
+    const first = taskSegment()
+    const second = secondTaskSegment()
+    second.content.continuity_mode = 'shot'
+    second.content.joint_decode = false
+    const onContentChange = vi.fn()
+    render(
+      <TaskSegmentEditor
+        format="MiniMax"
+        segment={second}
+        trackSegments={[first, second]}
+        onContentChange={onContentChange}
+      />,
+    )
+    expect((screen.getByRole('combobox', { name: 'Overlap (fr)' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('switch', { name: 'Joint decode' }))
+    expect(onContentChange).toHaveBeenCalledWith({ joint_decode: true })
   })
 
   it('handles mixed-state bulk edits without overwriting unrelated segment fields', () => {
@@ -2005,6 +2026,7 @@ describe('TaskSegmentEditor', () => {
 
     fireEvent.click(jointSwitch)
     expect(onTrackSegmentsContentChange).toHaveBeenLastCalledWith([
+      { segmentId: 'seg-1', patch: { joint_decode: true } },
       { segmentId: 'seg-2', patch: { joint_decode: true } },
       { segmentId: 'seg-3', patch: { joint_decode: true } },
     ])

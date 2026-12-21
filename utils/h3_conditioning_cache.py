@@ -743,3 +743,26 @@ def _parse_cache_metadata(metadata: Any) -> dict[str, Any]:
     if not isinstance(parsed.get("scope_token"), str):
         raise ValueError("H3 conditioning cache pool scope is missing")
     return parsed
+
+
+def save_project_conditioning(conditioning: Any, path: Path) -> None:
+    """Write project conditioning independently of the temporary encoder cache."""
+    from safetensors.torch import save_file
+
+    _validate_h3_conditioning(conditioning)
+    tensors: dict[str, torch.Tensor] = {}
+    structure = _pack_value(conditioning, "conditioning", tensors)
+    save_file(
+        {key: value.detach().to("cpu", copy=True).contiguous() for key, value in tensors.items()},
+        str(path), metadata={"conditioning": json.dumps(structure, allow_nan=False)},
+    )
+
+
+def load_project_conditioning(path: Path) -> list[Any]:
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as handle:
+        structure = json.loads(handle.metadata()["conditioning"])
+        conditioning = _unpack_value(structure, {key: handle.get_tensor(key) for key in handle.keys()})
+    _validate_h3_conditioning(conditioning)
+    return conditioning

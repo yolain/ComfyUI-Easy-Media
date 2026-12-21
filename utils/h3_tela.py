@@ -131,11 +131,12 @@ def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
             if config.get("class_type") != "fast telaConfig":
                 return None
             values = config["inputs"]
-            if values.get("enabled") is False:
+            enabled = values.get("启用Tela", values.get("enabled", True))
+            if enabled is False:
                 return None
-            if values.get("enabled", True) is not True:
+            if enabled is not True:
                 raise ValueError("启用 Tela 仅支持固定布尔值。")
-            policy = values.get("two_stage_policy", "严格匹配")
+            policy = values.get("两阶段策略", values.get("two_stage_policy", "严格匹配"))
             if policy not in ("严格匹配", "共用主分支"):
                 raise ValueError("请固定选择 Tela 两阶段策略。")
             return "strict" if policy == "严格匹配" else "tela_shared"

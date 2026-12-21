@@ -1036,7 +1036,7 @@ def choose_h3_generation(
     """An explicit set of recorded generations opts into saving without recycling a slot."""
     versions: dict[int, float] = {}
     pattern = re.compile(
-        rf"^(?:video|audio|locked_audio|render_latent|context_latent(?:_low)?|anchor_latent(?:_low)?)_{int(segment_index)}_"
+        rf"^(?:video|audio|locked_audio|render_latent|render_conditioning|context_conditioning|context_latent(?:_low)?|anchor_latent(?:_low)?)_{int(segment_index)}_"
         r"(\d+)(?:\.[^.]+)?$"
     )
     if project_dir.is_dir():
@@ -1391,6 +1391,8 @@ def clear_h3_project_segments_from(
                 "locked_audio",
                 "latent",
                 "render_latent",
+                "render_conditioning",
+                "context_conditioning",
                 "context_latent",
                 "context_latent_low",
                 "anchor_latent",
@@ -1422,7 +1424,7 @@ def clear_h3_project_segments_from(
         raise RuntimeError(f"Failed to clear project segments: {error}") from error
 
     artifact_pattern = re.compile(
-        r"^\.?(?:video|audio|locked_audio|latent|render_latent|context_latent|context_latent_low|anchor_latent|anchor_latent_low|staging_video)_"
+        r"^\.?(?:video|audio|locked_audio|latent|render_latent|render_conditioning|context_conditioning|context_latent|context_latent_low|anchor_latent|anchor_latent_low|staging_video)_"
         r"(\d+)(?:_|\.)"
     )
     for path in project_dir.iterdir():
@@ -1499,7 +1501,7 @@ def delete_h3_project_video(project_name: str, segment_index: int, file_path: st
     if not generation_keys:
         raise ValueError("Video does not belong to this project segment")
 
-    artifact_keys = ("video", "locked_audio", "latent", "render_latent", "context_latent", "context_latent_low")
+    artifact_keys = ("video", "locked_audio", "latent", "render_latent", "context_latent", "context_latent_low", "render_conditioning", "context_conditioning")
     artifacts: set[Path] = set()
     for key in generation_keys:
         for field in artifact_keys:
@@ -1881,6 +1883,10 @@ def _resolve_h3_combine_clips(
             source_end = max(source_start + 1, min(source_count, int(clip.get("source_end_frame", source_count))))
         except (TypeError, ValueError, OverflowError) as error:
             raise ValueError(f"H3 project segment {index} has invalid trim frames") from error
+        # Preserve explicit timeline trims on regeneration, but expand an
+        # untrimmed snapshot to the newly selected version's full duration.
+        if source_start == 0 and clip.get("source_end_frame") == clip.get("source_frame_count"):
+            source_start, source_end = 0, source_count
         duration = source_end - source_start
         source_path = output_dir / selected_file["file_path"]
         # Match the selected video file back to its manifest generation entry.
@@ -2127,6 +2133,27 @@ def _clip_to_timeline_segment(clip: Any) -> dict[str, Any]:
     }
 
 
+def _release_render_conditioning(directory: Path, manifest: dict[str, Any], clips: list[Any]) -> None:
+    """Release only the versions actually merged, provided the project is unchanged."""
+    released = {}
+    for clip in clips:
+        version = manifest["segments"][str(clip.segment_index)]["generations"].get(str(clip.generation_id), {})
+        expected = f"render_conditioning_{clip.segment_index}_{clip.generation_id}.safetensors"
+        if version.get("render_conditioning") == expected:
+            released[directory / expected] = version
+    if not released:
+        return
+    path = directory / "project.json"
+    original = path.read_text(encoding="utf-8")
+    if json.loads(original) != manifest:
+        logger.warning("Project changed during merge, retaining render conditioning")
+        return
+    for version in released.values():
+        version.pop("render_conditioning")
+    with tempfile.TemporaryDirectory(dir=directory, prefix=".release-conditioning-") as staging:
+        publish_h3_project_artifacts(path, original, manifest, Path(staging), {}, overwrite=True, obsolete=released.keys())
+
+
 def compose_h3_project_video(
     project_name: Any,
     project_data: Any = None,
@@ -2150,7 +2177,7 @@ def compose_h3_project_video(
     write_joint_decode_report = jd.write_joint_decode_report
     from .video import merge_video_track_with_ffmpeg
 
-    project_dir, _, fresh_data, resolved_clips, cursor = _resolve_h3_combine_clips(
+    project_dir, manifest, fresh_data, resolved_clips, cursor = _resolve_h3_combine_clips(
         project_name, project_data
     )
     if not resolved_clips:
@@ -2184,9 +2211,16 @@ def compose_h3_project_video(
             raise RuntimeError("FFmpeg could not compose the H3 project video")
         return Path(temporary)
 
+    def finish(result: Path) -> Path:
+        try:
+            _release_render_conditioning(project_dir, manifest, resolved_clips)
+        except (OSError, ValueError, RuntimeError) as error:
+            logger.warning("Unable to release project conditioning after merge: %s", error)
+        return result
+
     has_joint_clips = any(clip.joint_decode for clip in resolved_clips)
     if not has_joint_clips:
-        return merge_timeline([_clip_to_timeline_segment(clip) for clip in resolved_clips])
+        return finish(merge_timeline([_clip_to_timeline_segment(clip) for clip in resolved_clips]))
 
     safe_name = safe_h3_project_name(project_name)
     initial_plan = plan_joint_decode_groups(
@@ -2374,10 +2408,10 @@ def compose_h3_project_video(
 
     write_joint_decode_report(project_dir, active_plan, group_results=group_results)
 
-    return merge_timeline(
+    return finish(merge_timeline(
         timeline_segments,
         video_copy_groups=copy_groups if len(copy_groups) == len(active_plan.groups) else None,
-    )
+    ))
 
 
 def h3_project_filename_prefix(project_name: Any) -> str:

@@ -1625,7 +1625,9 @@
     },
     "outputs": {
       "0": { "name": "项目名称" },
-      "1": { "name": "锁定音频" }
+      "1": { "name": "锁定音频" },
+      "2": { "name": "片段编号" },
+      "3": { "name": "片段数量" }
     }
   },
   "easy multitrackProjectVideoCombine": {
@@ -1649,31 +1651,30 @@
   },
   "easy getVideosFromProject": {
     "display_name": "从项目获取视频",
-    "description": "按片段编号输出 H3 项目当前选用的视频列表，并传出项目名称和片段范围。",
+    "description": "读取指定片段选中的视频及对应的潜空间和条件。",
     "inputs": {
       "project_name": { "name": "项目名称" },
-      "segment_start_number": { "name": "片段开始编号" },
-      "segment_count": { "name": "片段最大数量", "tooltip": "从开始编号起覆盖的编号范围，-1 表示读取剩余片段。" }
+      "segment_number": { "name": "片段编号" }
     },
     "outputs": {
       "0": { "name": "视频" },
-      "1": { "name": "项目名称" },
-      "2": { "name": "片段开始编号" },
-      "3": { "name": "片段最大数量" }
+      "1": { "name": "潜空间" },
+      "2": { "name": "条件" },
+      "3": { "name": "宽" },
+      "4": { "name": "高" },
+      "5": { "name": "帧数" }
     }
   },
   "easy saveProjectVideos": {
     "display_name": "保存视频到项目",
-    "description": "为 H3 项目片段保存新版本或覆盖当前版本，沿用原始时长和锁定音频。",
+    "description": "覆盖选中的视频或保存为新版本，保留其他版本。",
     "inputs": {
-      "video": { "name": "视频", "tooltip": "按项目片段顺序连接替换视频，每个片段对应一段视频。" },
-      "latent": { "name": "潜空间", "tooltip": "每段替换视频对应的 H3 视频潜空间或音视频联合潜空间。接入视频潜空间时，沿用该片段已保存的音频上下文。" },
+      "video": { "name": "视频" },
+      "latent": { "name": "潜空间", "tooltip": "保存为该版本的完整渲染潜空间。" },
       "project_name": { "name": "项目名称" },
-      "segment_start_number": { "name": "片段开始编号" },
-      "segment_count": { "name": "片段最大数量", "tooltip": "从开始编号起处理的编号范围，-1 表示处理剩余片段。" },
+      "segment_number": { "name": "片段编号" },
       "project_save": {
-        "name": "项目保存方式",
-        "tooltip": "新建会保留已有版本，并选中新版本。覆盖会更新当前选用的版本。",
+        "name": "保存方式",
         "options": { "new": "新建", "override": "覆盖" }
       }
     },

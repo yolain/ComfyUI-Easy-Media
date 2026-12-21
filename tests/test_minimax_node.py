@@ -129,23 +129,61 @@ def existing_video_project(monkeypatch, tmp_path):
     return node_module, project_video, project_dir, manifest
 
 
-def test_get_project_videos_returns_active_generations_and_input_widget_values(existing_video_project):
-    nodes, _, project_dir, _ = existing_video_project
+@pytest.mark.parametrize("joint", [True, False])
+def test_get_project_video_uses_selected_version(existing_video_project, monkeypatch, joint):
+    from easy_media.utils.h3_conditioning_cache import save_project_conditioning
+
+    nodes, project_video, project_dir, manifest = existing_video_project
     node = nodes.EasyGetVideosFromProject
-    outputs = node.define_schema().outputs
-    assert [output.name for output in outputs] == ["VIDEO", "project_name", "segment_start_number", "segment_count"]
-    assert [output.kwargs.get("is_output_list", False) for output in outputs] == [True, False, False, False]
-    videos, *widget_values = node.execute("demo", 1, -1).values
-    assert widget_values == ["demo", 1, -1]
-    assert [Path(video.path).name for video in videos] == [
-        "video_0_2.mp4", "video_2_1.mp4",
-    ]
-    videos, *widget_values = node.execute("demo", 2, 2).values
-    assert widget_values == ["demo", 2, 2]
-    assert [Path(video.path) for video in videos] == [project_dir / "video_2_1.mp4"]
+    schema = node.define_schema()
+    assert [item.name for item in schema.inputs] == ["project_name", "segment_number"]
+    assert [item.name for item in schema.outputs] == ["VIDEO", "LATENT", "CONDITIONING", "width", "height", "frames"]
+    version = manifest["segments"]["0"]["generations"]["2"]
+    version["joint_decode"] = joint
+    for stage, value in (("render", 1), ("context", 2)):
+        for kind in ("latent", "conditioning"):
+            field = f"{stage}_{kind}"
+            version[field] = f"{field}_0_2.safetensors"
+        project_video.save_h3_latent(_h3_context_latent(value), project_dir / version[f"{stage}_latent"])
+        save_project_conditioning([[torch.tensor([value]), {"data": (1, 2)}]], project_dir / version[f"{stage}_conditioning"])
+    (project_dir / "project.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(project_video, "ffprobe_info", lambda _: dict(width=512, height=320, frame_count=39))
+    video, latent, conditioning, *dimensions = node.execute("demo", 1).values
+    assert Path(video.path) == project_dir / "video_0_2.mp4"
+    assert dimensions == [512, 320, 39]
+    assert torch.all(latent["samples"].unbind()[0] == (1 if joint else 2))
+    assert conditioning[0][0].item() == (1 if joint else 2)
+    assert conditioning[0][1]["data"] == (1, 2)
+    with pytest.raises(ValueError, match="no active"):
+        node.execute("demo", 2)
 
 
-def test_overwrite_project_video_keeps_generation_and_updates_h3_av_tail(
+@pytest.mark.parametrize("save_mode", ["new", "override"])
+def test_save_joint_version_round_trip(existing_video_project, monkeypatch, save_mode):
+    from easy_media.utils.h3_conditioning_cache import save_project_conditioning
+
+    nodes, project_video, directory, manifest = existing_video_project
+    versions = manifest["segments"]["0"]["generations"]
+    generation = versions["2"]
+    generation.update(joint_decode=True, render_latent="render_latent_0_2.safetensors",
+                      render_conditioning="render_conditioning_0_2.safetensors")
+    project_video.save_h3_latent(_h3_context_latent(1), directory / generation["render_latent"])
+    save_project_conditioning([[torch.ones(1), {}]], directory / generation["render_conditioning"])
+    (directory / "project.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(project_video, "_stage_replacement_video",
+                        lambda video, original, locked_audio, staged: staged.write_text(video))
+    monkeypatch.setattr(project_video, "ffprobe_info", lambda _: dict(width=512, height=320, frame_count=39))
+    nodes.EasySaveVideosToProject.execute("new video", "demo", 1, save_mode, _h3_context_latent(7))
+    video, latent, conditioning, *_ = nodes.EasyGetVideosFromProject.execute("demo", 1).values
+    assert Path(video.path).read_text() == "new video"
+    assert torch.all(latent["samples"].unbind()[0] == 7)
+    assert conditioning[0][0].item() == 1
+    segment = json.loads((directory / "project.json").read_text())["segments"]["0"]
+    assert segment["active_generation"] == (3 if save_mode == "new" else 2)
+    assert segment["generations"]["1"] == versions["1"]
+
+
+def test_overwrite_project_video_keeps_generation_and_full_render_latent(
     existing_video_project, monkeypatch,
 ):
     nodes, project_video, project_dir, manifest = existing_video_project
@@ -159,17 +197,16 @@ def test_overwrite_project_video_keeps_generation_and_updates_h3_av_tail(
     schema = node.define_schema()
     assert schema.is_output_node is True
     assert schema.node_id == "easy saveProjectVideos"
-    assert schema.display_name == "Save Videos to Project"
+    assert schema.display_name == "Save Video to Project"
     assert [port.name for port in schema.inputs] == [
-        "video", "latent", "project_name", "segment_start_number", "segment_count", "project_save",
+        "video", "latent", "project_name", "segment_number", "project_save",
     ]
     assert schema.inputs[1].kwargs["optional"] is True
-    assert schema.inputs[-1].kwargs["options"] == ["new", "override"]
-    assert schema.inputs[-1].kwargs["default"] == "new"
+    assert schema.inputs[-1].kwargs["options"] == ["override", "new"]
+    assert schema.inputs[-1].kwargs["default"] == "override"
     assert node.execute(
-        ["replacement"], ["demo"], [1], [1],
-        latent=[{"samples": _NestedTensor((video, audio))}],
-        project_save=["override"],
+        "replacement", "demo", 1,
+        latent={"samples": _NestedTensor((video, audio))},
     ).values == ("demo",)
 
     updated = json.loads((project_dir / "project.json").read_text())["segments"]
@@ -179,14 +216,14 @@ def test_overwrite_project_video_keeps_generation_and_updates_h3_av_tail(
     generation = updated["0"]["generations"]["2"]
     assert generation["continuity_mode"] == "context"
     assert (project_dir / generation["video"]).read_text() == "replacement"
-    context_path = project_dir / generation["context_latent"]
+    context_path = project_dir / generation["render_latent"]
     video_tail, audio_tail = project_video.load_h3_latent(context_path)["samples"].unbind()
-    assert torch.equal(video_tail, video[:, :, -7:])
-    assert torch.equal(audio_tail, audio[..., -37:])
+    assert torch.equal(video_tail, video)
+    assert torch.equal(audio_tail, audio)
 
     context_mtime = context_path.stat().st_mtime_ns
     assert node.execute(
-        ["second replacement"], ["demo"], [1], [1], project_save=["override"],
+        "second replacement", "demo", 1,
     ).values == ("demo",)
     assert (project_dir / generation["video"]).read_text() == "second replacement"
     assert context_path.stat().st_mtime_ns == context_mtime
@@ -210,13 +247,13 @@ def test_save_project_videos_refreshes_combine_after_publishing_batch(
     _set_project_workflow(nodes.EasySaveVideosToProject)
     monkeypatch.setattr(sys.modules["server"].PromptServer.instance, "send_sync", send_sync)
     nodes.EasySaveVideosToProject.execute(
-        ["first replacement", "second replacement"], ["demo"], [1], [-1], project_save=[project_save],
+        "first replacement", "demo", 1, project_save=project_save,
     )
     assert notifications == [(
         "easy_multitrack_project_refresh",
         {"project_name": "demo", "phase": "after_save", "segment_index": 0, "workflow_id": "workflow-a"},
         "client-a",
-        ["first replacement", "second replacement"],
+        ["first replacement", "video_2_1.mp4"],
     )]
 
 
@@ -265,15 +302,16 @@ def test_overwrite_project_video_latent_reuses_saved_audio_context(
     video, _ = _h3_context_latent(9, 12)["samples"].unbind()
     _, saved_audio = _h3_context_latent(1)["samples"].unbind()
     nodes.EasySaveVideosToProject.execute(
-        ["replacement"], ["demo"], [1], [1], latent=[{"samples": video}], project_save=["override"],
+        "replacement", "demo", 1, latent={"samples": video}, project_save="override",
     )
     updated = json.loads((project_dir / "project.json").read_text())["segments"]["0"]["generations"]["2"]
     video_tail, audio_tail = project_video.load_h3_latent(
         project_dir / updated["context_latent"],
     )["samples"].unbind()
-    assert torch.equal(video_tail, video[:, :, -7:])
+    assert torch.equal(project_video.load_h3_latent(project_dir / updated["render_latent"])["samples"], video)
+    assert torch.all(video_tail == 1)
     assert torch.equal(audio_tail, saved_audio)
-    assert "context_latent_low" not in updated
+    assert updated["context_latent_low"] == generation["context_latent_low"]
 
 
 def test_overwrite_project_rejects_audio_only_and_incomplete_joint_latents(existing_video_project, monkeypatch):
@@ -314,9 +352,9 @@ def test_new_project_video_preserves_history_beyond_generation_limit(
         lambda video, original, locked_audio, staged: staged.write_text(video),
     )
 
-    latent = [_h3_context_latent(11)] if supply_latent else None
+    latent = _h3_context_latent(11) if supply_latent else None
     assert nodes.EasySaveVideosToProject.execute(
-        ["replacement"], ["demo"], [1], [1], latent=latent,
+        "replacement", "demo", 1, latent=latent, project_save="new",
     ).values == ("demo",)
 
     segment = json.loads(manifest_path.read_text())["segments"]["0"]
@@ -329,9 +367,9 @@ def test_new_project_video_preserves_history_beyond_generation_limit(
     assert (project_dir / generation["video"]).read_text() == "replacement"
     assert generation["continuity_mode"] == source["continuity_mode"]
     video_tail, _ = project_video.load_h3_latent(project_dir / generation["context_latent"])["samples"].unbind()
-    assert torch.all(video_tail == (11 if supply_latent else 2))
+    assert torch.all(video_tail == 2)
     if supply_latent:
-        assert "context_latent_low" not in generation
+        assert torch.all(project_video.load_h3_latent(project_dir / generation["render_latent"])["samples"].unbind()[0] == 11)
     else:
         assert generation["context_latent_low"] == "context_latent_low_0_11.safetensors"
         assert (project_dir / generation["context_latent_low"]).read_bytes() == original_files[
@@ -2045,6 +2083,8 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
     assert [output.name for output in schema.outputs] == [
         "PROJECT_NAME",
         "LOCKED_AUDIO",
+        "SEGMENT_NUMBER",
+        "SEGMENT_COUNT",
     ]
 
 
@@ -2188,6 +2228,9 @@ def test_h3_project_context_loads_saved_passthrough_shot_tail(monkeypatch):
 def test_h3_project_static_prepare_exposes_media_cache_boundary(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     static_schema = module._project_module.EasyH3ProjectStaticPrepare.define_schema()
+    assert [port.name for port in static_schema.outputs[8:]] == [
+        "LOCKED_AUDIO", "SAMPLER", "SIGMAS", "SAMPLER_2ND", "SIGMAS_2ND", "CONTEXT_SIGMAS_2ND",
+    ]
 
     assert static_schema.node_id == "easy h3ProjectStaticPrepare"
     assert static_schema.enable_expand is True
@@ -3053,6 +3096,7 @@ def test_h3_project_artifact_schema(monkeypatch):
         "geiru_drop",
         "geiru_context_frames",
         "render_latent",
+        "conditioning",
         "context_length",
         "joint_metadata",
         "preview_decoder",
@@ -3286,6 +3330,8 @@ def test_multitrack_h3_project_has_matching_chinese_localization():
     assert translation["outputs"] == {
         "0": {"name": "项目名称"},
         "1": {"name": "锁定音频"},
+        "2": {"name": "片段编号"},
+        "3": {"name": "片段数量"},
     }
 
 
@@ -3308,6 +3354,7 @@ def test_multitrack_h3_project_expands_single_task_sampling_pipeline(monkeypatch
 
     nodes_by_type = {node["class_type"]: node for node in result.expand.values()}
     assert result.values[0][1] == 0
+    assert result.values[2:] == (1, 1)
     assert nodes_by_type["KSamplerSelect"]["inputs"]["sampler_name"] == "er_sde"
     assert "ManualSigmas" in nodes_by_type
     conditioning = nodes_by_type["easy minimaxH3ToVideo"]["inputs"]
@@ -7921,11 +7968,13 @@ def test_joint_artifact_reuses_only_aligned_render_context(monkeypatch, tmp_path
     module.EasyH3ProjectArtifact.execute(
         project_name="demo", project_save="new", segment_index=0, context_latent=tail,
         video_path=f"output/{staged.relative_to(tmp_path)}", render_latent=full,
+        conditioning=[[torch.ones(1), {"test": True}]],
         tracks_info=_h3_project_inputs()["tracks_info"][0], render_valid_frames=valid_end,
         joint_metadata=json.dumps({"sampling_mode": "single", "direct_latent_context_extractable": True}),
     )
     segment = json.loads((project_dir / "project.json").read_text())["segments"]["0"]
     generation = segment["generations"][str(segment["active_generation"])]
+    assert (project_dir / generation["render_conditioning"]).is_file()
     assert ("context_latent" not in generation) == reuse
     assert bool(list(project_dir.glob("context_latent_*.safetensors"))) != reuse
     restored = module.EasyH3ProjectContextLatentLoad.execute("demo", 0).values[0]
@@ -8113,7 +8162,9 @@ def test_tela_expansion(monkeypatch, tmp_path, mode, source, target):
     monkeypatch.setattr(project, "detect_turbo_lora_from_prompt", lambda *_: types.SimpleNamespace(is_turbo=True))
     inputs.update(model_loader=[["10", 0]], model_loader_2nd=[["21", 0]], sampling_mode=[mode],
                   upscale_by=[1.4], upscale_model=["up.safetensors"], seed=[2**62 + 1])
-    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    output = project.EasyMultiTrackProject.execute(**inputs)
+    assert output.values[2:] == (1, 1)
+    graph = output.expand
     nodes = {node["class_type"]: (key, node["inputs"]) for key, node in graph.items()}
     assert len(graph) == 7
     assert nodes["easy telaRelease"][1]["project_name"] == [nodes["easy telaArtifact"][0], 0]
@@ -8203,6 +8254,20 @@ def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
         assert probe["has_audio"] and probe["frame_count"] == (timeline or frames)
     finally:
         composed.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(("enabled", "policy", "expected"), [
+    (False, "共用主分支", None),
+    (True, "严格匹配", "strict"),
+    (True, "共用主分支", "tela_shared"),
+])
+def test_tela_fastuse_prompt_fields(monkeypatch, enabled, policy, expected):
+    project = _load_minimax_node(monkeypatch)._project_module
+    graph = {
+        "1": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["2", 0]}},
+        "2": {"class_type": "fast telaConfig", "inputs": {"启用Tela": enabled, "两阶段策略": policy}},
+    }
+    assert project.tela_policy(["1", 0], graph) == expected
 
 
 def test_tela_split_and_loader_guards(monkeypatch):

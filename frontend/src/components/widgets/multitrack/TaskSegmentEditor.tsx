@@ -307,11 +307,9 @@ export function TaskSegmentEditor({
   const hasMixedContextOverlap = overlapTargets.length > 1 && overlapTargets.some((item) => (
     normalizeContextOverlapFrames(item.content.context_overlap_frames) !== displayedContextOverlap
   ))
-  const jointTargets = (isBulkEdit ? selectedSegments : [segment]).filter((item) => (
-    canEditSegmentOverlap(item) || (
-      item.content.continuity_mode === 'context_window' && item.content.task_mode !== 'passthrough'
-    )
-  ))
+  const jointTargets = (isBulkEdit ? selectedSegments : [segment]).filter(
+    (item) => item.content.task_mode !== 'passthrough',
+  )
   const hasMixedJointDecode = jointTargets.length > 1 && jointTargets.some((item) => (
     (item.content.joint_decode === true) !== (jointTargets[0].content.joint_decode === true)
   ))
