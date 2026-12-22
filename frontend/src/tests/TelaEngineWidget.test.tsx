@@ -39,6 +39,12 @@ describe('TelaEngineWidget', () => {
     expect(JSON.parse(api.mock.calls[3][1].body)).toEqual({ action: 'stop' })
   })
 
+  it('shows the installed version before starting the engine', async () => {
+    mount({ ...stopped, installed_version: '0.5.26' })
+    await screen.findByText('Stopped')
+    expect(screen.getByText('0.5.26')).toBeTruthy()
+  })
+
   it('disables maintenance for active jobs', async () => {
     mount({ ...ready, state: 'busy' }, 'zh')
     expect((await screen.findByText('运行中')).classList.contains('text-status-active')).toBe(true)

@@ -19,8 +19,11 @@ def status() -> dict:
     executable = p.get("executable") if p else None
     installed = bool(executable and Path(executable).is_file())
     info = service.managed_status(p) if p and p["mode"] == "managed" else {"state": "stopped"}
+    version = p.get("installed_version") if installed else None
+    if installed and p["mode"] == "managed" and info["state"] == "stopped":
+        version = service.installed_version(Path(executable)) or version
     return dict(info, installed=installed, executable=executable or "",
-                installed_version=p.get("installed_version") if p else None,
+                installed_version=version,
                 operation=_operation, percent=_percent)
 
 

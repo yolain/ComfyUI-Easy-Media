@@ -13,6 +13,7 @@ import time
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator, Sequence
 from urllib.parse import SplitResult, urlsplit
@@ -109,6 +110,39 @@ def _temp_root() -> Path:
     return Path(temp_dir).resolve()
 
 
+def _binary_version(exe: Path, timeout: float) -> str:
+    env = os.environ.copy()
+    env.pop("TELA_API_KEY", None)
+    version = subprocess.run(
+        [str(exe), "--version"], capture_output=True, env=env, timeout=timeout,
+        stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    fields = version.stdout.decode("utf-8", errors="replace").split()
+    if version.returncode or len(fields) < 3 or fields[:2] != ["sfumato", "tela"]:
+        return ""
+    return fields[2]
+
+
+@lru_cache(maxsize=8)
+def _cached_version(exe: Path, modified_ns: int, size: int) -> str:
+    try:
+        return _binary_version(exe, 5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.debug("Tela 无法读取本机版本：%s", exc)
+        return ""
+
+
+def installed_version(exe: Path) -> str:
+    if not exe.is_absolute() or exe.name.lower() not in ("tela", "tela.exe") or not os.access(exe, os.X_OK):
+        return ""
+    try:
+        stat = exe.stat()
+    except OSError as exc:
+        log.debug("Tela 无法检查本机程序：%s", exc)
+        return ""
+    return _cached_version(exe, stat.st_mtime_ns, stat.st_size)
+
+
 def _launch(client: Client, deadline: float) -> subprocess.Popen:
     p = client.profile
     exe, models = Path(p.get("executable", "")), Path(p.get("models_dir", ""))
@@ -123,15 +157,7 @@ def _launch(client: Client, deadline: float) -> subprocess.Popen:
     if client.key:
         env["TELA_API_KEY"] = client.key
     try:
-        version = subprocess.run(
-            [str(exe), "--version"],
-            capture_output=True,
-            env=env,
-            timeout=min(10, max(0.01, deadline - time.monotonic())),
-        )
-        fields = version.stdout.decode("utf-8", errors="replace").split()
-        if (version.returncode or len(fields) < 3 or fields[:2] != ["sfumato", "tela"]
-                or not supports_version(fields[2])):
+        if not supports_version(_binary_version(exe, min(10, max(0.01, deadline - time.monotonic())))):
             raise TelaError(f"本机托管需要 Tela >= {MIN_VERSION}")
         root = _temp_root()
         try:

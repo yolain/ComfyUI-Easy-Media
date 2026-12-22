@@ -110,9 +110,9 @@ def tela_engine(loader: dict[str, Any]) -> dict[str, Any]:
     return engine
 
 
-def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
+def tela_route(loader: Any, prompt: dict[str, Any]) -> tuple[str | None, Any]:
     if isinstance(loader, dict):
-        return tela_engine(loader)["two_stage_policy"] if "engine" in loader else None
+        return (tela_engine(loader)["two_stage_policy"] if "engine" in loader else None), None
     seen = set()
     while isinstance(loader, (tuple, list)) and len(loader) == 2:
         key = str(loader[0])
@@ -122,26 +122,34 @@ def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
         node = prompt.get(key, {})
         inputs = node.get("inputs", {})
         if node.get("class_type") == "easy telaLoader":
-            return "tela_shared"
+            return "tela_shared", None
         if node.get("class_type") == "fast h3Loader":
             link = inputs.get("开始加载")
             if not isinstance(link, (list, tuple)) or not link:
-                return None
+                return None, None
             config = prompt.get(str(link[0]), {})
+            if config.get("class_type") == "easy telaLoader":
+                if len(link) != 2 or link[1] != 0:
+                    raise ValueError("请将 Tela 加载器的「Tela 服务配置」输出连接到 H3 的「开始加载」")
+                return "tela_shared", link
             if config.get("class_type") != "fast telaConfig":
-                return None
+                return None, None
             values = config["inputs"]
             enabled = values.get("启用Tela", values.get("enabled", True))
             if enabled is False:
-                return None
+                return None, None
             if enabled is not True:
                 raise ValueError("启用 Tela 仅支持固定布尔值。")
             policy = values.get("两阶段策略", values.get("two_stage_policy", "严格匹配"))
             if policy not in ("严格匹配", "共用主分支"):
                 raise ValueError("请固定选择 Tela 两阶段策略。")
-            return "strict" if policy == "严格匹配" else "tela_shared"
+            return ("strict" if policy == "严格匹配" else "tela_shared"), None
         loader = inputs.get("模型加载器", inputs.get("model_loader"))
-    return None
+    return None, None
+
+
+def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
+    return tela_route(loader, prompt)[0]
 
 
 def tela_second_loader(loader: Any, prompt: dict[str, Any]) -> Any:

@@ -184,17 +184,35 @@ def bind_components(p: dict, components: dict) -> dict:
     return dict(p, component_paths=paths)
 
 
-def describe(components: dict, spark: str, spectral: str) -> dict:
+def describe(components: dict, spark: str, spectral: str, *, service_only: bool) -> tuple[dict, dict | None]:
     if spark not in ("off", "on") or spectral not in ("off", "on", "speed"):
         raise ValueError("Tela Spark 或 Spectral 模式无效")
     p = local_profile()
+    # FastUse chooses the checkpoint. Its v1 descriptor only forwards Spectral,
+    # so the render node also receives the service settings via a direct link.
+    config = dict(type="FAST_TELA_CONFIG", version=1, enabled=True, mode=p["mode"], profile=p["id"],
+                  model_override="", two_stage_policy="tela_shared", spectral=spectral,
+                  components={k: v for k, v in components.items() if k != "diffusion_model"})
+    if spark == "on":
+        config["attention"] = dict(method="spark-attn", keep_percent=20.0, start_percent=0.2, end_percent=1.0)
+    if service_only:
+        return config, None
     components = resolve_components(p, components)
     bind_components(p, components)
     engine = dict(kind="tela", version=1, profile=PROFILE, model_id=components["diffusion_model"],
                   components=components, two_stage_policy="tela_shared", spectral=spectral, loras=[], warnings=[])
-    if spark == "on":
-        engine["attention"] = dict(method="spark-attn", keep_percent=20.0, start_percent=0.2, end_percent=1.0)
-    return {"engine": engine}
+    if "attention" in config:
+        engine["attention"] = config["attention"].copy()
+    return config, {"engine": engine}
+
+
+def apply_service_config(engine: dict, config: dict) -> dict:
+    if engine["profile"] != PROFILE or config.get("profile") != PROFILE:
+        raise TelaError("Tela 服务配置与 H3 模型加载器不匹配")
+    result = dict(engine, components=dict(config["components"], diffusion_model=engine["model_id"]))
+    if "attention" in config:
+        result.setdefault("attention", config["attention"])
+    return result
 
 
 def _keys(path: Path) -> list[str]:
