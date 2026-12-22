@@ -10,6 +10,16 @@ import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, useT } from '@/lib/i18n'
 
 const actionClass = 'h-7 w-full min-w-0 gap-1 px-1 [&_svg]:size-3.5'
+const pendingColor = 'bg-status-pending/10 text-status-pending'
+const stateColors = {
+  ready: 'bg-status-ready/10 text-status-ready',
+  busy: 'bg-status-active/10 text-status-active',
+  starting: pendingColor,
+  stopped: 'bg-muted text-muted-foreground',
+  unavailable: 'bg-destructive/10 text-destructive',
+  missing: 'bg-muted text-muted-foreground',
+  checking: pendingColor,
+}
 const weights = ['diffusion_model', 'text_encoder', 'video_vae', 'audio_vae']
 
 function EnginePanel({ app, node }: ReactWidgetProps<string>) {
@@ -24,8 +34,9 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const ready = status?.state === 'ready'
   const locked = !status || Boolean(operation)
   const version = status?.version ?? status?.installed_version
-  const label = operation ? t(`tela.${operation}Pending`)
-    : !status ? t('tela.checking') : !status.installed && !running ? t('tela.missing') : t(`tela.${status.state}`)
+  const state = !status ? 'checking' : !status.installed && !running ? 'missing' : status.state
+  const label = t(`tela.${operation ? operation + 'Pending' : state}`)
+  const color = operation ? pendingColor : stateColors[state]
   const installLabel = t(status?.installed ? 'tela.update' : 'tela.download')
   function start() {
     const widgets: { name: string, value: unknown }[] = node.widgets ?? []
@@ -62,7 +73,7 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
             {error && <span className="break-words text-destructive">{error}</span>}
           </PopoverContent>
         </Popover>
-        <Badge variant={ready ? 'default' : 'secondary'} className="ml-auto shrink-0 text-[11px]" role="status">
+        <Badge variant="outline" className={`ml-auto shrink-0 border-current/20 text-[11px] ${color}`} role="status">
           {label}{operation === 'install' && status?.operation === 'install' ? ` ${status.percent}%` : ''}
         </Badge>
       </div>

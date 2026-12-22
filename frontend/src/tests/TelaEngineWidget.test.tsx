@@ -21,8 +21,9 @@ describe('TelaEngineWidget', () => {
   it('starts with the four selected weights, frees VRAM and stops the local process', async () => {
     const api = mount(stopped)
     api.mockResolvedValueOnce(Response.json(ready))
-    await screen.findByText('Stopped')
+    expect((await screen.findByText('Stopped')).classList.contains('text-muted-foreground')).toBe(true)
     fireEvent.click(screen.getByText('Start'))
+    expect((await screen.findByText('Ready')).classList.contains('text-status-ready')).toBe(true)
     expect(await screen.findByText('PID 42')).toBeTruthy()
     expect(screen.getByText('Free VRAM 8.0 / 24.0 GB')).toBeTruthy()
     expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'start', components })
@@ -38,7 +39,7 @@ describe('TelaEngineWidget', () => {
 
   it('disables maintenance for active jobs', async () => {
     mount({ ...ready, state: 'busy' }, 'zh')
-    expect(await screen.findByText('运行中')).toBeTruthy()
+    expect((await screen.findByText('运行中')).classList.contains('text-status-active')).toBe(true)
     for (const name of ['停止', '清理显存', '更新']) {
       expect(screen.getByRole('button', { name }).hasAttribute('disabled')).toBe(true)
     }
