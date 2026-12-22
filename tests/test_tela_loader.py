@@ -202,9 +202,12 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
         package.writestr("bin/tela.exe", b"fixture")
     data = raw.getvalue()
     asset = dict(name="tela-windows-x86_64-cu128.zip", size=len(data), digest="sha256:" + "0"*64)
+    urls = []
+
     def fetch(url, timeout):
         if isinstance(url, str):
-            assert url.startswith("https://ghfast.top/https://github.com/sfumato-ai/tela/releases/download/")
+            urls.append(url)
+            assert "https://github.com/sfumato-ai/tela/releases/download/" in url
             return io.BytesIO(data)
         assert url.full_url.startswith("https://api.github.com/")
         return io.BytesIO(json.dumps(dict(tag_name="v0.5.26", assets=[asset])).encode())
@@ -214,6 +217,7 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     with pytest.raises(sdk.TelaError, match="SHA-256"):
         control.control("install", {"mirror": "ghfast"})
     assert sdk.profile("easy-media")["executable"] == before
+    assert [url.split("/")[2] for url in urls] == ["ghfast.top", "github.com", "gh-proxy.com"]
     asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
     destination = tmp_path / ".local/share/easy-media/tela/v0.5.26-cu128"
     original_unpack = installer.unpack
@@ -243,7 +247,20 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     assert result["installed_version"] == "v0.5.26"
     assert Path(result["executable"]) == destination / "bin/tela.exe"
     assert not (destination / ".installing").exists()
-    assert control.control("install", {"mirror": "ghfast"})["executable"] == result["executable"]
+    urls.clear()
+    check = control.control("install", {"mirror": "ghfast"})
+    assert check["executable"] == result["executable"]
+    assert check["confirmation"] == dict(current="v0.5.26", latest="v0.5.26", downgrade=False)
+    assert not urls
+    reinstall = control.control("install", {"mirror": "ghfast", "confirmation": check["confirmation"]})
+    assert len(urls) == 1 and reinstall["executable"] != result["executable"]
+    assert Path(result["executable"]).read_bytes() == Path(reinstall["executable"]).read_bytes() == b"fixture"
+    control.configure(Path(reinstall["executable"]), "v0.5.27")
+    higher = control.control("install", {"confirmation": check["confirmation"]})
+    assert higher["confirmation"] == dict(current="v0.5.27", latest="v0.5.26", downgrade=True)
+    assert len(urls) == 1
+    assert control.control("install", {"confirmation": higher["confirmation"]})["installed_version"] == "v0.5.26"
+    assert len(urls) == 2
     (destination / ".installing").touch()
     with pytest.raises(sdk.TelaError, match="中断"):
         control.control("install", {"mirror": "ghfast"})
@@ -465,3 +482,87 @@ def test_stopped_version_is_cached_until_executable_changes(tela, tmp_path, monk
     (tmp_path / "bin/tela").write_bytes(b"updated")
     assert control.status()["installed_version"] == "0.5.27"
     assert probe.call_count == 2
+
+
+@pytest.mark.parametrize("phase", ["download", "unpack"])
+def test_cancel_install_removes_only_current_files(tela, tmp_path, monkeypatch, phase):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _, _, sdk, control = tela
+    installer = control.installer
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / ".local/share/easy-media/tela"
+    previous = root / "v0.5.26-cu128/bin/tela.exe"
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"previous")
+    control.configure(previous, "v0.5.26")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("bin/tela.exe", b"new")
+    data = archive.getvalue()
+    asset = dict(name="tela-windows-x86_64-cu128.zip", size=len(data),
+                 digest="sha256:" + hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(installer, "release_asset", lambda cuda: ("v0.5.27", asset))
+    paused, resume = Event(), Event()
+
+    def pause():
+        paused.set()
+        assert resume.wait(5)
+
+    class Response(io.BytesIO):
+        def read1(self, size):
+            if phase == "download" and self.tell() == 32:
+                pause()
+            return self.read(32)
+
+    original = installer.unpack
+
+    def unpack(archive, stage):
+        binary = original(archive, stage)
+        if phase == "unpack":
+            pause()
+        return binary
+
+    monkeypatch.setattr(installer, "unpack", unpack)
+    monkeypatch.setattr(installer, "urlopen", lambda *args, **kwargs: Response(data))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(control.control, "install", {})
+        try:
+            assert paused.wait(5)
+            status = control.status()
+            assert status["install_id"] and 0 < status["percent"] < 100
+            assert control.control("cancel", {"install_id": "stale"})["operation"] == "install"
+            assert control.control("cancel", status)["operation"] == "cancel"
+        finally:
+            resume.set()
+        result = future.result(timeout=5)
+    assert not result["operation"] and not result["install_id"] and result["percent"] == 0
+    assert sdk.profile("easy-media")["executable"] == str(previous)
+    assert previous.read_bytes() == b"previous"
+    assert list(root.iterdir()) == [previous.parents[1]]
+    assert control.control("install", {})["installed_version"] == "v0.5.27"
+
+
+def test_download_retries_with_clean_archive_and_reports_each_failure(tela, tmp_path, monkeypatch):
+    installer = tela[-1].installer
+    archive = tmp_path / "tela.zip"
+    data = b"correct"
+    item = dict(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+    responses = iter([b"bad", b"corrupt", data])
+
+    def fetch(url, timeout):
+        assert not archive.exists()
+        return io.BytesIO(next(responses))
+
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    installer._download(archive, "v0.5.26", item, "github", Mock())
+    assert archive.read_bytes() == data
+    archive.unlink()
+    responses = iter([b"bad", b"corrupt", b"too long"])
+    with pytest.raises(installer.TelaError) as error:
+        installer._download(archive, "v0.5.26", item, "github", Mock())
+    assert "已接收 3 字节，预期 7 字节" in str(error.value)
+    assert "ghfast：SHA-256" in str(error.value)
+    assert "已接收 8 字节" in str(error.value)
+    assert not archive.exists()

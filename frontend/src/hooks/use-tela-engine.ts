@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ComfyApp } from '@comfyorg/comfyui-frontend-types'
 
-type Action = 'start' | 'stop' | 'free' | 'install' | 'configure'
+import { useT } from '@/lib/i18n'
+
+type Action = 'start' | 'stop' | 'free' | 'install' | 'configure' | 'cancel'
 interface EngineStatus {
   state: 'ready' | 'busy' | 'starting' | 'stopped' | 'unavailable'
   operation: Action | ''
   percent: number
+  install_id?: string
+  confirmation?: { current: string; latest: string; downgrade: boolean }
   installed: boolean
   executable?: string
   installed_version?: string
@@ -26,12 +30,21 @@ async function request(app: ComfyApp, signal: AbortSignal, body?: object): Promi
 }
 
 export function useTelaEngine(app: ComfyApp) {
+  const t = useT()
   const [status, setStatus] = useState<EngineStatus>()
   const [pending, setPending] = useState<Action>()
   const [error, setError] = useState('')
   const [offline, setOffline] = useState('')
   const action = useRef<AbortController | null>(null)
   const revision = useRef(0)
+  const cancelling = useRef<AbortController | null>(null)
+  const [cancelPending, setCancelPending] = useState(false)
+  const installing = pending === 'install'
+
+  useEffect(() => () => {
+    action.current?.abort()
+    cancelling.current?.abort()
+  }, [app])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -45,18 +58,40 @@ export function useTelaEngine(app: ComfyApp) {
           setOffline('')
         }
       } catch (cause) {
-        if (!controller.signal.aborted) setOffline(String(cause))
+        if (id === revision.current && !controller.signal.aborted) setOffline(String(cause))
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(poll, action.current ? 1000 : 5000)
       }
     }
-    void poll()
+    // Get the server-issued install ID promptly, then refresh once cleanup ends.
+    if (installing) timer = setTimeout(poll, 250)
+    else void poll()
     return () => {
       controller.abort()
-      action.current?.abort()
       clearTimeout(timer)
     }
-  }, [app])
+  }, [app, installing])
+
+  const cancelInstall = useCallback(async () => {
+    if (!status?.install_id || cancelling.current) return
+    const controller = new AbortController()
+    cancelling.current = controller
+    setCancelPending(true)
+    setError('')
+    const id = revision.current
+    try {
+      const next = await request(app, controller.signal, { action: 'cancel', install_id: status.install_id })
+      if (!controller.signal.aborted && id === revision.current) {
+        revision.current++
+        setStatus(next)
+      }
+    } catch (cause) {
+      if (!controller.signal.aborted && id === revision.current) setError(String(cause))
+    } finally {
+      cancelling.current = null
+      if (!controller.signal.aborted) setCancelPending(false)
+    }
+  }, [app, status?.install_id])
 
   const run = useCallback(async (name: Action, data: object = {}) => {
     if (action.current) return
@@ -65,7 +100,19 @@ export function useTelaEngine(app: ComfyApp) {
     setPending(name)
     setError('')
     try {
-      const result = await request(app, controller.signal, { ...data, action: name })
+      const body = { ...data, action: name }
+      let result = await request(app, controller.signal, body)
+      if (name === 'install' && result.confirmation && !controller.signal.aborted) {
+        const { current, latest, downgrade } = result.confirmation
+        setStatus(result)
+        const confirmed = await app.extensionManager.dialog.confirm({
+          title: t('tela.reinstallTitle'),
+          message: t(downgrade ? 'tela.downgrade' : 'tela.reinstall', { current, latest }),
+        })
+        if (!confirmed || controller.signal.aborted) return false
+        result = await request(app, controller.signal, { ...body, confirmation: result.confirmation })
+        if (result.confirmation) throw new Error(t('tela.versionChanged'))
+      }
       if (!controller.signal.aborted) {
         setStatus(result)
         setOffline('')
@@ -78,7 +125,8 @@ export function useTelaEngine(app: ComfyApp) {
       action.current = null
       if (!controller.signal.aborted) setPending(undefined)
     }
-  }, [app])
+  }, [app, t])
 
-  return { status, operation: pending || status?.operation, error: offline || error, run }
+  const operation = cancelPending || status?.operation === 'cancel' ? 'cancel' : pending || status?.operation
+  return { status, operation, error: error || offline, run, cancelInstall }
 }

@@ -22,6 +22,13 @@
     "startPending": "启动中",
     "stopPending": "停止中",
     "freePending": "清理中",
+    "reinstallTitle": "Tela 更新",
+    "reinstall": "当前已是最新版本（{current}），是否重新下载？",
+    "downgrade": "当前版本 {current} 高于最新正式版 {latest}。重新下载会降级到 {latest}，是否继续？",
+    "versionChanged": "版本已变更，请重新检查更新。",
+    "cancelDownload": "停止下载",
+    "cancelHint": "取消本次下载并删除临时文件，保留现有版本",
+    "cancelPending": "正在取消",
     "installPending": "安装中"
   },
   "streetView": {

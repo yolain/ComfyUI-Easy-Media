@@ -24,7 +24,7 @@ const weights = ['diffusion_model', 'text_encoder', 'video_vae', 'audio_vae']
 
 function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const t = useT()
-  const { status, operation, error, run } = useTelaEngine(app)
+  const { status, operation, error, run, cancelInstall } = useTelaEngine(app)
   const [open, setOpen] = useState(false)
   const [pathOpen, setPathOpen] = useState(false)
   const [executable, setExecutable] = useState('')
@@ -110,35 +110,43 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
         </Button>
         <Button size="sm" variant="outline" className={actionClass} disabled={locked || !ready}
           onClick={() => void run('free')}><MemoryStick />{t('tela.free')}</Button>
-        <Popover open={open} onOpenChange={setOpen}>
-          <PopoverTrigger asChild>
-            <Button size="sm" variant="outline" className={actionClass} disabled={locked || running}>
-              <Download />{installLabel}
-            </Button>
-          </PopoverTrigger>
-          <PopoverContent align="end" className="grid w-64 gap-3 p-4 text-xs">
-            <span className="font-medium">{t('tela.latest')}</span>
-            <Select value={cuda} onValueChange={setCuda}>
-              <SelectTrigger aria-label="CUDA"><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="cu128">CUDA 12.8</SelectItem>
-                <SelectItem value="cu134">CUDA 13.4</SelectItem>
-              </SelectContent>
-            </Select>
-            <Select value={mirror} onValueChange={setMirror}>
-              <SelectTrigger aria-label={t('tela.source')}><SelectValue /></SelectTrigger>
-              <SelectContent>
-                <SelectItem value="github">GitHub</SelectItem>
-                <SelectItem value="ghfast">ghfast.top</SelectItem>
-                <SelectItem value="gh-proxy">gh-proxy.com</SelectItem>
-              </SelectContent>
-            </Select>
-            <Button size="sm" disabled={locked || running} onClick={() => {
-              setOpen(false)
-              void run('install', { cuda, mirror })
-            }}>{installLabel}</Button>
-          </PopoverContent>
-        </Popover>
+        {operation === 'install' || operation === 'cancel' ? (
+          <Button size="sm" variant="outline" className={actionClass}
+            disabled={operation === 'cancel' || !status?.install_id}
+            title={t('tela.cancelHint')} onClick={() => void cancelInstall()}>
+            <Square />{t('tela.cancelDownload')}
+          </Button>
+        ) : (
+          <Popover open={open} onOpenChange={setOpen}>
+            <PopoverTrigger asChild>
+              <Button size="sm" variant="outline" className={actionClass} disabled={locked || running}>
+                <Download />{installLabel}
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="grid w-64 gap-3 p-4 text-xs">
+              <span className="font-medium">{t('tela.latest')}</span>
+              <Select value={cuda} onValueChange={setCuda}>
+                <SelectTrigger aria-label="CUDA"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="cu128">CUDA 12.8</SelectItem>
+                  <SelectItem value="cu134">CUDA 13.4</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select value={mirror} onValueChange={setMirror}>
+                <SelectTrigger aria-label={t('tela.source')}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="github">GitHub</SelectItem>
+                  <SelectItem value="ghfast">ghfast.top</SelectItem>
+                  <SelectItem value="gh-proxy">gh-proxy.com</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button size="sm" disabled={locked || running} onClick={() => {
+                setOpen(false)
+                void run('install', { cuda, mirror })
+              }}>{installLabel}</Button>
+            </PopoverContent>
+          </Popover>
+        )}
       </div>
     </div>
   )

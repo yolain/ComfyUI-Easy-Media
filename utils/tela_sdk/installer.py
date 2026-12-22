@@ -2,26 +2,32 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
 from typing import Callable
+from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from packaging.version import Version
 
-from .client import PREVIEW_VERSION, TelaError
-from .loader import PROFILE, configure
-from .profiles import profiles
+from .client import PREVIEW_VERSION, TelaError, log
+from .loader import configure
 
 MIRRORS = {"github": "", "ghfast": "https://ghfast.top/", "gh-proxy": "https://gh-proxy.com/"}
 REPO = "sfumato-ai/tela"
+
+
+class InstallCancelled(Exception):
+    """The active download was stopped before publishing the new version."""
 
 
 def release_asset(cuda: str) -> tuple[str, dict]:
@@ -62,38 +68,79 @@ def unpack(archive: Path, stage: Path) -> Path:
     return binary
 
 
-def install(cuda: str, mirror: str, progress: Callable[[int], None]) -> None:
+def _download(archive: Path, tag: str, item: dict, mirror: str, progress: Callable[[int], None]) -> None:
+    sources = [mirror, *(key for key in MIRRORS if key != mirror)]
+    failures = []
+    expected = item["size"]
+    if type(expected) is not int or expected <= 0:
+        raise TelaError("GitHub 返回的安装包大小无效")
+    for source in sources:
+        progress(0)
+        url = f"{MIRRORS[source]}https://github.com/{REPO}/releases/download/{tag}/{archive.name}"
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with urlopen(url, timeout=45) as response, archive.open("xb") as file:
+                read = getattr(response, "read1", response.read)
+                while chunk := read(256 * 1024):
+                    size += len(chunk)
+                    if size > expected:
+                        break
+                    file.write(chunk)
+                    digest.update(chunk)
+                    progress(size * 99 // expected)
+            if size != expected:
+                reason = f"大小不符，已接收 {size} 字节，预期 {expected} 字节"
+            elif "sha256:" + digest.hexdigest() != item["digest"]:
+                reason = f"SHA-256 校验失败，已接收 {size} 字节，预期 {expected} 字节"
+            else:
+                return
+        except (URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+            reason = f"下载中断，已接收 {size} 字节，预期 {expected} 字节（{exc}）"
+        archive.unlink(missing_ok=True)
+        failures.append(f"{source}：{reason}")
+        log.warning("Tela %s %s", tag, failures[-1])
+    progress(0)
+    raise TelaError("Tela 所有下载源均失败：" + "；".join(failures))
+
+
+def install(
+    cuda: str, mirror: str, progress: Callable[[int], None],
+    current_version: str | None, confirmation: object = None,
+) -> dict | None:
     if mirror not in MIRRORS:
         raise ValueError("无效的 GitHub 下载源")
+    progress(0)
     tag, item = release_asset(cuda)
+    progress(0)
     root = Path.home() / ".local" / "share" / "easy-media" / "tela"
     root.mkdir(parents=True, exist_ok=True)
     destination = root / f"{tag}-{cuda}"
-    current = profiles().get(PROFILE, {})
-    if current.get("installed_version") and Version(current["installed_version"]) > Version(tag):
-        raise TelaError("本地引擎版本较新，已跳过降级")
-    # A previous interrupted extraction must never be treated as an install.
     if (destination / ".installing").exists():
         raise TelaError(f"Tela 正在安装或上次安装中断，请确认没有安装任务后移走残留目录：{destination}")
+    current = Version(current_version) if current_version else None
+    latest = Version(tag)
+    if current is not None and current >= latest:
+        # Recheck both versions after the dialog so a stale confirmation cannot authorize another release.
+        prompt = dict(current=current_version, latest=tag, downgrade=current > latest)
+        if confirmation != prompt:
+            return prompt
+        # Keep the old executable intact, even if Windows has its DLLs open.
+        if destination.exists():
+            destination = root / f"{tag}-{cuda}-{secrets.token_hex(6)}"
+    elif confirmation is not None:
+        raise TelaError("Tela 版本已变更，请重新检查更新")
     if destination.is_dir():
         binary = destination / "bin" / ("tela.exe" if item["name"].endswith(".zip") else "tela")
         if not binary.is_file():
             raise TelaError("本地 Tela 安装不完整")
+        progress(100)
         configure(binary, tag)
         return
     with tempfile.TemporaryDirectory(dir=root) as directory:
         archive = Path(directory) / item["name"]
-        url = f"{MIRRORS[mirror]}https://github.com/{REPO}/releases/download/{tag}/{archive.name}"
-        digest = hashlib.sha256()
-        with urlopen(url, timeout=45) as response, archive.open("xb") as file:
-            while chunk := response.read(1024 * 1024):
-                file.write(chunk)
-                if file.tell() > item["size"]:
-                    raise TelaError("Tela 安装包大小异常")
-                digest.update(chunk)
-                progress(file.tell() * 100 // item["size"])
-            if file.tell() != item["size"] or "sha256:" + digest.hexdigest() != item["digest"]:
-                raise TelaError("Tela SHA-256 校验失败，请切换下载源")
+        _download(archive, tag, item, mirror, progress)
+        progress(99)
         # On Windows scanners can hold open files in the extracted tree, which
         # prevents renaming its parent. Publish the profile only after extraction.
         direct = archive.suffix == ".zip"
@@ -105,6 +152,7 @@ def install(cuda: str, mirror: str, progress: Callable[[int], None]) -> None:
             if direct:
                 marker.touch(exist_ok=False)
             binary = unpack(archive, stage)
+            progress(100)
             if direct:
                 marker.unlink()
             else:
