@@ -104,6 +104,8 @@
     "title": "采样预览",
     "meta": "片段 {segment} · {pass} · {step}/{total}",
     "playbackProgress": "采样预览播放进度",
+    "tela": "Tela",
+    "stepProgress": "采样步数进度",
     "hidePreview": "隐藏采样预览",
     "showPreview": "显示采样预览",
     "pausePreview": "暂停采样预览",

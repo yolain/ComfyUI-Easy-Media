@@ -220,6 +220,8 @@ Both nodes offload ComfyUI's loaded models and clear allocator caches before loc
 
 `easy multitrackProject` manages segment-by-segment generation for MiniMax H3 projects. The editor's dimensions are the **first-pass dimensions**; dual sampling scales up from this size for the second pass. Project files are stored in `ComfyUI/output/easy_media/projects/<project_name>/`, including segment media, project records, and context latents for continuation.
 
+**Tela live preview.** When you run a project from ComfyUI with [Tela v0.5.26](https://github.com/sfumato-ai/tela/releases/tag/v0.5.26) or later, the project node automatically refreshes a still image and shows the current sampling step. Click the image to pause updates or jump back to the latest frame. Rendering continues while paused. Tela v0.5.23–0.5.25 shows job progress only.
+
 #### Encoding and Sampling
 
 1. **Read and encode the task:** Load its prompts and media, build conditioning for text-to-video, first/last frames, last-frame-only, or multimedia references according to the task mode, and create audio/video latents. When audio is locked, encode it and apply sampling constraints.

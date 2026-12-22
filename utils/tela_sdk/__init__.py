@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .client import MIN_VERSION, Client, TelaError, log
+from .client import MIN_VERSION, Client, PreviewCallback, TelaError, log
 from .profiles import profile, register_comfy_models_dir, register_upscaler
 from .references import References
 from .request import asset, build_request, request_loras
@@ -46,6 +46,7 @@ def render(
     output_dir: str | Path,
     interrupt: Callable[[], None],
     progress: Callable[[int], None],
+    preview: PreviewCallback | None = None,
 ) -> dict:
     payload, warnings = build_request(engine, task, png)
     p = profile(engine["profile"])
@@ -72,6 +73,10 @@ def render(
     with active_job(client.endpoint):
         if ensure_ready(client, payload["model"], interrupt, assets):
             warnings.append("Tela 常驻策略或目录变更待重启，沿用当前服务。")
+        if not client.supports_preview:
+            preview = None
+        if preview is not None:
+            payload["preview"] = True
         interrupt()
         job_id = client.submit(payload)
         log.info("Tela Project %s segment %s job %s", task["project_node_id"], task["segment_index"], job_id)
@@ -87,7 +92,7 @@ def render(
         dest = directory / name
         partial = dest.with_suffix(".part")
         try:
-            client.wait(job_id, deadline, interrupt, progress)
+            client.wait(job_id, deadline, interrupt, progress, preview)
             with partial.open("xb") as file:
                 client.download(job_id, file, deadline, interrupt)
             interrupt()

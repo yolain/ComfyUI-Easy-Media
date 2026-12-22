@@ -1429,6 +1429,7 @@ class EasyTelaRender(io.ComfyNode):
     def execute(cls, model_loader: dict, task: dict, refs: tuple) -> io.NodeOutput:
         from comfy.model_management import throw_exception_if_processing_interrupted
         from ..utils import tela_sdk
+        from ..utils.sampling_preview import create_tela_preview_callback
 
         tela_sdk.register_comfy_models_dir(folder_paths.models_dir)
         # ComfyUI maps this expanded node to the project. Updating the parent
@@ -1441,6 +1442,7 @@ class EasyTelaRender(io.ComfyNode):
             folder_paths.get_output_directory(),
             throw_exception_if_processing_interrupted,
             progress.update_absolute,
+            preview=create_tela_preview_callback(task["project_node_id"], task["segment_index"]),
         )
         for warning in result["warnings"]:
             log_node_info("Tela", warning)

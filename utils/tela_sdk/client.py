@@ -14,6 +14,9 @@ from packaging.version import InvalidVersion, Version
 from .profiles import api_key
 
 MIN_VERSION = Version("0.5.23")
+PREVIEW_VERSION = Version("0.5.26")
+MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+PreviewCallback = Callable[[bytes, int, int], None]
 log = logging.getLogger("easy_media.tela")
 
 
@@ -62,6 +65,7 @@ class Client:
         self.endpoint = profile["endpoint"]
         self.key = api_key(profile)
         self.timeout = profile["request_timeout_s"]
+        self.supports_preview = False
 
     @contextmanager
     def stream(
@@ -104,6 +108,7 @@ class Client:
         health = self.get("/health", timeout)
         if not supports_version(health.get("version")) or not health.get("ready"):
             raise TelaError(f"{self.endpoint} 需要就绪的 Tela >= {MIN_VERSION} 服务，请检查版本和端口")
+        self.supports_preview = Version(health["version"]) >= PREVIEW_VERSION
         return health
 
     def submit(self, payload: dict) -> str:
@@ -127,9 +132,39 @@ class Client:
             if exc.status != 404:
                 raise
 
+    def _preview(self, job_id: str, sequence: int, progress: int, publish: PreviewCallback) -> int:
+        try:
+            with self.stream("GET", f"/v1/videos/{job_id}/preview", timeout=1.0) as response:
+                headers = response.headers
+                if headers.get_content_type() != "image/png":
+                    raise TelaError("预览格式不是 PNG")
+                # The server can replace its latest frame between the two GETs.
+                seq = int(headers.get("X-Tela-Preview-Seq", sequence))
+                step = int(headers.get("X-Tela-Preview-Step", ""))
+                steps = int(headers.get("X-Tela-Preview-Steps", ""))
+                if seq < sequence or steps <= 0 or not 0 <= step <= steps:
+                    raise TelaError("预览序号或步数无效")
+                png = response.read(MAX_PREVIEW_BYTES + 1)
+                if len(png) > MAX_PREVIEW_BYTES:
+                    raise TelaError("预览图片过大")
+            # v0.5.26's final decode event reuses the zero-initialized step.
+            if progress >= 95 or step == steps:
+                step = steps - 1
+            publish(png, step, steps)
+            return seq
+        except HTTPError as exc:
+            # The frame is discarded as soon as the job finishes.
+            if exc.status != 404:
+                log.warning("Tela %s 预览请求失败 (%s)", job_id, exc)
+        except Exception as exc:  # Optional preview decoding/transport must not abort the video job.
+            log.warning("Tela %s 跳过异常预览 (%s)", job_id, type(exc).__name__)
+        return sequence
+
     def wait(
-        self, job_id: str, deadline: float, interrupt: Callable[[], None], progress: Callable[[int], None]
+        self, job_id: str, deadline: float, interrupt: Callable[[], None], progress: Callable[[int], None],
+        preview: PreviewCallback | None = None,
     ) -> None:
+        last_sequence = 0
         while True:
             interrupt()
             remaining = deadline - time.monotonic()
@@ -150,7 +185,15 @@ class Client:
             if not isinstance(value, (float, int)) or not 0 <= value <= 100:
                 raise TelaError("轮询任务进度无效")
             progress(min(99, int(value)))
-            time.sleep(min(1, remaining))
+            sequence = job.get("preview_seq")
+            remaining = deadline - time.monotonic()
+            if (
+                preview is not None and status == "in_progress" and job.get("preview_available") is True
+                and type(sequence) is int and sequence > last_sequence and remaining > 1
+            ):
+                interrupt()
+                last_sequence = self._preview(job_id, sequence, int(value), preview)
+            time.sleep(max(0, min(1, deadline - time.monotonic())))
 
     def download(self, job_id: str, file: BinaryIO, deadline: float, interrupt: Callable[[], None]) -> None:
         remaining = deadline - time.monotonic()

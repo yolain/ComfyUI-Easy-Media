@@ -192,6 +192,11 @@ function SamplingPreviewWidgetInner({
 
   if (!displayedPreview) return null
   const passLabel = t(`samplingPreview.${displayedPreview.sampling_pass}`)
+  // Tela replaces a single still on each update. It has no playback timeline.
+  const isTela = displayedPreview.sampling_pass === 'tela'
+  const progress = isTela && displayedPreview.total > 0
+    ? displayedPreview.step / displayedPreview.total * 100
+    : playbackProgress
   const decodedFrameIndex = decodedFrames.length <= 1 || playbackFrameCount <= 1
     ? 0
     : Math.min(
@@ -242,15 +247,15 @@ function SamplingPreviewWidgetInner({
   const progressBar = (
     <div
       role="progressbar"
-      aria-label={t('samplingPreview.playbackProgress')}
+      aria-label={t(isTela ? 'samplingPreview.stepProgress' : 'samplingPreview.playbackProgress')}
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-valuenow={Math.round(playbackProgress)}
+      aria-valuenow={Math.round(progress)}
       className="h-1.5 w-full overflow-hidden rounded-full bg-muted"
     >
       <div
         className="h-full rounded-full bg-primary"
-        style={{ width: `${playbackProgress}%` }}
+        style={{ width: `${progress}%` }}
       />
     </div>
   )

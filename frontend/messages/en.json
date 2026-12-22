@@ -104,6 +104,8 @@
     "title": "Sampling preview",
     "meta": "Segment {segment} · {pass} · {step}/{total}",
     "playbackProgress": "Sampling preview playback progress",
+    "tela": "Tela",
+    "stepProgress": "Sampling step progress",
     "hidePreview": "Hide sampling preview",
     "showPreview": "Show sampling preview",
     "pausePreview": "Pause sampling preview",

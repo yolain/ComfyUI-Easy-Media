@@ -8400,8 +8400,13 @@ def test_tela_upscaler_registration_merges_latest_profile(monkeypatch, tmp_path)
     assert json.loads(path.read_text()) == config
 
 
-@pytest.mark.parametrize("audio_mode, dual", [("generate", False), ("forced", False), ("generate", True)])
-def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual):
+@pytest.mark.parametrize("audio_mode, dual, version, client_id", [
+    ("generate", False, "0.5.23", "client-a"),
+    ("forced", False, "0.5.26", None),
+    ("generate", True, "0.5.26", "client-a"),
+])
+def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, version, client_id):
+    import base64
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -8409,7 +8414,22 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual):
     monkeypatch.setattr(project.folder_paths, "models_dir", str(tmp_path), raising=False)
     monkeypatch.setattr(sys.modules["comfy.model_management"], "throw_exception_if_processing_interrupted",
                         lambda: None, raising=False)
-    polls = iter([("queued", 0), ("in_progress", 37), ("in_progress", 82), ("completed", 100)])
+    events = []
+    transport = sys.modules["server"].PromptServer.instance
+    transport.client_id = client_id
+    transport.last_node_id = "24.0.telaRender"
+    transport.send_sync = lambda *args: events.append(args)
+    monkeypatch.setitem(sys.modules, "comfy_execution.utils", types.SimpleNamespace(
+        get_executing_context=lambda: types.SimpleNamespace(prompt_id="prompt-1")
+    ))
+    # First PNG advances to seq 2 before the GET. Later frames race completion
+    # or are corrupt, and must not prevent the last good update or MP4 download.
+    polls = iter([("queued", 0, None), ("in_progress", 20, None), ("in_progress", 37, 1),
+                  ("in_progress", 41, 2), ("in_progress", 52, 3), ("in_progress", 82, 4),
+                  ("in_progress", 95, 5), ("completed", 100, None)])
+    previews = iter([2, 3, 4, 5])
+    png = BytesIO()
+    Image.new("RGB", (32, 16), "red").save(png, "PNG")
     client_module = import_module("easy_media.utils.tela_sdk.client")
     monkeypatch.setattr(client_module, "time", types.SimpleNamespace(
         monotonic=client_module.time.monotonic, sleep=lambda _: None,
@@ -8418,24 +8438,38 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual):
     payloads = []
 
     class Handler(BaseHTTPRequestHandler):
-        def reply(self, value, status=200):
+        def reply(self, value, status=200, seq=None):
             calls.append((self.command, self.path))
             binary = isinstance(value, bytes)
             data = value if binary else json.dumps(value).encode()
             self.send_response(status)
-            self.send_header("Content-Type", "video/mp4" if binary else "application/json")
+            if seq:
+                self.send_header("Content-Type", "image/png")
+                self.send_header("X-Tela-Preview-Seq", str(seq))
+                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else "2")
+                self.send_header("X-Tela-Preview-Steps", "8")
+            else:
+                self.send_header("Content-Type", "video/mp4" if binary else "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
 
         def do_GET(self):
             if self.path == "/v1/videos/vid_test":
-                status, progress = next(polls)
-                self.reply({"id": "vid_test", "status": status, "progress": progress})
+                status, progress, seq = next(polls)
+                self.reply({"id": "vid_test", "status": status, "progress": progress,
+                            "preview_available": seq is not None, "preview_seq": seq})
+                return
+            if self.path == "/v1/videos/vid_test/preview":
+                seq = next(previews)
+                if seq == 3:
+                    self.reply({}, 404)
+                else:
+                    self.reply(b"invalid" if seq == 4 else png.getvalue(), seq=seq)
                 return
             self.reply({
                 "/readyz": {"ready": True},
-                "/health": {"ready": True, "version": "0.5.23"},
+                "/health": {"ready": True, "version": version},
                 "/v1/models": {"data": [{"id": "h3"}]},
                 "/v1/videos/vid_test/content": b"local fixture",
             }[self.path])
@@ -8481,7 +8515,21 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual):
             assert json.loads(config.read_text()) == {"profiles": [profile]}
             bar = _ProgressBar.instances[-1]
             assert bar.total == 100
-            assert [value for value, _ in bar.updates] == [0, 37, 82, 100]
+            assert [value for value, _ in bar.updates] == [0, 20, 37, 41, 52, 82, 95, 100]
+            if version == "0.5.26" and client_id:
+                assert payloads[0]["preview"] is True
+                assert calls.count(("GET", "/v1/videos/vid_test/preview")) == 4
+                assert [event[1]["step"] for event in events] == [3, 8]
+                for name, data, sid in events:
+                    assert name == "easy_media.sampling_preview" and sid == client_id
+                    assert data["node_id"] == data["display_node_id"] == "24"
+                    assert data["prompt_id"] == "prompt-1" and data["segment_index"] == 0
+                    assert data["total"] == 8 and data["sampling_pass"] == "tela"
+                    assert data["frame_count"] == 1 and data["fps"] is None
+                    assert Image.open(BytesIO(base64.b64decode(data["image"]))).size == (32, 16)
+            else:
+                assert "preview" not in payloads[0]
+                assert not events and not any(path.endswith("/preview") for _, path in calls)
             assert payloads[0]["options"][0] == "lora=none"
             assert payloads[0]["audio"] == audio_mode
             if locked:
