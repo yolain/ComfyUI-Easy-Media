@@ -31,7 +31,7 @@ def tela(monkeypatch, tmp_path):
     monkeypatch.setenv("TELA_PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setenv("EASY_MEDIA_TELA_EXECUTABLE", str(tmp_path / "bin/tela"))
     (tmp_path / "bin").mkdir()
-    (tmp_path / "bin/tela").touch()
+    (tmp_path / "bin/tela").touch(mode=0o755)
     for folder, names in {"diffusion_models": ["h3", "h3-int4"], "text_encoders": ["clip"],
                           "vae": ["video", "audio"], "loras": ["turbo", "style", "invalid"]}.items():
         (tmp_path / folder).mkdir()
@@ -45,6 +45,29 @@ def tela(monkeypatch, tmp_path):
     monkeypatch.setattr(import_module("easy_media.utils.tela_sdk.profiles"), "_comfy_models_dir", None)
     control = import_module("easy_media.utils.tela_sdk.control")
     return nodes, project, sdk, control
+
+
+@pytest.mark.parametrize("source", ["env", "path"])
+def test_status_persists_discovered_executable_once(tela, tmp_path, monkeypatch, source):
+    control = tela[-1]
+    binary = str(tmp_path / "bin/tela")
+    if source == "path":
+        monkeypatch.delenv("EASY_MEDIA_TELA_EXECUTABLE")
+    lookup = Mock(return_value=binary)
+    monkeypatch.setattr("shutil.which", lookup)
+    assert control.status()["executable"] == binary
+    config = tmp_path / "profiles.json"
+    assert json.loads(config.read_text())["profiles"][0]["executable"] == binary
+    monkeypatch.delenv("EASY_MEDIA_TELA_EXECUTABLE", raising=False)
+    assert control.status()["executable"] == binary
+    assert control.local_profile()["executable"] == binary
+    assert lookup.call_count == int(source == "path")
+
+
+def test_status_skips_invalid_executable(tela, tmp_path, monkeypatch):
+    monkeypatch.setenv("EASY_MEDIA_TELA_EXECUTABLE", str(tmp_path / "missing"))
+    assert not tela[-1].status()["installed"]
+    assert not (tmp_path / "profiles.json").exists()
 
 
 @pytest.mark.parametrize("model,mode", [("h3", "fold"), ("h3-int4", "branch")])

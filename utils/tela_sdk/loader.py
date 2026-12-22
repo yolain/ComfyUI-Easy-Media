@@ -64,8 +64,10 @@ _H3_MODULE = re.compile(
 )
 
 
-def configure(executable: Path, version: str = "") -> None:
+def configure(executable: Path, version: str = "", *, only_if_missing: bool = False) -> None:
     with edit_profile(PROFILE, create=True) as entry:
+        if only_if_missing and len(entry) > 1:
+            return  # A concurrent manual configuration takes precedence.
         if len(entry) == 1:
             entry.update(mode="managed", endpoint="http://127.0.0.1:8766", residency="park")
         if entry.get("mode") != "managed":
@@ -73,21 +75,27 @@ def configure(executable: Path, version: str = "") -> None:
         entry.update(executable=str(executable), installed_version=version)
 
 
+def discover_profile() -> dict | None:
+    existing = profiles().get(PROFILE)
+    if existing is not None:
+        return existing
+    executable = os.environ.get("EASY_MEDIA_TELA_EXECUTABLE") or shutil.which("tela")
+    if not executable:
+        return None
+    path = Path(executable)
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        return None
+    configure(path, only_if_missing=True)
+    return profile(PROFILE)
+
+
 def local_profile() -> dict:
     import folder_paths
 
     register_comfy_models_dir(folder_paths.models_dir)
-    entries = profiles()
-    if PROFILE not in entries:
-        # Only the host environment may select an executable, never a workflow.
-        executable = os.environ.get("EASY_MEDIA_TELA_EXECUTABLE") or shutil.which("tela")
-        if not executable:
-            raise TelaError("请先在 Tela 节点配置进程路径或下载引擎")
-        path = Path(executable)
-        if not path.is_absolute() or not path.is_file():
-            raise TelaError("EASY_MEDIA_TELA_EXECUTABLE 需要可执行文件的绝对路径")
-        configure(path)
-    p = profile(PROFILE)
+    p = discover_profile()
+    if p is None:
+        raise TelaError("请先在 Tela 节点配置有效的可执行文件路径或下载引擎")
     if p["mode"] != "managed":
         raise TelaError("easy-media 需要本机托管配置")
     return p

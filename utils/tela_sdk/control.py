@@ -1,14 +1,12 @@
 """Fixed local engine controls. Workflow data cannot supply executable paths or URLs."""
 from __future__ import annotations
 
-import os
-import shutil
 import threading
 from pathlib import Path
 
 from . import installer, service
 from .client import Client, TelaError
-from .loader import PROFILE, bind_components, configure, local_profile
+from .loader import PROFILE, bind_components, configure, discover_profile, local_profile
 from .profiles import profiles, resolve_tela_executable
 
 _action = threading.Lock()
@@ -17,8 +15,8 @@ _percent = 0
 
 
 def status() -> dict:
-    p = profiles().get(PROFILE)
-    executable = p.get("executable") if p else os.environ.get("EASY_MEDIA_TELA_EXECUTABLE") or shutil.which("tela")
+    p = discover_profile()
+    executable = p.get("executable") if p else None
     installed = bool(executable and Path(executable).is_file())
     info = service.managed_status(p) if p and p["mode"] == "managed" else {"state": "stopped"}
     return dict(info, installed=installed, executable=executable or "",
