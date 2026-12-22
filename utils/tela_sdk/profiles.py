@@ -7,7 +7,9 @@ import os
 import re
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 from urllib.parse import urlsplit
 
 
@@ -68,6 +70,24 @@ def _managed_executable(value: object) -> str:
     return value
 
 
+def resolve_tela_executable(value: object) -> Path:
+    """Only accept a local Tela installation, never a command or uploaded file."""
+    import folder_paths
+
+    raw = value.strip().strip('"') if isinstance(value, str) else ""
+    if not Path(raw).is_absolute() or raw.startswith(("//", "\\\\")) or "\x00" in raw:
+        raise ValueError("请填写本机 Tela 安装目录、bin 目录或可执行文件的绝对路径")
+    path = Path(_managed_executable(raw)).resolve()
+    if (path.name.lower() != _TELA_BINARY or not path.is_file() or not os.access(path, os.X_OK)
+            or str(path).startswith(("//", "\\\\"))):
+        raise ValueError(f"请检查路径和执行权限，未找到有效的 {_TELA_BINARY}")
+    for directory in (folder_paths.get_input_directory(), folder_paths.get_output_directory(),
+                      folder_paths.get_temp_directory(), folder_paths.get_user_directory()):
+        if directory and path.is_relative_to(Path(directory).resolve()):
+            raise ValueError("不能从 ComfyUI 上传、输出、临时或用户数据目录启动引擎")
+    return path
+
+
 _profile_lock = threading.Lock()
 
 
@@ -75,31 +95,44 @@ def _profiles_path() -> Path:
     return Path(os.environ.get("TELA_PROFILES_FILE", "~/.config/tela/profiles.json")).expanduser()
 
 
-def register_upscaler(profile: dict, name: str) -> None:
-    """Merge a successfully rendered weight into the original, unexpanded profile."""
+@contextmanager
+def edit_profile(name: str, *, create: bool = False) -> Iterator[dict]:
+    """Atomically edit one entry without persisting expanded paths or defaults."""
     with _profile_lock:
         path = _profiles_path().resolve()
-        original = path.read_bytes()
-        config = json.loads(original)
-        entries = config["profiles"]
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        original = path.read_bytes() if path.exists() else None
+        config = json.loads(original) if original is not None else {"profiles": []}
+        entries = config.get("profiles") if isinstance(config, dict) else None
         if not isinstance(entries, list) or not all(isinstance(p, dict) for p in entries):
             raise ValueError("Tela profiles 格式错误")
-        matches = [p for p in entries if p.get("id") == profile["id"]]
-        if len(matches) != 1 or endpoint_url(matches[0].get("endpoint")) != profile["endpoint"]:
+        matches = [p for p in entries if p.get("id") == name]
+        if not matches and create:
+            matches.append({"id": name})
+            entries.append(matches[0])
+        if len(matches) != 1:
             raise ValueError("Tela 配置已变更")
-        names = matches[0].setdefault("latent_upscalers", [])
-        if not isinstance(names, list):
-            raise ValueError("latent_upscalers 应为文件名列表")
-        if name in names:
+        yield matches[0]
+        if original is not None and config == json.loads(original):
             return
-        names.append(name)
         with tempfile.TemporaryDirectory(dir=path.parent) as directory:
             temp = Path(directory) / path.name
             temp.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            temp.chmod(path.stat().st_mode & 0o777)
-            if path.read_bytes() != original:
+            temp.chmod((path.stat().st_mode & 0o777) if original is not None else 0o600)
+            if (path.read_bytes() if path.exists() else None) != original:
                 raise ValueError("Tela 配置已变更")
             os.replace(temp, path)
+
+
+def register_upscaler(profile: dict, name: str) -> None:
+    with edit_profile(profile["id"]) as entry:
+        if endpoint_url(entry.get("endpoint")) != profile["endpoint"]:
+            raise ValueError("Tela 配置已变更")
+        names = entry.setdefault("latent_upscalers", [])
+        if not isinstance(names, list):
+            raise ValueError("latent_upscalers 应为文件名列表")
+        if name not in names:
+            names.append(name)
 
 
 def profiles() -> dict[str, dict]:

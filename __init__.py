@@ -133,6 +133,8 @@ class EasyMediaExtension(ComfyExtension):
             EasyH3LockedAudioSelect,
             EasyH3JointProxyDecode,
             EasyH3ProjectArtifact,
+            EasyTelaLoader,
+            EasyTelaLoraLoader,
             EasyTelaTask,
             EasyTelaRender,
             EasyTelaRelease,

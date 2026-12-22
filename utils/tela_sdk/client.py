@@ -75,7 +75,7 @@ class Client:
         transport = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
         conn = transport(url.hostname, url.port, timeout=min(self.timeout, timeout or self.timeout))
         headers = {}
-        if self.key and path.startswith("/v1/"):
+        if self.key and (path.startswith("/v1/") or path == "/free"):
             headers["Authorization"] = "Bearer " + self.key
         if data is not None:
             headers["Content-Type"] = "application/json"

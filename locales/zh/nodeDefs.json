@@ -461,6 +461,30 @@
     "inputs": { "vae_name": { "name": "TAE 模型" } },
     "outputs": { "0": { "name": "预览 VAE" } }
   },
+  "easy telaLoader": {
+    "display_name": "Tela 加载器",
+    "description": "管理本机 Tela 引擎，选择多轨项目使用的 MiniMax H3 权重。更换权重后请先停止再启动。",
+    "inputs": {
+      "engine": { "name": "引擎" },
+      "diffusion_model": { "name": "扩散模型" },
+      "text_encoder": { "name": "文本编码器", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "video_vae": { "name": "视频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "audio_vae": { "name": "音频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "spark": { "name": "Spark" },
+      "spectral": { "name": "Spectral" }
+    },
+    "outputs": { "0": { "name": "模型加载器" } }
+  },
+  "easy telaLoraLoader": {
+    "display_name": "Tela LoRA 加载器",
+    "description": "为 Tela 模型追加 LoRA，可串接多个节点。",
+    "inputs": {
+      "model_loader": { "name": "模型加载器" },
+      "lora_name": { "name": "LoRA" },
+      "strength": { "name": "强度" }
+    },
+    "outputs": { "0": { "name": "模型加载器" } }
+  },
   "easy modelLoaderPack": {
     "display_name": "模型加载器打包",
     "description": "将模型组件组合为兼容 FastUse 节点的 FAST_MODEL_LOADER。",

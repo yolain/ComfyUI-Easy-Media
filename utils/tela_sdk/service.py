@@ -91,6 +91,12 @@ def _serve_args(p: dict, endpoint: str) -> list[str]:
     args = [str(Path(p["executable"])), "serve", "--offline", "--listen", listen, "--models", str(Path(p["models_dir"]))]
     if p["residency"] != "server":
         args += ["--residency", p["residency"]]
+    paths = p.get("component_paths", {})
+    for name, flag in (("diffusion_model", "--checkpoint"), ("text_encoder", "--text-encoder"),
+                       ("video_vae", "--video-vae"), ("video_vae", "--video-vae-decode"),
+                       ("audio_vae", "--audio-vae")):
+        if name in paths:
+            args.extend([flag, paths[name]])
     return args
 
 
@@ -218,6 +224,8 @@ def _check_files(p: dict, assets: Sequence[tuple[str, str]]) -> None:
 def _signature(p: dict, *, legacy: bool = False) -> str:
     keys = ("executable", "models_dir", "residency", "api_key_env")
     values = [p.get(k) for k in keys]
+    if p.get("component_paths"):
+        values.append(sorted(p["component_paths"].items()))
     if legacy:
         # Previous managed servers launched with an explicit empty LoRA stack.
         values.extend([None, ["none"]])
@@ -341,6 +349,8 @@ def _managed(
             service = None
         if service:
             _check_files(service.profile, assets)
+            if service.signature != signature and (p.get("component_paths") or service.profile.get("component_paths")):
+                raise TelaError("Tela 权重或引擎已变更，请先停止进程再启动")
             return client.check(), service.signature != signature
         _check_files(p, assets)
         # A held lease identifies a cooperating owner. A stale file or PID alone proves nothing.
@@ -426,6 +436,7 @@ def stop(profile: dict) -> None:
             profile["mode"] != "managed"
             or not service
             or service.owner != os.getpid()
+            or service.profile["id"] != profile["id"]
             or service.process.poll() is not None
             or base.with_suffix(".shared").exists()
         ):
@@ -445,3 +456,33 @@ def _stop_idle_services() -> None:
                 stop(service.profile)
             except (TelaError, OSError, ValueError) as exc:
                 log.warning("保留 Tela 服务 %s (%s)", service.profile["id"], exc)
+
+
+def managed_status(p: dict) -> dict:
+    """Report only our own process, never adopt an unrelated listener on this port."""
+    endpoint = p["endpoint"]
+    service = _owned.get(endpoint)
+    if (not service or service.owner != os.getpid() or service.profile["id"] != p["id"]
+            or service.process.poll() is not None):
+        return {"state": "stopped"}
+    status = {"pid": service.process.pid, "state": "unavailable"}
+    try:
+        health = Client(p).get("/health", timeout=1)
+    except TelaError as exc:
+        log.debug("Tela health unavailable: %s", exc)
+        return status
+    busy = _active.get(endpoint) or health.get("jobs_in_progress") or health.get("jobs_queued")
+    status.update(state="busy" if busy else "ready" if health.get("ready") else "starting",
+                  version=health.get("version"), free=health.get("vram_free_mb"), total=health.get("vram_total_mb"))
+    return status
+
+
+def free_vram(p: dict) -> None:
+    endpoint = p["endpoint"]
+    with _startup_lock(endpoint, time.monotonic() + 5, lambda: None) as base, _guard:
+        if managed_status(p)["state"] != "ready" or base.with_suffix(".shared").exists():
+            raise TelaError("请等待当前宿主独占的 Tela 进程空闲")
+        client = Client(p)
+        _require_idle(client.check())
+        with client.stream("POST", "/free") as response:
+            response.read(8192)

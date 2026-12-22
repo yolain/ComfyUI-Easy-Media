@@ -1,0 +1,64 @@
+"""Fixed local engine controls. Workflow data cannot supply executable paths or URLs."""
+from __future__ import annotations
+
+import os
+import shutil
+import threading
+from pathlib import Path
+
+from . import installer, service
+from .client import Client, TelaError
+from .loader import PROFILE, bind_components, configure, local_profile
+from .profiles import profiles, resolve_tela_executable
+
+_action = threading.Lock()
+_operation = ""
+_percent = 0
+
+
+def status() -> dict:
+    p = profiles().get(PROFILE)
+    executable = p.get("executable") if p else os.environ.get("EASY_MEDIA_TELA_EXECUTABLE") or shutil.which("tela")
+    installed = bool(executable and Path(executable).is_file())
+    info = service.managed_status(p) if p and p["mode"] == "managed" else {"state": "stopped"}
+    return dict(info, installed=installed, executable=executable or "",
+                installed_version=p.get("installed_version") if p else None,
+                operation=_operation, percent=_percent)
+
+
+def _progress(value: int) -> None:
+    global _percent
+    _percent = value
+
+
+def control(action: str, data: dict) -> dict:
+    global _operation
+    if action not in ("start", "stop", "free", "install", "configure"):
+        raise ValueError("未知 Tela 操作")
+    if not _action.acquire(blocking=False):
+        raise TelaError("Tela 正在执行其他操作")
+    try:
+        _progress(0)
+        _operation = action
+        if action in ("install", "configure") and status()["state"] != "stopped":
+            raise TelaError("请先停止 Tela 进程再修改引擎")
+        if action == "configure":
+            executable = resolve_tela_executable(data.get("executable"))
+            existing = profiles().get(PROFILE, {})
+            if existing.get("executable") != str(executable):
+                configure(executable)
+        elif action == "install":
+            installer.install(data.get("cuda", "cu128"), data.get("mirror", "github"), _progress)
+        elif action == "start":
+            p = bind_components(local_profile(), data.get("components"))
+            model = data["components"]["diffusion_model"]
+            with service.active_job(p["endpoint"]):
+                service.ensure_ready(Client(p), model, lambda: None)
+        elif action == "stop":
+            service.stop(local_profile())
+        else:
+            service.free_vram(local_profile())
+    finally:
+        _operation = ""
+        _action.release()
+    return status()

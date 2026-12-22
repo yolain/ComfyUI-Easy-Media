@@ -225,6 +225,15 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 
 `easy multitrackProject` 负责管理 MiniMax H3 项目的逐段生成。编辑器中的尺寸是**一采尺寸**，双采样在此基础上放大后进行二采；项目文件保存在 `ComfyUI/output/easy_media/projects/<project_name>/`，包含片段媒体、项目记录以及用于续接的上下文潜空间。
 
+#### 本机 Tela 加载器
+
+在 Windows 或 Linux x86-64 的 NVIDIA 主机上，可直接连接 `easy telaLoader` → `easy telaLoraLoader`（可选，可串接多个）→ `easy multitrackProject` 的 `model_loader`。两个加载器都输出 FastUse 兼容的 `FAST_MODEL_LOADER`（Tela v1），无需安装 FastUse。
+
+1. 在引擎面板点 **下载**，选择 CUDA 12.8 或 13.4 和下载源。可用 GitHub 直连、ghfast.top 或 gh-proxy.com，版本和 SHA-256 仍从 GitHub API 获取。只下载引擎，权重需单独准备。已有引擎可点击 Tela 旁的文件夹图标，在 **进程路径** 填写 ComfyUI 主机上的安装目录、bin 目录或可执行文件的绝对路径并保存。路径仅保存在主机配置中。也可在首次使用前设置环境变量 `EASY_MEDIA_TELA_EXECUTABLE` 为可执行文件绝对路径，或将 `tela` 加入 PATH。
+2. 选择 H3 扩散模型、文本编码器、视频 VAE 和音频 VAE。底模和 LoRA 请用 `models/diffusion_models/` 和 `models/loras/` 根目录下的 safetensors 文件。文本编码器和两个 VAE 仅在检测到 [Tela 默认文件名](https://github.com/sfumato-ai/tela/blob/v0.5.26/docs/cli.md#L58-L67) 对应的本机权重时提供 `auto`。其他文件请手动选择，所选视频 VAE 同时用于编码和解码。两阶段采样默认共用主分支。Spark 默认为 `off`，选择 `on` 启用稀疏注意力，无需重启引擎。
+3. 点 **启动**，或直接运行项目自动启动。面板显示进程号、版本和可用显存。更换权重或更新引擎前先停止当前进程。清理显存会保留进程。LoRA 在每次渲染时生效，强度为 0 时 会跳过该项，无需重启。
+4. 独立配置 `easy-media` 默认使用 `127.0.0.1:8766`，保存在 `~/.config/tela/profiles.json`（可用 `TELA_PROFILES_FILE` 覆盖）。引擎按版本安装在 `~/.local/share/easy-media/tela/`。
+
 **Tela 实时预览**　从 ComfyUI 界面运行项目时，使用 [Tela v0.5.26](https://github.com/sfumato-ai/tela/releases/tag/v0.5.26) 或更高版本，项目节点会自动刷新单帧预览并显示当前采样步数。点击画面可暂停刷新，再次点击跳到最新画面，渲染会持续进行。Tela v0.5.23–0.5.25 仅显示任务进度。
 
 #### 编码与采样

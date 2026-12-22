@@ -1,6 +1,7 @@
 import { DEFAULT_BEAUTY_PRESET, type BeautyPreset } from '@/lib/face-beauty'
 import { preserveFaceBeautyNodeSize } from '@/lib/face-beauty-node-size'
 import { addInlineStyles } from "@/lib/add-stylesheet";
+import { migrateTelaLoaderInputs } from '@/lib/tela-loader'
 import { migrateStreetViewInputs } from '@/lib/street-view'
 import { installWidgetTheme } from '@/lib/widget-theme'
 import { getEasyMediaSyncPlayMenuItems, installEasyMediaSyncPlay } from "@/lib/sync-play";
@@ -30,7 +31,7 @@ declare global {
 
 const [
   { createReactWidget },
-  { StreetViewWidget, FaceBeautyWidget, TimelineWidget, MultiTrackWidget, MultiImagesLoaderWidget, CompareVideoWidget, PromptEnhancerAccountWidget, ProjectVideoCombineWidget },
+  { TelaEngineWidget, StreetViewWidget, FaceBeautyWidget, TimelineWidget, MultiTrackWidget, MultiImagesLoaderWidget, CompareVideoWidget, PromptEnhancerAccountWidget, ProjectVideoCombineWidget },
   { createDefaultTimelineData },
   { createDefaultTrackData },
 ] = await Promise.all([
@@ -76,6 +77,7 @@ comfyApp.registerExtension({
   },
 
   nodeCreated(node) {
+    if (node.comfyClass === 'easy telaLoader') node.setSize([Math.max(330, node.size[0]), node.size[1]])
     if (node.comfyClass === 'easy streetViewToVideo') {
       node.setSize([Math.max(420, node.size[0]), Math.max(680, node.size[1])])
     }
@@ -84,6 +86,7 @@ comfyApp.registerExtension({
   beforeConfigureGraph(graphData) {
     migratePromptEnhancerInputs(graphData)
     migrateStreetViewInputs(graphData)
+    migrateTelaLoaderInputs(graphData)
   },
 
   getNodeMenuItems(node) {
@@ -93,6 +96,12 @@ comfyApp.registerExtension({
 
   getCustomWidgets() {
     return {
+      EASY_TELA_ENGINE: createReactWidget<string>(TelaEngineWidget, {
+        defaultValue: 'local',
+        disposeOnNodeRemoved: true,
+        keepResponsiveWidthInLiteGraph: true,
+        domWidgetOptions: { getMinHeight: () => 116, getMaxHeight: () => 116, hideOnZoom: false },
+      }),
       EASY_STREET_VIEW: createReactWidget<string>(StreetViewWidget, {
         defaultValue: '37.8199,-122.4783',
         disposeOnNodeRemoved: true,

@@ -1,0 +1,100 @@
+"""Install a verified, versioned upstream distribution outside the node tree."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import re
+import tarfile
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Callable
+from urllib.request import Request, urlopen
+
+from packaging.version import Version
+
+from .client import PREVIEW_VERSION, TelaError
+from .loader import PROFILE, configure
+from .profiles import profiles
+
+MIRRORS = {"github": "", "ghfast": "https://ghfast.top/", "gh-proxy": "https://gh-proxy.com/"}
+REPO = "sfumato-ai/tela"
+
+
+def release_asset(cuda: str) -> tuple[str, dict]:
+    system = platform.system()
+    if system not in ("Windows", "Linux") or platform.machine().lower() not in ("x86_64", "amd64"):
+        raise TelaError("Tela 本机引擎需要 Windows 或 Linux x86-64 与 NVIDIA GPU")
+    if cuda not in ("cu128", "cu134"):
+        raise ValueError("无效的 CUDA 版本")
+    suffix = "zip" if system == "Windows" else "tar.gz"
+    filename = f"tela-{system.lower()}-x86_64-{cuda}.{suffix}"
+    # Never trust a download mirror for the checksum or release identity.
+    request = Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers={"User-Agent": "EasyMedia"})
+    with urlopen(request, timeout=20) as response:
+        data = json.loads(response.read(2_000_000))
+    tag = data["tag_name"]
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", tag) or Version(tag) < PREVIEW_VERSION:
+        raise TelaError("Tela 发布版本无效")
+    for item in data["assets"]:
+        if item["name"] == filename and re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or ""):
+            return tag, item
+    raise TelaError(f"GitHub 缺少 {filename} 或 SHA-256 校验值")
+
+
+def unpack(archive: Path, stage: Path) -> Path:
+    if archive.suffix == ".zip":
+        with zipfile.ZipFile(archive) as package:
+            for member in package.infolist():
+                if not (stage / member.filename).resolve().is_relative_to(stage.resolve()):
+                    raise TelaError("Tela 压缩包路径无效")
+            package.extractall(stage)
+        binary = stage / "bin" / "tela.exe"
+    else:
+        with tarfile.open(archive, "r:gz") as package:
+            package.extractall(stage, filter="data")
+        binary = stage / "bin" / "tela"
+    if not binary.is_file() or (archive.suffix != ".zip" and not os.access(binary, os.X_OK)):
+        raise TelaError("Tela 安装包缺少可执行文件")
+    return binary
+
+
+def install(cuda: str, mirror: str, progress: Callable[[int], None]) -> None:
+    if mirror not in MIRRORS:
+        raise ValueError("无效的 GitHub 下载源")
+    tag, item = release_asset(cuda)
+    root = Path.home() / ".local" / "share" / "easy-media" / "tela"
+    root.mkdir(parents=True, exist_ok=True)
+    destination = root / f"{tag}-{cuda}"
+    current = profiles().get(PROFILE, {})
+    if current.get("installed_version") and Version(current["installed_version"]) > Version(tag):
+        raise TelaError("本地引擎版本较新，已跳过降级")
+    if destination.is_dir():
+        binary = destination / "bin" / ("tela.exe" if item["name"].endswith(".zip") else "tela")
+        if not binary.is_file():
+            raise TelaError("本地 Tela 安装不完整")
+        configure(binary, tag)
+        return
+    with tempfile.TemporaryDirectory(dir=root) as directory:
+        archive = Path(directory) / item["name"]
+        url = f"{MIRRORS[mirror]}https://github.com/{REPO}/releases/download/{tag}/{archive.name}"
+        digest = hashlib.sha256()
+        with urlopen(url, timeout=45) as response, archive.open("xb") as file:
+            while chunk := response.read(1024 * 1024):
+                file.write(chunk)
+                if file.tell() > item["size"]:
+                    raise TelaError("Tela 安装包大小异常")
+                digest.update(chunk)
+                progress(file.tell() * 100 // item["size"])
+            if file.tell() != item["size"] or "sha256:" + digest.hexdigest() != item["digest"]:
+                raise TelaError("Tela SHA-256 校验失败，请切换下载源")
+        stage = Path(directory) / "stage"
+        stage.mkdir()
+        try:
+            binary = unpack(archive, stage)
+        except (tarfile.TarError, zipfile.BadZipFile) as exc:
+            raise TelaError("Tela 解压失败，请检查安装包") from exc
+        stage.rename(destination)
+        configure(destination / binary.relative_to(stage), tag)

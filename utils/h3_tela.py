@@ -123,6 +123,8 @@ def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
         seen.add(key)
         node = prompt.get(key, {})
         inputs = node.get("inputs", {})
+        if node.get("class_type") == "easy telaLoader":
+            return "tela_shared"
         if node.get("class_type") == "fast h3Loader":
             link = inputs.get("开始加载")
             if not isinstance(link, (list, tuple)) or not link:
@@ -150,7 +152,7 @@ def tela_second_loader(loader: Any, prompt: dict[str, Any]) -> Any:
     while isinstance(loader, (tuple, list)) and len(loader) == 2 and loader[1] == 0:
         key = str(loader[0])
         node = prompt.get(key, {})
-        if node.get("class_type") != "fast lorasLoader":
+        if node.get("class_type") not in ("fast lorasLoader", "easy telaLoraLoader"):
             break
         if key in seen:
             raise ValueError("模型加载器存在循环连接")
@@ -215,7 +217,7 @@ def tela_task(
         if second is not None and policy == "strict":
             other = tela_engine(second)
             differences.extend(
-                k for k in ("profile", "model_id", "attention") if other.get(k) != engine.get(k)
+                k for k in ("profile", "model_id", "attention", "components") if other.get(k) != engine.get(k)
             )
         upscale = {"model": plan["upscaler"]}
         if mode == "dual" and "split_step" not in preset:

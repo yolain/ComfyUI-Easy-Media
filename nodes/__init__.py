@@ -12,3 +12,4 @@ from .rtx_vsr import *
 from .subtitle import *
 from .wan import *
 from .face_beautify import *
+from .tela import EasyTelaLoader, EasyTelaLoraLoader

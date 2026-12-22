@@ -220,6 +220,15 @@ Both nodes offload ComfyUI's loaded models and clear allocator caches before loc
 
 `easy multitrackProject` manages segment-by-segment generation for MiniMax H3 projects. The editor's dimensions are the **first-pass dimensions**; dual sampling scales up from this size for the second pass. Project files are stored in `ComfyUI/output/easy_media/projects/<project_name>/`, including segment media, project records, and context latents for continuation.
 
+#### Local Tela loaders
+
+On an NVIDIA host running Windows or Linux x86-64, connect `easy telaLoader` → optional `easy telaLoraLoader` nodes → `easy multitrackProject` (`model_loader`). Both loaders output the FastUse-compatible `FAST_MODEL_LOADER` type with a Tela v1 descriptor. FastUse is optional.
+
+1. Click **Install** and choose CUDA 12.8 or 13.4. The archive can come from GitHub, ghfast.top or gh-proxy.com. Version and SHA-256 metadata always come from the GitHub API. Install weights separately. For an existing installation, click the folder icon next to Tela and save the absolute path to the installation directory, bin directory or executable on the ComfyUI host. The path stays in the host profile. Alternatively, set `EASY_MEDIA_TELA_EXECUTABLE` to the absolute executable path or put `tela` on PATH before first use.
+2. Select an H3 diffusion model, text encoder, video VAE and audio VAE. Place diffusion and LoRA safetensors files directly in `models/diffusion_models/` and `models/loras/`. The encoder and VAE menus offer `auto` only when matching [Tela default files](https://github.com/sfumato-ai/tela/blob/v0.5.26/docs/cli.md#L58-L67) are present locally. Otherwise select each file manually. The selected video VAE handles both encoding and decoding. Both sampling stages share the main branch. Spark defaults to `off`. Choose `on` to enable sparse attention without restarting Tela.
+3. Click **Start** or queue the project to start automatically. The panel shows the process ID, version and free VRAM. Stop the process before changing base weights or updating. Freeing VRAM leaves the process running. Chain LoRAs without restarting. Set strength to 0 to skip a LoRA.
+4. The dedicated `easy-media` profile defaults to `127.0.0.1:8766` in `~/.config/tela/profiles.json` (override with `TELA_PROFILES_FILE`). Versioned engine installs live in `~/.local/share/easy-media/tela/`.
+
 **Tela live preview.** When you run a project from ComfyUI with [Tela v0.5.26](https://github.com/sfumato-ai/tela/releases/tag/v0.5.26) or later, the project node automatically refreshes a still image and shows the current sampling step. Click the image to pause updates or jump back to the latest frame. Rendering continues while paused. Tela v0.5.23–0.5.25 shows job progress only.
 
 #### Encoding and Sampling
