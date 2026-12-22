@@ -4,7 +4,6 @@
     "pathHint": "Absolute path to Tela or its installation folder",
     "stopToEdit": "Stop Tela to edit the path",
     "configurePending": "Saving",
-    "checking": "Checking",
     "missing": "Not configured",
     "stopped": "Stopped",
     "ready": "Ready",

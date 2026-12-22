@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 
 from .client import TelaError, log
@@ -107,11 +108,19 @@ def configure(executable: Path, version: str = "", *, only_if_missing: bool = Fa
         entry.update(executable=str(executable), installed_version=version)
 
 
-def discover_profile() -> dict | None:
+@lru_cache(maxsize=1)
+def _find_tela(search_path: str | None) -> str | None:
+    return shutil.which("tela", path=search_path)
+
+
+def discover_profile(*, refresh: bool = False) -> dict | None:
     existing = profiles().get(PROFILE)
     if existing is not None:
         return existing
-    executable = os.environ.get("EASY_MEDIA_TELA_EXECUTABLE") or shutil.which("tela")
+    # Polling must not repeatedly scan PATH when Tela is absent.
+    if refresh:
+        _find_tela.cache_clear()
+    executable = os.environ.get("EASY_MEDIA_TELA_EXECUTABLE") or _find_tela(os.environ.get("PATH"))
     if not executable:
         return None
     path = Path(executable)
@@ -125,7 +134,7 @@ def local_profile() -> dict:
     import folder_paths
 
     register_comfy_models_dir(folder_paths.models_dir)
-    p = discover_profile()
+    p = discover_profile(refresh=True)
     if p is None:
         raise TelaError("请先在 Tela 节点配置有效的可执行文件路径或下载引擎")
     if p["mode"] != "managed":

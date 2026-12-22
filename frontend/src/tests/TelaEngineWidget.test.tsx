@@ -20,6 +20,8 @@ function mount(initial: object, locale = 'en') {
 describe('TelaEngineWidget', () => {
   it('starts with the four selected weights, frees VRAM and stops the local process', async () => {
     const api = mount(stopped)
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByText('Install')).toBeNull()
     api.mockResolvedValueOnce(Response.json(ready))
     expect((await screen.findByText('Stopped')).classList.contains('text-muted-foreground')).toBe(true)
     fireEvent.click(screen.getByText('Start'))

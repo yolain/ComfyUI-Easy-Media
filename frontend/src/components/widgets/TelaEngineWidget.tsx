@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { AlertCircle, Cpu, Download, FolderCog, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -18,7 +19,6 @@ const stateColors = {
   stopped: 'bg-muted text-muted-foreground',
   unavailable: 'bg-destructive/10 text-destructive',
   missing: 'bg-muted text-muted-foreground',
-  checking: pendingColor,
 }
 const weights = ['diffusion_model', 'text_encoder', 'video_vae', 'audio_vae']
 
@@ -34,7 +34,16 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const ready = status?.state === 'ready'
   const locked = !status || Boolean(operation)
   const version = status?.version ?? status?.installed_version
-  const state = !status ? 'checking' : !status.installed && !running ? 'missing' : status.state
+  if (!status && !error) {
+    return (
+      <div className="flex h-full flex-col justify-center gap-2 rounded-lg border border-border bg-card px-4 py-3">
+        <span className="text-xs font-semibold text-card-foreground">Tela</span>
+        <Skeleton className="h-4 w-1/2" />
+        <Skeleton className="h-7 w-full" />
+      </div>
+    )
+  }
+  const state = !status ? 'unavailable' : !status.installed && !running ? 'missing' : status.state
   const label = t(`tela.${operation ? operation + 'Pending' : state}`)
   const color = operation ? pendingColor : stateColors[state]
   const installLabel = t(status?.installed ? 'tela.update' : 'tela.download')

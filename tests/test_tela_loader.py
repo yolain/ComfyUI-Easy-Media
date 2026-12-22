@@ -64,6 +64,21 @@ def test_status_persists_discovered_executable_once(tela, tmp_path, monkeypatch,
     assert lookup.call_count == int(source == "path")
 
 
+def test_status_does_not_rescan_path_on_every_poll(tela, tmp_path, monkeypatch):
+    control = tela[-1]
+    monkeypatch.delenv("EASY_MEDIA_TELA_EXECUTABLE")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    lookup = Mock(return_value=None)
+    monkeypatch.setattr("shutil.which", lookup)
+    for _ in range(3):
+        assert not control.status()["installed"]
+    assert lookup.call_count == 1
+    lookup.return_value = str(tmp_path / "bin/tela")
+    assert control.local_profile()["executable"] == lookup.return_value
+    assert control.status()["installed"]
+    assert lookup.call_count == 2
+
+
 def test_status_skips_invalid_executable(tela, tmp_path, monkeypatch):
     monkeypatch.setenv("EASY_MEDIA_TELA_EXECUTABLE", str(tmp_path / "missing"))
     assert not tela[-1].status()["installed"]
