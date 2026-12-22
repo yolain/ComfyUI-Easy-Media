@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import tarfile
 import tempfile
 import zipfile
@@ -71,6 +72,9 @@ def install(cuda: str, mirror: str, progress: Callable[[int], None]) -> None:
     current = profiles().get(PROFILE, {})
     if current.get("installed_version") and Version(current["installed_version"]) > Version(tag):
         raise TelaError("本地引擎版本较新，已跳过降级")
+    # A previous interrupted extraction must never be treated as an install.
+    if (destination / ".installing").exists():
+        raise TelaError(f"Tela 正在安装或上次安装中断，请确认没有安装任务后移走残留目录：{destination}")
     if destination.is_dir():
         binary = destination / "bin" / ("tela.exe" if item["name"].endswith(".zip") else "tela")
         if not binary.is_file():
@@ -90,11 +94,28 @@ def install(cuda: str, mirror: str, progress: Callable[[int], None]) -> None:
                 progress(file.tell() * 100 // item["size"])
             if file.tell() != item["size"] or "sha256:" + digest.hexdigest() != item["digest"]:
                 raise TelaError("Tela SHA-256 校验失败，请切换下载源")
-        stage = Path(directory) / "stage"
+        # On Windows scanners can hold open files in the extracted tree, which
+        # prevents renaming its parent. Publish the profile only after extraction.
+        direct = archive.suffix == ".zip"
+        stage = destination if direct else Path(directory) / "stage"
         stage.mkdir()
+        marker = stage / ".installing"
+        complete = False
         try:
+            if direct:
+                marker.touch(exist_ok=False)
             binary = unpack(archive, stage)
+            if direct:
+                marker.unlink()
+            else:
+                stage.rename(destination)
+            complete = True
         except (tarfile.TarError, zipfile.BadZipFile) as exc:
             raise TelaError("Tela 解压失败，请检查安装包") from exc
-        stage.rename(destination)
+        finally:
+            if direct and not complete:
+                try:
+                    shutil.rmtree(stage)
+                except OSError as cleanup:
+                    raise TelaError(f"Tela 安装失败，无法清理残留目录 {stage}：{cleanup}") from cleanup
         configure(destination / binary.relative_to(stage), tag)

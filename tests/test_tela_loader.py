@@ -215,8 +215,38 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
         control.control("install", {"mirror": "ghfast"})
     assert sdk.profile("easy-media")["executable"] == before
     asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+    destination = tmp_path / ".local/share/easy-media/tela/v0.5.26-cu128"
+    original_unpack = installer.unpack
+
+    def interrupted(archive, stage):
+        original_unpack(archive, stage)
+        assert (stage / ".installing").exists()
+        assert sdk.profile("easy-media")["executable"] == before
+        raise PermissionError("locked DLL")
+
+    monkeypatch.setattr(installer, "unpack", interrupted)
+    with pytest.raises(PermissionError, match="locked DLL"):
+        control.control("install", {"mirror": "ghfast"})
+    assert not destination.exists()
+    assert sdk.profile("easy-media")["executable"] == before
+
+    monkeypatch.setattr(installer, "unpack", original_unpack)
+    original_rename = Path.rename
+
+    def deny_directory_rename(path, target):
+        if path.is_dir():
+            raise PermissionError("[WinError 5] Access denied")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", deny_directory_rename)
     result = control.control("install", {"mirror": "ghfast"})
     assert result["installed_version"] == "v0.5.26"
+    assert Path(result["executable"]) == destination / "bin/tela.exe"
+    assert not (destination / ".installing").exists()
+    assert control.control("install", {"mirror": "ghfast"})["executable"] == result["executable"]
+    (destination / ".installing").touch()
+    with pytest.raises(sdk.TelaError, match="中断"):
+        control.control("install", {"mirror": "ghfast"})
     assert Path(sdk.profile("easy-media")["executable"]).read_bytes() == b"fixture"
 
 
