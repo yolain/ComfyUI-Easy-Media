@@ -315,3 +315,45 @@ def test_auto_requires_discoverable_tela_weights(tela, tmp_path, key, default_fi
     selected = dict(text_encoder="clip.safetensors", video_vae="video.safetensors", audio_vae="audio.safetensors")
     result, = loader.execute("h3.safetensors", **{key: selected[key]}).values
     assert result["engine"]["components"][key] == selected[key]
+
+
+def test_auto_diffusion_selection(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, control = tela
+    loader = nodes.EasyTelaLoader
+    folder = tmp_path / "diffusion_models"
+
+    def choices():
+        return next(port.kwargs["options"] for port in loader.define_schema().inputs if port.name == "diffusion_model")
+
+    assert choices()[0] == "Select…"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    fp4 = "MiniMax_H3_nvfp4.safetensors"
+    (folder / fp4).touch()
+    assert "auto" not in choices()
+    with pytest.raises(ValueError, match="diffusion_model"):
+        loader.execute("auto")
+    for suffix in ("bf16", "w4a4"):
+        name = f"minimax_h3_{suffix}.safetensors"
+        (folder / name).touch()
+        assert loader.execute("auto").values[0]["engine"]["model_id"] == name
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    assert loader.execute("auto").values[0]["engine"]["model_id"] == fp4
+    for letter in ("z", "a"):
+        model = f"minimax_h3_{letter}_int8.safetensors"
+        save_file({"blocks.0.weight": torch.zeros(1)}, folder / model)
+    assert choices()[0] == "auto"
+    base, = loader.execute("auto").values
+    engine = base["engine"]
+    assert engine["model_id"] == engine["components"]["diffusion_model"] == model
+    assert nodes.EasyTelaLoraLoader.execute(base, "style.safetensors").values[0]["engine"]["model_id"] == model
+    ready = Mock()
+    monkeypatch.setattr(sdk.service, "ensure_ready", ready)
+    control.control("start", {"components": dict(engine["components"], diffusion_model="auto")})
+    assert ready.call_args.args[1] == model
+    assert ready.call_args.args[0].profile["component_paths"]["diffusion_model"] == str(folder / model)
+    assert loader.execute(fp4).values[0]["engine"]["model_id"] == fp4
+    for candidate in folder.glob("*.safetensors"):
+        candidate.unlink()
+    with pytest.raises(ValueError, match="diffusion_model"):
+        loader.execute("auto")

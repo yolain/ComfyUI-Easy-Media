@@ -38,6 +38,36 @@ def _has_default(key: str, root: Path) -> bool:
     return False
 
 
+def _supports_fp4() -> bool:
+    import torch
+
+    try:
+        return torch.cuda.is_available() and torch.cuda.get_device_capability(0) in ((12, 0), (12, 1))
+    except (RuntimeError, AssertionError) as exc:
+        log.warning("Tela 无法检测 NVFP4 支持 (%s)", exc)
+        return False
+
+
+def _default_diffusion(root: Path, names: list[str]) -> str | None:
+    # Match Tela v0.5.26 find_default_checkpoint, including filename tie-breaking.
+    nvfp4, int4, others = [], [], []
+    for name in sorted(names):
+        lower = name.lower()
+        if "minimax" not in lower or "h3" not in lower or not (root / "diffusion_models" / name).is_file():
+            continue
+        if "int8" in lower:
+            return name
+        if "nvfp4" in lower:
+            nvfp4.append(name)
+        elif "int4" in lower or "w4a4" in lower:
+            int4.append(name)
+        else:
+            others.append(name)
+    if nvfp4 and _supports_fp4():
+        return nvfp4[0]
+    return next(iter(int4 or others), None)
+
+
 def component_options() -> dict[str, list[str]]:
     import folder_paths
 
@@ -47,7 +77,9 @@ def component_options() -> dict[str, list[str]]:
     except (OSError, ValueError, TypeError) as exc:
         log.warning("Tela 无法检查默认权重 (%s)", exc)
         root = None
-    options = {}
+    names = model_names("diffusion_models")
+    first = AUTO if root and _default_diffusion(root, names) else "Select…"
+    options = {"diffusion_model": [first, *names]}
     for key in _DEFAULT_WEIGHTS:
         first = AUTO if root and _has_default(key, root) else "Select…"
         options[key] = [first, *model_names(COMPONENTS[key])]
@@ -110,6 +142,17 @@ def model_names(folder: str) -> list[str]:
             and (folder not in ("diffusion_models", "loras") or Path(name).name == name)]
 
 
+def resolve_components(p: dict, components: dict) -> dict:
+    if not isinstance(components, dict):
+        raise TelaError("Tela 本机模型配置无效")
+    if components.get("diffusion_model") != AUTO:
+        return components
+    name = _default_diffusion(Path(p["models_dir"]), model_names("diffusion_models"))
+    if not name:
+        raise ValueError("Tela 未找到 diffusion_model 默认权重，请手动选择文件")
+    return dict(components, diffusion_model=name)
+
+
 def bind_components(p: dict, components: dict) -> dict:
     import folder_paths
 
@@ -135,7 +178,9 @@ def bind_components(p: dict, components: dict) -> dict:
 def describe(components: dict, spark: str, spectral: str) -> dict:
     if spark not in ("off", "on") or spectral not in ("off", "on", "speed"):
         raise ValueError("Tela Spark 或 Spectral 模式无效")
-    bind_components(local_profile(), components)
+    p = local_profile()
+    components = resolve_components(p, components)
+    bind_components(p, components)
     engine = dict(kind="tela", version=1, profile=PROFILE, model_id=components["diffusion_model"],
                   components=components, two_stage_policy="tela_shared", spectral=spectral, loras=[], warnings=[])
     if spark == "on":

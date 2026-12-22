@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import installer, service
 from .client import Client, TelaError
-from .loader import PROFILE, bind_components, configure, discover_profile, local_profile
+from .loader import PROFILE, bind_components, configure, discover_profile, local_profile, resolve_components
 from .profiles import profiles, resolve_tela_executable
 
 _action = threading.Lock()
@@ -48,8 +48,10 @@ def control(action: str, data: dict) -> dict:
         elif action == "install":
             installer.install(data.get("cuda", "cu128"), data.get("mirror", "github"), _progress)
         elif action == "start":
-            p = bind_components(local_profile(), data.get("components"))
-            model = data["components"]["diffusion_model"]
+            p = local_profile()
+            components = resolve_components(p, data.get("components"))
+            p = bind_components(p, components)
+            model = components["diffusion_model"]
             with service.active_job(p["endpoint"]):
                 service.ensure_ready(Client(p), model, lambda: None)
         elif action == "stop":

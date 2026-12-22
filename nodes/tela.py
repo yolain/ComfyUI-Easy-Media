@@ -16,7 +16,7 @@ class EasyTelaLoader(io.ComfyNode):
             description="Manage a local Tela engine and select MiniMax H3 weights for MultiTrack Project. Stop and restart after changing weights.",
             inputs=[
                 io.Custom(io_type="EASY_TELA_ENGINE").Input("engine"),
-                io.Combo.Input("diffusion_model", options=model_names("diffusion_models") or ["None"]),
+                io.Combo.Input("diffusion_model", options=options["diffusion_model"]),
                 io.Combo.Input("text_encoder", options=options["text_encoder"]),
                 io.Combo.Input("video_vae", options=options["video_vae"]),
                 io.Combo.Input("audio_vae", options=options["audio_vae"]),
