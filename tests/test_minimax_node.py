@@ -8440,9 +8440,10 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
     # First PNG advances to seq 2 before the GET. Later frames race completion
     # or are corrupt, and must not prevent the last good update or MP4 download.
     polls = iter([("queued", 0, None), ("in_progress", 20, None), ("in_progress", 37, 1),
-                  ("in_progress", 41, 2), ("in_progress", 52, 3), ("in_progress", 82, 4),
+                  ("in_progress", 41, 2), ("in_progress", 52, 3), ("in_progress", 52, 3),
+                  ("in_progress", 82, 4),
                   ("in_progress", 95, 5), ("completed", 100, None)])
-    previews = iter([2, 3, 4, 5])
+    previews = iter([2, None, 3, 4, 5])
     png = BytesIO()
     Image.new("RGB", (32, 16), "red").save(png, "PNG")
     client_module = import_module("easy_media.utils.tela_sdk.client")
@@ -8461,7 +8462,7 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             if seq:
                 self.send_header("Content-Type", "image/png")
                 self.send_header("X-Tela-Preview-Seq", str(seq))
-                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else "2")
+                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else str(seq))
                 self.send_header("X-Tela-Preview-Steps", "8")
             else:
                 self.send_header("Content-Type", "video/mp4" if binary else "application/json")
@@ -8477,7 +8478,7 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
                 return
             if self.path == "/v1/videos/vid_test/preview":
                 seq = next(previews)
-                if seq == 3:
+                if seq is None:
                     self.reply({}, 404)
                 else:
                     self.reply(b"invalid" if seq == 4 else png.getvalue(), seq=seq)
@@ -8533,8 +8534,8 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             assert [value for value, _ in bar.updates] == [0, 20, 37, 41, 52, 82, 95, 100]
             if version == "0.5.26" and client_id:
                 assert payloads[0]["preview"] is True
-                assert calls.count(("GET", "/v1/videos/vid_test/preview")) == 4
-                assert [event[1]["step"] for event in events] == [3, 8]
+                assert calls.count(("GET", "/v1/videos/vid_test/preview")) == 5
+                assert [event[1]["step"] for event in events] == [3, 4, 8]
                 for name, data, sid in events:
                     assert name == "easy_media.sampling_preview" and sid == client_id
                     assert data["node_id"] == data["display_node_id"] == "24"

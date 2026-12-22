@@ -132,7 +132,7 @@ class Client:
             if exc.status != 404:
                 raise
 
-    def _preview(self, job_id: str, sequence: int, progress: int, publish: PreviewCallback) -> int:
+    def _preview(self, job_id: str, sequence: int, progress: int, publish: PreviewCallback) -> int | None:
         try:
             with self.stream("GET", f"/v1/videos/{job_id}/preview", timeout=1.0) as response:
                 headers = response.headers
@@ -158,13 +158,14 @@ class Client:
                 log.warning("Tela %s 预览请求失败 (%s)", job_id, exc)
         except Exception as exc:  # Optional preview decoding/transport must not abort the video job.
             log.warning("Tela %s 跳过异常预览 (%s)", job_id, type(exc).__name__)
-        return sequence
+        return None
 
     def wait(
         self, job_id: str, deadline: float, interrupt: Callable[[], None], progress: Callable[[int], None],
         preview: PreviewCallback | None = None,
     ) -> None:
         last_sequence = 0
+        last_progress = -1
         while True:
             interrupt()
             remaining = deadline - time.monotonic()
@@ -184,16 +185,25 @@ class Client:
             value = job.get("progress", 0)
             if not isinstance(value, (float, int)) or not 0 <= value <= 100:
                 raise TelaError("轮询任务进度无效")
-            progress(min(99, int(value)))
+            current = min(99, int(value))
+            if current != last_progress:
+                progress(current)
+                last_progress = current
+            live = preview is not None and status == "in_progress"
             sequence = job.get("preview_seq")
             remaining = deadline - time.monotonic()
-            if (
-                preview is not None and status == "in_progress" and job.get("preview_available") is True
-                and type(sequence) is int and sequence > last_sequence and remaining > 1
-            ):
-                interrupt()
-                last_sequence = self._preview(job_id, sequence, int(value), preview)
-            time.sleep(max(0, min(1, deadline - time.monotonic())))
+            if live and job.get("preview_available") is True and remaining > 1 and preview is not None:
+                # The PNG response is authoritative if the status omits the sequence.
+                expected = sequence if type(sequence) is int else last_sequence + 1
+                if expected > last_sequence:
+                    interrupt()
+                    received = self._preview(job_id, expected, int(value), preview)
+                    if received is not None:
+                        last_sequence = received
+                        log.debug("Tela %s preview seq=%d", job_id, received)
+            # Tela retains only the latest PNG and discards it on completion.
+            interval = 0.2 if live else 1.0
+            time.sleep(max(0, min(interval, deadline - time.monotonic())))
 
     def download(self, job_id: str, file: BinaryIO, deadline: float, interrupt: Callable[[], None]) -> None:
         remaining = deadline - time.monotonic()
