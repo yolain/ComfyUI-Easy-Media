@@ -399,6 +399,11 @@
       "inputs": [],
       "outputs": [
         {
+          "name": "Tela service config",
+          "type": "FAST_TELA_CONFIG",
+          "links": []
+        },
+        {
           "name": "model_loader",
           "type": "FAST_MODEL_LOADER",
           "links": [
@@ -570,7 +575,7 @@
     [
       89,
       47,
-      0,
+      1,
       48,
       0,
       "FAST_MODEL_LOADER"
