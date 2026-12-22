@@ -3152,7 +3152,7 @@ class EasyTelaArtifact(io.ComfyNode):
             directory = root / "easy_media" / "projects" / name
             directory.mkdir(parents=True, exist_ok=True)
             index = int(task["segment_index"])
-            versions = tela_versions(directory, task["output_size"], index)
+            versions = tela_versions(directory, index)
             if project_save not in ("new", "override") or (reset_versions and project_save != "override"):
                 raise ValueError("无效的项目保存方式。")
             replace = project_save == "override"

@@ -8220,6 +8220,21 @@ def test_tela_artifact_preserves_active_version_on_failure(monkeypatch, tmp_path
     before = manifest.read_bytes()
     generation = json.loads(before)["segments"]["0"]["generations"]["1"]
     assert "context_latent" not in generation and generation["video"] == "video_0_1.mp4"
+    # Reuse the same project at a different resolution, including graph expansion.
+    info = inputs["tracks_info"][0]
+    info.update(width=832, height=448)
+    module._project_module.EasyMultiTrackProject.execute(**inputs)
+    task["output_size"] = [832, 448]
+    video.ffprobe_info = lambda _: dict(has_audio=True, has_video=True, width=832, height=448,
+                                        frame_count=243, fps=24)
+    staged.write_bytes(b"resized")
+    save(*args)
+    before = manifest.read_bytes()
+    saved = json.loads(before)
+    assert (saved["width"], saved["height"]) == (832, 448)
+    assert saved["segments"]["0"]["active_generation"] == 2
+    assert saved["segments"]["0"]["generations"]["1"] == generation
+    assert (manifest.parent / "video_0_1.mp4").read_bytes() == b"video"
     staged.write_bytes(b"broken")
     video.ffprobe_info = lambda _: {}
     with pytest.raises(RuntimeError, match="test-job"):

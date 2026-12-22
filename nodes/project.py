@@ -64,7 +64,7 @@ from ..utils.h3_project import (
 )
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.h3_tela import (
-    encode_tela_references, tela_audio_lock, tela_engine, tela_policy, tela_task, tela_versions,
+    encode_tela_references, tela_audio_lock, tela_engine, tela_policy, tela_task,
     tela_extend_task, tela_previous_video, tela_second_loader,
 )
 from ..utils.minimax import flatten_media_inputs
@@ -1572,7 +1572,6 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
     project = safe_h3_project_name(option("project_name"))
     output_info = dict(info, width=target[0], height=target[1])
     root = Path(folder_paths.get_output_directory())
-    tela_versions(root / "easy_media" / "projects" / project, target, start)
     validate_h3_window_restart(project, compact_h3_task_segments(output_info), start, root)
     if _h3_continuity_mode(selected[0][1]) == "context":
         tela_previous_video(project, start)

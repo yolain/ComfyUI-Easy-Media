@@ -94,12 +94,10 @@ def trim_tela_video(source: Path, frames: int, size: list[int], start: int = 0) 
         trimmed.unlink(missing_ok=True)
 
 
-def tela_versions(directory: Path, target: list[int], index: int) -> dict[str, Any]:
-    """Check before rendering and again when committing the downloaded video."""
+def tela_versions(directory: Path, index: int) -> dict[str, Any]:
+    """Keep earlier generations when a new render changes resolution."""
     manifest = directory / "project.json"
     existing = json.loads(manifest.read_text("utf-8")) if manifest.exists() else {}
-    if existing.get("segments") and [existing.get("width"), existing.get("height")] != target:
-        raise ValueError("已有项目尺寸不同，请使用新的项目名称。")
     return existing.get("segments", {}).get(str(index), {}).get("generations", {})
 
 
