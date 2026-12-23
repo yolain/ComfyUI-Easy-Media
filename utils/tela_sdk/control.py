@@ -16,9 +16,13 @@ _install_lock = threading.Lock()
 _install_id = ""
 _operation = ""
 _percent = 0
+_install_snapshot: dict | None = None
 
 
 def status() -> dict:
+    with _install_lock:
+        if _install_snapshot is not None:
+            return dict(_install_snapshot, operation=_operation, percent=_percent, install_id=_install_id)
     p = discover_profile()
     executable = p.get("executable") if p else None
     installed = bool(executable and Path(executable).is_file())
@@ -71,7 +75,7 @@ def _browse_install_dir(value: object) -> dict:
 
 
 def control(action: str, data: dict) -> dict:
-    global _operation, _install_id, _percent
+    global _operation, _install_id, _percent, _install_snapshot
     if action == "browse":
         return _browse_install_dir(data.get("path", ""))
     if action == "cancel":
@@ -86,15 +90,16 @@ def control(action: str, data: dict) -> dict:
         raise TelaError("Tela 正在执行其他操作")
     confirmation = None
     try:
-        with _install_lock:
-            _operation = action
-            _percent = 0
-            if action == "install":
-                _install_id = secrets.token_hex(16)
         if action in ("install", "configure"):
             current = status()
             if current["state"] != "stopped":
                 raise TelaError("请先停止 Tela 进程再修改引擎")
+        with _install_lock:
+            _operation = action
+            _percent = 0
+            if action == "install":
+                _install_snapshot = current
+                _install_id = secrets.token_hex(16)
         if action == "configure":
             executable = resolve_tela_executable(data.get("executable"))
             existing = profiles().get(PROFILE, {})
@@ -121,6 +126,7 @@ def control(action: str, data: dict) -> dict:
         log.info("Tela 已取消下载并清理临时文件")
     finally:
         with _install_lock:
+            _install_snapshot = None
             _operation = ""
             _install_id = ""
             _percent = 0

@@ -50,16 +50,21 @@ export function useTelaEngine(app: ComfyApp) {
   useEffect(() => {
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    let failures = 0
     async function poll() {
       const id = revision.current
       try {
         const next = await request(app, controller.signal)
         if (id === revision.current && !controller.signal.aborted) {
+          failures = 0
           setStatus(next)
           setOffline('')
         }
       } catch (cause) {
-        if (id === revision.current && !controller.signal.aborted) setOffline(String(cause))
+        if (id !== revision.current || controller.signal.aborted) return
+        // Keep the last progress through brief network interruptions.
+        failures++
+        if (!installing || !(cause instanceof TypeError) || failures >= 3) setOffline(String(cause))
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(poll, action.current ? 1000 : 5000)
       }

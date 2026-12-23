@@ -568,7 +568,10 @@ def test_cancel_install_removes_only_current_files(tela, tmp_path, monkeypatch, 
         future = pool.submit(control.control, "install", options)
         try:
             assert paused.wait(5)
-            status = control.status()
+            with monkeypatch.context() as polling:
+                polling.setattr(control, "discover_profile", Mock(side_effect=AssertionError("unexpected probe")))
+                status = control.status()
+                assert status["executable"] == str(previous)
             assert status["install_id"] and 0 < status["percent"] < 100
             assert control.control("cancel", {"install_id": "stale"})["operation"] == "install"
             assert control.control("cancel", status)["operation"] == "cancel"
