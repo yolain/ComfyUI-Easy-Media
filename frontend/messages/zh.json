@@ -1,7 +1,7 @@
 {
   "tela": {
     "path": "进程路径",
-    "cnMirror": "gh-proxy.com（CN镜像）",
+    "cnMirror": "gh-proxy.com",
     "browse": "选择文件夹",
     "drives": "本机磁盘",
     "up": "返回上一级",

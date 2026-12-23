@@ -1,7 +1,7 @@
 {
   "tela": {
     "path": "Executable path",
-    "cnMirror": "gh-proxy.com (CN)",
+    "cnMirror": "gh-proxy.com",
     "browse": "Browse folders",
     "drives": "Drives",
     "up": "Up one level",
