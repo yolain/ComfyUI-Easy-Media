@@ -1,0 +1,664 @@
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+import types
+import zipfile
+from importlib import import_module
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from test_minimax_node import _load_minimax_node, _tela_inputs
+
+
+@pytest.fixture
+def tela(monkeypatch, tmp_path):
+    monkeypatch.setenv("EASY_MEDIA_TEST_PROJECT_OUTPUT", str(tmp_path))
+    project = _load_minimax_node(monkeypatch)._project_module
+    # Other node tests can leave a partial media stub in the shared package.
+    monkeypatch.delitem(sys.modules, "easy_media.utils.media", raising=False)
+    root = Path(__file__).parents[1]
+    spec = importlib.util.spec_from_file_location("easy_media.nodes.tela", root / "nodes/tela.py")
+    nodes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(nodes)
+    folders = sys.modules["folder_paths"]
+    monkeypatch.setattr(folders, "models_dir", str(tmp_path), raising=False)
+    folders.get_filename_list = lambda folder: [file.name for file in (tmp_path / folder).iterdir()]
+    folders.get_full_path_or_raise = lambda folder, name: str(tmp_path / folder / name)
+    monkeypatch.setenv("TELA_PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setenv("EASY_MEDIA_TELA_EXECUTABLE", str(tmp_path / "bin/tela"))
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin/tela").touch(mode=0o755)
+    for folder, names in {"diffusion_models": ["h3", "h3-int4"], "text_encoders": ["clip"],
+                          "vae": ["video", "audio"], "loras": ["turbo", "style", "invalid"]}.items():
+        (tmp_path / folder).mkdir()
+        for name in names:
+            key = "text_encoder.proj" if name == "invalid" else "blocks.0.attn.q.lora_A.weight"
+            save_file({key: torch.zeros(1)}, tmp_path / folder / f"{name}.safetensors")
+    for filename in ("text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors",
+                     "vae/minimax_h3_video_vae_int8_convrot.safetensors", "vae/minimax_h3_audio_vae_fp32.safetensors"):
+        (tmp_path / filename).touch()
+    sdk = import_module("easy_media.utils.tela_sdk")
+    monkeypatch.setattr(import_module("easy_media.utils.tela_sdk.profiles"), "_comfy_models_dir", None)
+    control = import_module("easy_media.utils.tela_sdk.control")
+    return nodes, project, sdk, control
+
+
+@pytest.mark.parametrize("source", ["env", "path"])
+def test_status_persists_discovered_executable_once(tela, tmp_path, monkeypatch, source):
+    control = tela[-1]
+    binary = str(tmp_path / "bin/tela")
+    if source == "path":
+        monkeypatch.delenv("EASY_MEDIA_TELA_EXECUTABLE")
+    lookup = Mock(return_value=binary)
+    monkeypatch.setattr("shutil.which", lookup)
+    assert control.status()["executable"] == binary
+    config = tmp_path / "profiles.json"
+    assert json.loads(config.read_text())["profiles"][0]["executable"] == binary
+    monkeypatch.delenv("EASY_MEDIA_TELA_EXECUTABLE", raising=False)
+    assert control.status()["executable"] == binary
+    assert control.local_profile()["executable"] == binary
+    assert lookup.call_count == int(source == "path")
+
+
+def test_status_does_not_rescan_path_on_every_poll(tela, tmp_path, monkeypatch):
+    control = tela[-1]
+    monkeypatch.delenv("EASY_MEDIA_TELA_EXECUTABLE")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    lookup = Mock(return_value=None)
+    monkeypatch.setattr("shutil.which", lookup)
+    for _ in range(3):
+        assert not control.status()["installed"]
+    assert lookup.call_count == 1
+    lookup.return_value = str(tmp_path / "bin/tela")
+    assert control.local_profile()["executable"] == lookup.return_value
+    assert control.status()["installed"]
+    assert lookup.call_count == 2
+
+
+def test_status_skips_invalid_executable(tela, tmp_path, monkeypatch):
+    monkeypatch.setenv("EASY_MEDIA_TELA_EXECUTABLE", str(tmp_path / "missing"))
+    assert not tela[-1].status()["installed"]
+    assert not (tmp_path / "profiles.json").exists()
+
+
+@pytest.mark.parametrize("model,mode", [("h3", "fold"), ("h3-int4", "branch")])
+def test_native_loader_chain_and_render_request(tela, tmp_path, monkeypatch, model, mode):
+    nodes, project, sdk, control = tela
+    schema = nodes.EasyTelaLoader.define_schema()
+    assert schema.node_id == "easy telaLoader"
+    ports = {port.name: port.kwargs for port in schema.inputs}
+    assert "two_stage_policy" not in ports
+    assert ports["spark"] == {"options": ["off", "on"], "default": "off"}
+    lora_schema = nodes.EasyTelaLoraLoader.define_schema()
+    assert [port.name for port in lora_schema.inputs] == ["model_loader", "lora_name", "strength"]
+    assert lora_schema.node_id == "easy telaLoraLoader"
+    _, base = nodes.EasyTelaLoader.execute(
+        model + ".safetensors", "clip.safetensors", "video.safetensors", "audio.safetensors",
+    ).values
+    assert base["engine"]["kind"] == "tela" and base["engine"]["version"] == 1
+    add = nodes.EasyTelaLoraLoader.execute
+    first, = add(base, "turbo.safetensors", 0.75).values
+    second, = add(first, "style.safetensors", -0.2).values
+    assert not base["engine"]["loras"] and len(first["engine"]["loras"]) == 1
+    assert add(second, "missing", 0).values[0] == second
+    with pytest.raises(ValueError, match="重复"):
+        add(second, "style.safetensors")
+    with pytest.raises(ValueError, match="文本编码器"):
+        add(second, "invalid.safetensors")
+    prompt = {
+        "11": {"class_type": "easy telaLoader", "inputs": {}},
+        "12": {"class_type": "easy telaLoraLoader", "inputs": {"model_loader": ["11", 1]}},
+        "13": {"class_type": "easy telaLoraLoader", "inputs": {"model_loader": ["12", 0]}},
+    }
+    monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(
+        unique_id=["24"], prompt=[prompt]), raising=False)
+    inputs = _tela_inputs()
+    inputs.update(model_loader=[["13", 0]], sampling_mode=["single"])
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    assert plan["policy"] == "tela_shared"
+    assert project.tela_second_loader(["13", 0], prompt) == ["11", 1]
+    plan["turbo"] = True
+    task, refs = project.EasyTelaTask.execute([second], [plan], ["shot"], [124], [torch.zeros(1, 16, 16, 3)]).values
+    payload, _ = sdk.build_request(second["engine"], task, refs)
+    assert payload["options"][:3] == ["lora=none", f"lora=turbo.safetensors:0.75:{mode}",
+                                      f"lora=style.safetensors:-0.2:{mode}"]
+    assert "components" not in payload
+    assert "spark=off" in payload["options"] and "spark=on" not in payload["options"]
+    _, spark = nodes.EasyTelaLoader.execute(model + ".safetensors", spark="on").values
+    spark, = add(spark, "style.safetensors").values
+    spark_payload, _ = sdk.build_request(spark["engine"], task, refs)
+    assert spark["engine"]["two_stage_policy"] == "tela_shared"
+    assert "spark=off" not in spark_payload["options"]
+    assert {"spark=on", "spark-topk=0.2", "spark-warmup=0.2"} <= set(spark_payload["options"])
+    with pytest.raises(ValueError, match="Spark"):
+        nodes.EasyTelaLoader.execute(model + ".safetensors", spark="invalid")
+    ready = Mock(side_effect=sdk.TelaError("end of test"))
+    monkeypatch.setattr(sdk, "ensure_ready", ready)
+    with pytest.raises(sdk.TelaError, match="end of test"):
+        sdk.render(second["engine"], task, refs, tmp_path, lambda: None, lambda _: None)
+    client = ready.call_args.args[0]
+    args = sdk.service._serve_args(client.profile, client.endpoint)
+    for flag, filename in [("--checkpoint", f"diffusion_models/{model}"), ("--text-encoder", "text_encoders/clip"),
+                           ("--video-vae", "vae/video"), ("--video-vae-decode", "vae/video"),
+                           ("--audio-vae", "vae/audio")]:
+        assert args[args.index(flag) + 1] == str((tmp_path / (filename + ".safetensors")).resolve())
+    assert sdk.service._signature(client.profile) != sdk.service._signature(sdk.profile("easy-media"))
+
+
+def test_native_controls_and_busy_guards(tela, monkeypatch):
+    nodes, _, sdk, control = tela
+    components = nodes.EasyTelaLoader.execute("h3.safetensors").values[1]["engine"]["components"]
+    ready = Mock()
+    monkeypatch.setattr(sdk.service, "ensure_ready", ready)
+    control.control("start", {"components": components})
+    assert ready.call_args.args[1] == "h3.safetensors"
+    assert set(ready.call_args.args[0].profile["component_paths"]) == {"diffusion_model"}
+    with pytest.raises(ValueError):
+        control.control("start", {"components": dict(components, video_vae="../bad.safetensors")})
+    assert ready.call_count == 1
+    p = sdk.profile("easy-media")
+    with pytest.raises(sdk.TelaError):
+        control.control("stop", {})
+    with pytest.raises(sdk.TelaError):
+        control.control("free", {})
+    process = Mock(pid=789)
+    process.poll.return_value = None
+    import os
+    service = sdk.service.Service(process, os.getpid(), "", Mock(), p)
+    monkeypatch.setitem(sdk.service._owned, p["endpoint"], service)
+    health = dict(version="0.5.26", ready=True, jobs_in_progress=0, jobs_queued=0, vram_free_mb=8192)
+    monkeypatch.setattr(sdk.Client, "get", lambda *a, **kw: health)
+    assert control.status()["free"] == 8192
+    with sdk.service.active_job(p["endpoint"]):
+        assert control.status()["state"] == "busy"
+        for action in ("stop", "free", "install", "configure"):
+            with pytest.raises(sdk.TelaError):
+                control.control(action, {})
+    process.terminate.assert_not_called()
+    from unittest.mock import MagicMock
+    stream = MagicMock()
+    monkeypatch.setattr(sdk.Client, "stream", stream)
+    control.control("free", {})
+    stream.assert_called_once_with("POST", "/free")
+    control.control("stop", {})
+    process.terminate.assert_called_once()
+
+
+@pytest.fixture
+def install_root(tela, tmp_path, monkeypatch):
+    folders = sys.modules["folder_paths"]
+    for name in ("temp", "input", "output", "user"):
+        monkeypatch.setattr(folders, f"get_{name}_directory", lambda kind=name: str(tmp_path / kind), raising=False)
+    return tmp_path / "AI Tools" / "引擎" / "Tela"
+
+
+def test_install_requires_explicit_local_directory_before_downloading(tela, install_root, tmp_path, monkeypatch):
+    control = tela[-1]
+    release = Mock()
+    monkeypatch.setattr(control.installer, "release_asset", release)
+    for path in (None, "", "relative", "//server/share", str(tmp_path / "bin/tela"),
+                 *(str(tmp_path / name / "tela") for name in ("input", "output", "temp", "user"))):
+        with pytest.raises(ValueError):
+            control.control("install", {"install_dir": path})
+    release.assert_not_called()
+    assert not control.status()["install_dir"]
+
+
+def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path, monkeypatch, install_root):
+    nodes, _, sdk, control = tela
+    installer = control.installer
+    nodes.EasyTelaLoader.execute("h3.safetensors")
+    before = sdk.profile("easy-media")["executable"]
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "AMD64")
+    options = {"mirror": "gh-proxy", "install_dir": str(install_root)}
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as package:
+        package.writestr("bin/tela.exe", b"fixture")
+    data = raw.getvalue()
+    asset = dict(name="tela-windows-x86_64-cu128.zip", size=len(data), digest="sha256:" + "0"*64)
+    urls = []
+
+    def fetch(url, timeout):
+        if isinstance(url, str):
+            urls.append(url)
+            assert "https://github.com/sfumato-ai/tela/releases/download/" in url
+            return io.BytesIO(data)
+        assert url.full_url.startswith("https://api.github.com/")
+        return io.BytesIO(json.dumps(dict(tag_name="v0.5.26", assets=[asset])).encode())
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    with pytest.raises(ValueError):
+        control.control("install", {"mirror": "http://localhost"})
+    with pytest.raises(sdk.TelaError, match="SHA-256"):
+        control.control("install", options)
+    assert sdk.profile("easy-media")["executable"] == before
+    assert [url.split("/")[2] for url in urls] == ["gh-proxy.com", "github.com"]
+    asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+    assert not (tmp_path / ".local").exists()
+    assert not control.status()["install_dir"]
+    destination = install_root / "v0.5.26-cu128"
+    original_unpack = installer.unpack
+
+    def interrupted(archive, stage):
+        assert archive.parent.parent == install_root
+        original_unpack(archive, stage)
+        assert (stage / ".installing").exists()
+        assert sdk.profile("easy-media")["executable"] == before
+        raise PermissionError("locked DLL")
+
+    monkeypatch.setattr(installer, "unpack", interrupted)
+    with pytest.raises(PermissionError, match="locked DLL"):
+        control.control("install", options)
+    assert not destination.exists()
+    assert sdk.profile("easy-media")["executable"] == before
+
+    monkeypatch.setattr(installer, "unpack", original_unpack)
+    original_rename = Path.rename
+
+    def deny_directory_rename(path, target):
+        if path.is_dir():
+            raise PermissionError("[WinError 5] Access denied")
+        return original_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", deny_directory_rename)
+    result = control.control("install", options)
+    assert result["install_dir"] == str(install_root)
+    assert sdk.profile("easy-media")["install_dir"] == str(install_root)
+    assert result["installed_version"] == "v0.5.26"
+    assert Path(result["executable"]) == destination / "bin/tela.exe"
+    assert not (destination / ".installing").exists()
+    urls.clear()
+    new_root = tmp_path / "another disk"
+    check = control.control("install", {**options, "install_dir": str(new_root)})
+    assert not new_root.exists()
+    assert control.status()["install_dir"] == str(install_root)
+    assert check["executable"] == result["executable"]
+    assert check["confirmation"] == dict(current="v0.5.26", latest="v0.5.26", downgrade=False)
+    assert not urls
+    reinstall = control.control("install", {**options, "confirmation": check["confirmation"]})
+    assert len(urls) == 1 and reinstall["executable"] != result["executable"]
+    assert Path(result["executable"]).read_bytes() == Path(reinstall["executable"]).read_bytes() == b"fixture"
+    control.configure(Path(reinstall["executable"]), "v0.5.27")
+    higher = control.control("install", {**options, "confirmation": check["confirmation"]})
+    assert higher["confirmation"] == dict(current="v0.5.27", latest="v0.5.26", downgrade=True)
+    assert len(urls) == 1
+    assert control.control("install", {**options, "confirmation": higher["confirmation"]})["installed_version"] == "v0.5.26"
+    assert len(urls) == 2
+    (destination / ".installing").touch()
+    with pytest.raises(sdk.TelaError, match="中断"):
+        control.control("install", options)
+    assert Path(sdk.profile("easy-media")["executable"]).read_bytes() == b"fixture"
+    other = {**options, "install_dir": str(new_root)}
+    pending = control.control("install", other)
+    changed = control.control("install", {**other, "confirmation": pending["confirmation"]})
+    assert Path(changed["executable"]).is_relative_to(new_root)
+    assert control.status()["install_dir"] == str(new_root)
+    assert (destination / "bin/tela.exe").read_bytes() == b"fixture"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX mock executable")
+def test_managed_process_roundtrip_without_fastuse(tela, tmp_path, monkeypatch):
+    import socket
+    nodes, _, sdk, control = tela
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(sdk.service, "_temp_root", lambda: tmp_path)
+    monkeypatch.setattr(sdk.service, "platform", types.SimpleNamespace(system=lambda: "Linux"))
+    executable = tmp_path / "bin/tela"
+    executable.write_text(f"#!{sys.executable}\n" + """
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+if '--version' in sys.argv:
+    print('sfumato tela 0.5.26')
+    sys.exit(0)
+listen = sys.argv[sys.argv.index('--listen')+1]
+model = Path(sys.argv[sys.argv.index('--checkpoint')+1]).name
+released = False
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        payload = {
+            '/readyz': {'ready': True},
+            '/health': {'ready': True, 'version': '0.5.26', 'jobs_queued': 0, 'jobs_in_progress': 0,
+                        'vram_free_mb': 8192 if released else 512},
+            '/v1/models': {'data': [{'id': model}]},
+            '/free': {'ok': True},
+        }[self.path]
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(payload).encode())
+    def do_POST(self):
+        global released
+        assert self.path == '/free'
+        released = True
+        self.do_GET()
+HTTPServer(('127.0.0.1', int(listen.split(':')[1])), Handler).serve_forever()
+""")
+    executable.chmod(0o700)
+    components = nodes.EasyTelaLoader.execute("h3.safetensors").values[1]["engine"]["components"]
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with import_module("easy_media.utils.tela_sdk.profiles").edit_profile("easy-media") as entry:
+        entry.update(endpoint=f"http://127.0.0.1:{port}", startup_timeout_s=5)
+    try:
+        initial = control.status()
+        assert initial["state"] == "stopped" and initial["installed_version"] == "0.5.26"
+        assert not initial.get("pid")
+        info = control.control("start", {"components": components})
+        assert info["state"] == "ready" and info["free"] == 512
+        with pytest.raises(sdk.TelaError, match="变更"):
+            control.control("start", {"components": dict(components, video_vae="video.safetensors")})
+        assert control.control("free", {})["free"] == 8192
+        assert control.control("stop", {})["state"] == "stopped"
+    finally:
+        if control.status().get("pid"):
+            control.control("stop", {})
+
+
+def test_path_configuration_is_host_local_and_validated(tela, monkeypatch, tmp_path):
+    nodes, _, sdk, control = tela
+    folders = sys.modules["folder_paths"]
+    for name in ("temp", "input", "output", "user"):
+        monkeypatch.setattr(folders, f"get_{name}_directory", lambda kind=name: str(tmp_path / kind), raising=False)
+    filename = "tela.exe" if sys.platform == "win32" else "tela"
+    executable = tmp_path / "custom install" / "bin" / filename
+    executable.parent.mkdir(parents=True)
+    executable.touch(mode=0o700)
+    for choice in (executable.parent.parent, executable.parent, executable):
+        info = control.control("configure", {"executable": str(choice)})
+        assert info["installed"] and info["executable"] == str(executable.resolve())
+    uploaded = tmp_path / "input" / filename
+    uploaded.parent.mkdir()
+    uploaded.touch(mode=0o700)
+    for choice in (uploaded, Path(sys.executable), Path("relative"), tmp_path / "missing"):
+        with pytest.raises(ValueError):
+            control.control("configure", {"executable": str(choice)})
+    _, output = nodes.EasyTelaLoader.execute("h3.safetensors", engine="untrusted-workflow").values
+    assert "executable" not in output["engine"]
+    assert sdk.profile("easy-media")["executable"] == str(executable.resolve())
+
+
+@pytest.mark.parametrize("key,default_file", [
+    ("text_encoder", "text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors"),
+    ("video_vae", "vae/minimax_h3_video_vae_int8_convrot.safetensors"),
+    ("audio_vae", "vae/minimax_h3_audio_vae_fp32.safetensors"),
+])
+def test_auto_requires_discoverable_tela_weights(tela, tmp_path, key, default_file):
+    nodes, _, _, _ = tela
+    loader = nodes.EasyTelaLoader
+
+    def options():
+        return {port.name: port.kwargs["options"] for port in loader.define_schema().inputs
+                if port.name in ("text_encoder", "video_vae", "audio_vae")}
+
+    assert all(names[0] == "auto" for names in options().values())
+    path = tmp_path / default_file
+    child = path.parent / "nested"
+    child.mkdir()
+    path.rename(child / path.name)
+    assert ("auto" in options()[key]) == (key != "text_encoder")
+    (child / path.name).unlink()
+    (tmp_path / "vae/minimax_h3_video_vae_fp16.safetensors").touch()
+    choices = options()
+    assert "auto" not in choices[key] and choices[key][0] == "Select…"
+    assert all("auto" in names for other, names in choices.items() if other != key)
+    with pytest.raises(ValueError, match=key):
+        loader.execute("h3.safetensors")
+    with pytest.raises(ValueError, match=key):
+        loader.execute("h3.safetensors", **{key: "Select…"})
+    selected = dict(text_encoder="clip.safetensors", video_vae="video.safetensors", audio_vae="audio.safetensors")
+    _, result = loader.execute("h3.safetensors", **{key: selected[key]}).values
+    assert result["engine"]["components"][key] == selected[key]
+
+
+def test_auto_diffusion_selection(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, control = tela
+    loader = nodes.EasyTelaLoader
+    folder = tmp_path / "diffusion_models"
+
+    def choices():
+        return next(port.kwargs["options"] for port in loader.define_schema().inputs if port.name == "diffusion_model")
+
+    assert choices()[0] == "Select…"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (8, 9))
+    fp4 = "MiniMax_H3_nvfp4.safetensors"
+    (folder / fp4).touch()
+    assert "auto" not in choices()
+    with pytest.raises(ValueError, match="diffusion_model"):
+        loader.execute("auto")
+    for suffix in ("bf16", "w4a4"):
+        name = f"minimax_h3_{suffix}.safetensors"
+        (folder / name).touch()
+        assert loader.execute("auto").values[1]["engine"]["model_id"] == name
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    assert loader.execute("auto").values[1]["engine"]["model_id"] == fp4
+    for letter in ("z", "a"):
+        model = f"minimax_h3_{letter}_int8.safetensors"
+        save_file({"blocks.0.weight": torch.zeros(1)}, folder / model)
+    assert choices()[0] == "auto"
+    _, base = loader.execute("auto").values
+    engine = base["engine"]
+    assert engine["model_id"] == engine["components"]["diffusion_model"] == model
+    assert nodes.EasyTelaLoraLoader.execute(base, "style.safetensors").values[0]["engine"]["model_id"] == model
+    ready = Mock()
+    monkeypatch.setattr(sdk.service, "ensure_ready", ready)
+    control.control("start", {"components": dict(engine["components"], diffusion_model="auto")})
+    assert ready.call_args.args[1] == model
+    assert ready.call_args.args[0].profile["component_paths"]["diffusion_model"] == str(folder / model)
+    assert loader.execute(fp4).values[1]["engine"]["model_id"] == fp4
+    for candidate in folder.glob("*.safetensors"):
+        candidate.unlink()
+    with pytest.raises(ValueError, match="diffusion_model"):
+        loader.execute("auto")
+
+
+def test_fastuse_service_config_reaches_project_render(tela, monkeypatch, tmp_path):
+    nodes, project, sdk, _ = tela
+    prompt = {
+        "10": {"class_type": "easy telaLoader", "inputs": {}},
+        "11": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["10", 0]}},
+        "12": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["11", 0]}},
+    }
+    monkeypatch.setattr(nodes.EasyTelaLoader, "hidden", types.SimpleNamespace(
+        unique_id="10", prompt=prompt), raising=False)
+    monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(
+        unique_id=["24"], prompt=[prompt]), raising=False)
+    ready = Mock(side_effect=sdk.TelaError("startup reached"))
+    monkeypatch.setattr(sdk, "ensure_ready", ready)
+    config, direct = nodes.EasyTelaLoader.execute("Select…", "clip.safetensors", "video.safetensors",
+                                                   "audio.safetensors", "on", "speed").values
+    assert direct is None
+    assert config["type"] == "FAST_TELA_CONFIG" and config["version"] == 1 and config["enabled"] is True
+    assert config["profile"] == "easy-media" and config["mode"] == "managed"
+    assert config["model_override"] == "" and config["spectral"] == "speed"
+    inputs = _tela_inputs()
+    inputs.update(model_loader=[["12", 0]], sampling_mode=["single"])
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    render = next(n["inputs"] for n in graph.values() if n["class_type"] == "easy telaRender")
+    assert render["tela_config"] == ["10", 0] and render["model_loader"] == ["12", 0]
+    plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    assert plan["policy"] == config["two_stage_policy"] == "tela_shared"
+    # FastUse v1 forwards the selected checkpoint and Spectral, not custom fields.
+    loader = {"engine": dict(kind="tela", version=1, profile=config["profile"], model_id="h3-int4.safetensors",
+                             two_stage_policy=config["two_stage_policy"], spectral=config["spectral"],
+                             loras=[], warnings=[])}
+    plan["turbo"] = True
+    task, refs = project.EasyTelaTask.execute([loader], [plan], ["shot"], [124], [torch.zeros(1, 16, 16, 3)]).values
+    ready.assert_not_called()
+    monkeypatch.setattr(sys.modules["comfy.model_management"], "throw_exception_if_processing_interrupted",
+                        lambda: None, raising=False)
+    with pytest.raises(sdk.TelaError, match="startup reached"):
+        project.EasyTelaRender.execute(loader, task, refs, config)
+    client, model = ready.call_args.args[:2]
+    assert model == "h3-int4.safetensors"
+    assert client.profile["component_paths"]["diffusion_model"] == str(tmp_path / "diffusion_models" / model)
+    assert client.profile["component_paths"]["video_vae"] == str(tmp_path / "vae/video.safetensors")
+    assert "components" not in loader["engine"]
+    prompt["11"]["inputs"]["开始加载"] = ["10", 1]
+    with pytest.raises(ValueError, match="服务配置"):
+        project.tela_policy(["12", 0], prompt)
+
+
+def test_stopped_version_is_cached_until_executable_changes(tela, tmp_path, monkeypatch):
+    _, _, sdk, control = tela
+    probe = Mock(side_effect=["0.5.26", "0.5.27"])
+    monkeypatch.setattr(sdk.service, "_binary_version", probe)
+    for _ in range(2):
+        status = control.status()
+        assert status["state"] == "stopped" and status["installed_version"] == "0.5.26"
+    assert probe.call_count == 1
+    (tmp_path / "bin/tela").write_bytes(b"updated")
+    assert control.status()["installed_version"] == "0.5.27"
+    assert probe.call_count == 2
+
+
+@pytest.mark.parametrize("phase", ["download", "unpack"])
+def test_cancel_install_removes_only_current_files(tela, tmp_path, monkeypatch, phase, install_root):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _, _, sdk, control = tela
+    installer = control.installer
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = install_root
+    options = {"install_dir": str(root)}
+    previous = root / "v0.5.26-cu128/bin/tela.exe"
+    previous.parent.mkdir(parents=True)
+    previous.write_bytes(b"previous")
+    control.configure(previous, "v0.5.26")
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as package:
+        package.writestr("bin/tela.exe", b"new")
+    data = archive.getvalue()
+    asset = dict(name="tela-windows-x86_64-cu128.zip", size=len(data),
+                 digest="sha256:" + hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(installer, "release_asset", lambda cuda: ("v0.5.27", asset))
+    paused, resume = Event(), Event()
+
+    def pause():
+        paused.set()
+        assert resume.wait(5)
+
+    class Response(io.BytesIO):
+        def read1(self, size):
+            if phase == "download" and self.tell() == 32:
+                pause()
+            return self.read(32)
+
+    original = installer.unpack
+
+    def unpack(archive, stage):
+        binary = original(archive, stage)
+        if phase == "unpack":
+            pause()
+        return binary
+
+    monkeypatch.setattr(installer, "unpack", unpack)
+    monkeypatch.setattr(installer, "urlopen", lambda *args, **kwargs: Response(data))
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(control.control, "install", options)
+        try:
+            assert paused.wait(5)
+            with monkeypatch.context() as polling:
+                polling.setattr(control, "discover_profile", Mock(side_effect=AssertionError("unexpected probe")))
+                status = control.status()
+                assert status["executable"] == str(previous)
+            assert status["install_id"] and 0 < status["percent"] < 100
+            assert control.control("cancel", {"install_id": "stale"})["operation"] == "install"
+            assert control.control("cancel", status)["operation"] == "cancel"
+        finally:
+            resume.set()
+        result = future.result(timeout=5)
+    assert not result["operation"] and not result["install_id"] and result["percent"] == 0
+    assert sdk.profile("easy-media")["executable"] == str(previous)
+    assert previous.read_bytes() == b"previous"
+    assert list(root.iterdir()) == [previous.parents[1]]
+    assert control.control("install", options)["installed_version"] == "v0.5.27"
+
+
+@pytest.mark.parametrize("wrong_size", [b"bad", b"too long"])
+def test_download_retries_with_clean_archive_and_reports_each_failure(tela, tmp_path, monkeypatch, wrong_size):
+    installer = tela[-1].installer
+    archive = tmp_path / "tela.zip"
+    data = b"correct"
+    item = dict(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+    responses = iter([wrong_size, data])
+
+    def fetch(url, timeout):
+        assert not archive.exists()
+        return io.BytesIO(next(responses))
+
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    installer._download(archive, "v0.5.26", item, "github", Mock())
+    assert archive.read_bytes() == data
+    archive.unlink()
+    responses = iter([wrong_size, b"corrupt"])
+    with pytest.raises(installer.TelaError) as error:
+        installer._download(archive, "v0.5.26", item, "github", Mock())
+    assert f"已接收 {len(wrong_size)} 字节，预期 7 字节" in str(error.value)
+    assert "gh-proxy：SHA-256" in str(error.value)
+    assert not archive.exists()
+
+
+def test_browse_install_dir_lists_only_direct_folders(tela, install_root, tmp_path):
+    control = tela[-1]
+    child = install_root / "子目录"
+    (child / "nested").mkdir(parents=True)
+    (install_root / ".hidden").mkdir()
+    (install_root / "file.txt").write_text("fixture")
+    result = control.control("browse", {"path": str(install_root)})
+    assert result == {
+        "path": str(install_root), "parent": str(install_root.parent),
+        "folders": [{"name": child.name, "path": str(child)}],
+    }
+    assert not (tmp_path / "profiles.json").exists()
+    for invalid in ("relative", str(tmp_path / "input"), str(install_root / "missing")):
+        with pytest.raises(ValueError):
+            control.control("browse", {"path": invalid})
+    assert not (install_root / "missing").exists()
+
+
+def test_browse_install_dir_windows_drives(tela, monkeypatch):
+    import psutil
+
+    control = tela[-1]
+    monkeypatch.setattr(control, "os", types.SimpleNamespace(name="nt"))
+    disks = [types.SimpleNamespace(mountpoint=letter + ":\\", opts=kind)
+             for letter, kind in (("D", "rw,fixed"), ("C", "rw,fixed"), ("E", "cdrom"), ("N", "rw,remote"))]
+    monkeypatch.setattr(psutil, "disk_partitions", lambda all: disks)
+    result = control.control("browse", {"path": ""})
+    assert result["parent"] is None and not result["path"]
+    assert [folder["path"] for folder in result["folders"]] == ["C:\\", "D:\\"]
+
+
+def test_unconfigured_service_uses_native_h3(tela, monkeypatch, tmp_path):
+    nodes, project, sdk, _ = tela
+    prompt = {
+        "10": {"class_type": "easy telaLoader", "inputs": {}},
+        "11": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["10", 0]}},
+    }
+    monkeypatch.setattr(nodes.EasyTelaLoader, "hidden", types.SimpleNamespace(
+        unique_id="10", prompt=prompt), raising=False)
+    binary = tmp_path / "bin/tela"
+    binary.unlink()
+    for stale in (False, True):
+        if stale:
+            binary.touch(mode=0o755)
+            assert project.tela_policy(["11", 0], prompt) == "tela_shared"
+            binary.unlink()
+        config, direct = nodes.EasyTelaLoader.execute("auto").values
+        assert config == {"type": "FAST_TELA_CONFIG", "version": 1, "enabled": False}
+        assert direct is None
+        assert project.tela_policy(["11", 0], prompt) is None
+    prompt["12"] = {"inputs": {"model_loader": ["10", 1]}}
+    with pytest.raises(sdk.TelaError, match="请先"):
+        nodes.EasyTelaLoader.execute("auto")

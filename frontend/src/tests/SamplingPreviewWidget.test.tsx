@@ -79,6 +79,21 @@ describe('SamplingPreviewWidget', () => {
     expect(onVisibilityChange).toHaveBeenLastCalledWith(true)
   })
 
+  it('shows the sampling step for Tela stills and resumes with the latest update', () => {
+    render(<SamplingPreviewWidget app={app} nodeId="42" />)
+    const still = { sampling_pass: 'tela', fps: null, frame_count: 1 }
+    publish({ ...still, step: 2 })
+    expect(screen.getByText('Segment 2 · Tela · 2/8')).not.toBeNull()
+    const progress = screen.getByRole('progressbar', { name: 'Sampling step progress' })
+    expect(progress.getAttribute('aria-valuenow')).toBe('25')
+    fireEvent.click(screen.getByAltText('Sampling preview'))
+    publish({ ...still, step: 6, image: btoa('new-frame') })
+    expect(progress.getAttribute('aria-valuenow')).toBe('25')
+    fireEvent.click(screen.getByAltText('Sampling preview'))
+    expect(screen.getByText('Segment 2 · Tela · 6/8')).not.toBeNull()
+    expect(progress.getAttribute('aria-valuenow')).toBe('75')
+  })
+
   it('pauses and resumes from either the image or progress bar', () => {
     render(<SamplingPreviewWidget app={app} nodeId="42" />)
     publish()

@@ -461,6 +461,46 @@
     "inputs": { "vae_name": { "name": "TAE 模型" } },
     "outputs": { "0": { "name": "预览 VAE" } }
   },
+  "easy telaLoader": {
+    "display_name": "Tela 加载器",
+    "description": "「模型加载器」可直连多轨项目。「Tela 服务配置」可连接 FastUse H3 的「开始加载」，此时由 H3 选择扩散模型。切换权重前请先停止引擎。",
+    "inputs": {
+      "engine": { "name": "引擎" },
+      "diffusion_model": { "name": "扩散模型" },
+      "text_encoder": { "name": "文本编码器", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "video_vae": { "name": "视频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "audio_vae": { "name": "音频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
+      "spark": { "name": "Spark" },
+      "spectral": { "name": "Spectral" }
+    },
+    "outputs": {
+      "0": {
+        "name": "Tela 服务配置",
+        "tooltip": "连接 FastUse H3 模型加载器的「开始加载」输入。底模由 H3 选择，运行多轨项目时自动启动 Tela。"
+      },
+      "1": { "name": "模型加载器" }
+    }
+  },
+  "easy telaRender": {
+    "display_name": "Tela 渲染",
+    "inputs": {
+      "model_loader": { "name": "模型加载器" },
+      "task": { "name": "渲染任务" },
+      "refs": { "name": "参考素材" },
+      "tela_config": { "name": "Tela 服务配置" }
+    },
+    "outputs": { "0": { "name": "渲染结果" } }
+  },
+  "easy telaLoraLoader": {
+    "display_name": "Tela LoRA 加载器",
+    "description": "为 Tela 模型追加 LoRA，可串接多个节点。",
+    "inputs": {
+      "model_loader": { "name": "模型加载器" },
+      "lora_name": { "name": "LoRA" },
+      "strength": { "name": "强度" }
+    },
+    "outputs": { "0": { "name": "模型加载器" } }
+  },
   "easy modelLoaderPack": {
     "display_name": "模型加载器打包",
     "description": "将模型组件组合为兼容 FastUse 节点的 FAST_MODEL_LOADER。",

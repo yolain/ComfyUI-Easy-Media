@@ -506,17 +506,7 @@ def send_preview(
         print(f"[EasyMedia] Sampling preview unavailable: {error}", flush=True)  # noqa: T201
 
 
-def create_preview_callback(
-    model: Any,
-    preview_vae: Any,
-    *,
-    node_id: Any,
-    requested_frames: int,
-    fps: float,
-    segment_index: int,
-    sampling_pass: str,
-) -> Callable[[int, Any, Any, int], None]:
-    """Build a sampler callback that decodes x0 without affecting sampling output."""
+def _preview_context(node_id: Any) -> tuple[str | None, str | None, Any]:
     try:
         from comfy_execution.utils import get_executing_context
         from server import PromptServer
@@ -530,7 +520,43 @@ def create_preview_callback(
         client_id = None
         prompt_id = None
         display_node_id = node_id
+    return client_id, prompt_id, display_node_id
 
+
+def create_tela_preview_callback(
+    node_id: str, segment_index: int,
+) -> Callable[[bytes, int, int], None] | None:
+    """Route Tela's latest PNG to the parent project without a local VAE."""
+    client_id, prompt_id, _ = _preview_context(node_id)
+    if not client_id or not node_id:
+        return None
+
+    def publish(png: bytes, step: int, steps: int) -> None:
+        with Image.open(io.BytesIO(png), formats=["PNG"]) as frame:
+            if max(frame.size) > SAMPLING_PREVIEW_MAX_RESOLUTION:
+                raise ValueError("Oversized Tela preview")
+            frame.load()
+            send_preview(
+                [frame], node_id=node_id, fps=0, step=step, total=steps,
+                segment_index=segment_index, sampling_pass="tela",
+                client_id=client_id, prompt_id=prompt_id,
+            )
+
+    return publish
+
+
+def create_preview_callback(
+    model: Any,
+    preview_vae: Any,
+    *,
+    node_id: Any,
+    requested_frames: int,
+    fps: float,
+    segment_index: int,
+    sampling_pass: str,
+) -> Callable[[int, Any, Any, int], None]:
+    """Build a sampler callback that decodes x0 without affecting sampling output."""
+    client_id, prompt_id, display_node_id = _preview_context(node_id)
     base_model = model.model
     compile_preview = getattr(getattr(base_model, "latent_format", None), "compile_preview", False)
     malloc_graph_scope = None

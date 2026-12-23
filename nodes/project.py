@@ -64,7 +64,7 @@ from ..utils.h3_project import (
 )
 from ..utils.h3_ref2va import Ref2VAOptions, ref2va_input
 from ..utils.h3_tela import (
-    encode_tela_references, tela_audio_lock, tela_engine, tela_policy, tela_task, tela_versions,
+    encode_tela_references, tela_audio_lock, tela_engine, tela_policy, tela_route, tela_task,
     tela_extend_task, tela_previous_video, tela_second_loader,
 )
 from ..utils.minimax import flatten_media_inputs
@@ -1417,6 +1417,7 @@ class EasyTelaRender(io.ComfyNode):
                 TYPE_FAST_MODEL_LOADER.Input("model_loader"),
                 io.Custom(io_type="EASY_TELA_TASK").Input("task"),
                 io.Custom(io_type="EASY_TELA_REFS").Input("refs"),
+                io.Custom(io_type="FAST_TELA_CONFIG").Input("tela_config", optional=True),
             ],
             outputs=[io.Custom(io_type="EASY_TELA_RESULT").Output("result")],
         )
@@ -1426,21 +1427,28 @@ class EasyTelaRender(io.ComfyNode):
         return float("nan")
 
     @classmethod
-    def execute(cls, model_loader: dict, task: dict, refs: tuple) -> io.NodeOutput:
+    def execute(cls, model_loader: dict, task: dict, refs: tuple, tela_config: dict | None = None) -> io.NodeOutput:
         from comfy.model_management import throw_exception_if_processing_interrupted
         from ..utils import tela_sdk
+        from ..utils.sampling_preview import create_tela_preview_callback
 
         tela_sdk.register_comfy_models_dir(folder_paths.models_dir)
         # ComfyUI maps this expanded node to the project. Updating the parent
         # directly leaves the running render at 0%, masking the project's bar.
+        engine = tela_engine(model_loader)
+        if tela_config is not None:
+            from ..utils.tela_sdk.loader import apply_service_config
+
+            engine = apply_service_config(engine, tela_config)
         progress = ProgressBar(100)
         result = tela_sdk.render(
-            tela_engine(model_loader),
+            engine,
             task,
             refs,
             folder_paths.get_output_directory(),
             throw_exception_if_processing_interrupted,
             progress.update_absolute,
+            preview=create_tela_preview_callback(task["project_node_id"], task["segment_index"]),
         )
         for warning in result["warnings"]:
             log_node_info("Tela", warning)
@@ -1473,7 +1481,7 @@ class EasyTelaRelease(io.ComfyNode):
         return io.NodeOutput(project_name)
 
 
-def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: dict) -> io.NodeOutput:
+def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: dict, tela_config: Any) -> io.NodeOutput:
     info = parse_tracks_info(kwargs["tracks_info"])
     uid = _first_input(getattr(hidden, "unique_id", None))
     validate_h3_project_outputs(info, prompt, uid)
@@ -1570,7 +1578,6 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
     project = safe_h3_project_name(option("project_name"))
     output_info = dict(info, width=target[0], height=target[1])
     root = Path(folder_paths.get_output_directory())
-    tela_versions(root / "easy_media" / "projects" / project, target, start)
     validate_h3_window_restart(project, compact_h3_task_segments(output_info), start, root)
     if _h3_continuity_mode(selected[0][1]) == "context":
         tela_previous_video(project, start)
@@ -1668,7 +1675,10 @@ def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: d
                 **prior,
             )
             prior = dict(prior_task=task.out(0), prior_refs=task.out(1))
-        result = graph.node("easy telaRender", model_loader=loader, task=task.out(0), refs=task.out(1))
+        result = graph.node(
+            "easy telaRender", model_loader=loader, task=task.out(0), refs=task.out(1),
+            **({"tela_config": tela_config} if tela_config is not None else {}),
+        )
         saved = graph.node(
             "easy telaArtifact",
             project_name=project,
@@ -1902,9 +1912,9 @@ class EasyMultiTrackProject(io.ComfyNode):
 
         hidden = getattr(cls, "hidden", None)
         prompt = _first_input(getattr(hidden, "prompt", None)) or {}
-        policy = tela_policy(selected_model_loader, prompt)
+        policy, tela_config = tela_route(selected_model_loader, prompt)
         if policy:
-            return _tela_project(kwargs, hidden, selected_model_loader, policy, prompt)
+            return _tela_project(kwargs, hidden, selected_model_loader, policy, prompt, tela_config)
 
         model = None if uses_linked_prepare else selected_model_loader.get("model")
         clip = None if uses_linked_prepare else selected_model_loader.get("clip")

@@ -94,12 +94,10 @@ def trim_tela_video(source: Path, frames: int, size: list[int], start: int = 0) 
         trimmed.unlink(missing_ok=True)
 
 
-def tela_versions(directory: Path, target: list[int], index: int) -> dict[str, Any]:
-    """Check before rendering and again when committing the downloaded video."""
+def tela_versions(directory: Path, index: int) -> dict[str, Any]:
+    """Keep earlier generations when a new render changes resolution."""
     manifest = directory / "project.json"
     existing = json.loads(manifest.read_text("utf-8")) if manifest.exists() else {}
-    if existing.get("segments") and [existing.get("width"), existing.get("height")] != target:
-        raise ValueError("已有项目尺寸不同，请使用新的项目名称。")
     return existing.get("segments", {}).get(str(index), {}).get("generations", {})
 
 
@@ -112,9 +110,9 @@ def tela_engine(loader: dict[str, Any]) -> dict[str, Any]:
     return engine
 
 
-def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
+def tela_route(loader: Any, prompt: dict[str, Any]) -> tuple[str | None, Any]:
     if isinstance(loader, dict):
-        return tela_engine(loader)["two_stage_policy"] if "engine" in loader else None
+        return (tela_engine(loader)["two_stage_policy"] if "engine" in loader else None), None
     seen = set()
     while isinstance(loader, (tuple, list)) and len(loader) == 2:
         key = str(loader[0])
@@ -123,25 +121,40 @@ def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
         seen.add(key)
         node = prompt.get(key, {})
         inputs = node.get("inputs", {})
+        if node.get("class_type") == "easy telaLoader":
+            return "tela_shared", None
         if node.get("class_type") == "fast h3Loader":
             link = inputs.get("开始加载")
             if not isinstance(link, (list, tuple)) or not link:
-                return None
+                return None, None
             config = prompt.get(str(link[0]), {})
+            if config.get("class_type") == "easy telaLoader":
+                if len(link) != 2 or link[1] != 0:
+                    raise ValueError("请将 Tela 加载器的「Tela 服务配置」输出连接到 H3 的「开始加载」")
+                from .tela_sdk.loader import service_profile
+
+                # FastUse falls back to native H3 for a disabled service config.
+                if service_profile() is None:
+                    return None, None
+                return "tela_shared", link
             if config.get("class_type") != "fast telaConfig":
-                return None
+                return None, None
             values = config["inputs"]
             enabled = values.get("启用Tela", values.get("enabled", True))
             if enabled is False:
-                return None
+                return None, None
             if enabled is not True:
                 raise ValueError("启用 Tela 仅支持固定布尔值。")
             policy = values.get("两阶段策略", values.get("two_stage_policy", "严格匹配"))
             if policy not in ("严格匹配", "共用主分支"):
                 raise ValueError("请固定选择 Tela 两阶段策略。")
-            return "strict" if policy == "严格匹配" else "tela_shared"
+            return ("strict" if policy == "严格匹配" else "tela_shared"), None
         loader = inputs.get("模型加载器", inputs.get("model_loader"))
-    return None
+    return None, None
+
+
+def tela_policy(loader: Any, prompt: dict[str, Any]) -> str | None:
+    return tela_route(loader, prompt)[0]
 
 
 def tela_second_loader(loader: Any, prompt: dict[str, Any]) -> Any:
@@ -150,7 +163,7 @@ def tela_second_loader(loader: Any, prompt: dict[str, Any]) -> Any:
     while isinstance(loader, (tuple, list)) and len(loader) == 2 and loader[1] == 0:
         key = str(loader[0])
         node = prompt.get(key, {})
-        if node.get("class_type") != "fast lorasLoader":
+        if node.get("class_type") not in ("fast lorasLoader", "easy telaLoraLoader"):
             break
         if key in seen:
             raise ValueError("模型加载器存在循环连接")
@@ -215,7 +228,7 @@ def tela_task(
         if second is not None and policy == "strict":
             other = tela_engine(second)
             differences.extend(
-                k for k in ("profile", "model_id", "attention") if other.get(k) != engine.get(k)
+                k for k in ("profile", "model_id", "attention", "components") if other.get(k) != engine.get(k)
             )
         upscale = {"model": plan["upscaler"]}
         if mode == "dual" and "split_step" not in preset:
