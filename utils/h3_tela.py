@@ -131,6 +131,11 @@ def tela_route(loader: Any, prompt: dict[str, Any]) -> tuple[str | None, Any]:
             if config.get("class_type") == "easy telaLoader":
                 if len(link) != 2 or link[1] != 0:
                     raise ValueError("请将 Tela 加载器的「Tela 服务配置」输出连接到 H3 的「开始加载」")
+                from .tela_sdk.loader import service_profile
+
+                # FastUse falls back to native H3 for a disabled service config.
+                if service_profile() is None:
+                    return None, None
                 return "tela_shared", link
             if config.get("class_type") != "fast telaConfig":
                 return None, None

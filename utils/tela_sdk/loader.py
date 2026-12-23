@@ -136,15 +136,22 @@ def discover_profile(*, refresh: bool = False) -> dict | None:
     return profile(PROFILE)
 
 
-def local_profile() -> dict:
+def service_profile() -> dict | None:
     import folder_paths
 
     register_comfy_models_dir(folder_paths.models_dir)
     p = discover_profile(refresh=True)
     if p is None:
-        raise TelaError("请先在 Tela 节点配置有效的可执行文件路径或下载引擎")
+        return None
     if p["mode"] != "managed":
         raise TelaError("easy-media 需要本机托管配置")
+    return p if Path(p.get("executable") or "").is_file() else None
+
+
+def local_profile() -> dict:
+    p = service_profile()
+    if p is None:
+        raise TelaError("请先在 Tela 节点配置有效的可执行文件路径或下载引擎")
     return p
 
 
@@ -193,7 +200,9 @@ def bind_components(p: dict, components: dict) -> dict:
 def describe(components: dict, spark: str, spectral: str, *, service_only: bool) -> tuple[dict, dict | None]:
     if spark not in ("off", "on") or spectral not in ("off", "on", "speed"):
         raise ValueError("Tela Spark 或 Spectral 模式无效")
-    p = local_profile()
+    p = service_profile() if service_only else local_profile()
+    if p is None:
+        return dict(type="FAST_TELA_CONFIG", version=1, enabled=False), None
     # FastUse chooses the checkpoint. Its v1 descriptor only forwards Spectral,
     # so the render node also receives the service settings via a direct link.
     config = dict(type="FAST_TELA_CONFIG", version=1, enabled=True, mode=p["mode"], profile=p["id"],

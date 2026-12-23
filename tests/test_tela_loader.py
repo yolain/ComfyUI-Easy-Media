@@ -635,3 +635,27 @@ def test_browse_install_dir_windows_drives(tela, monkeypatch):
     result = control.control("browse", {"path": ""})
     assert result["parent"] is None and not result["path"]
     assert [folder["path"] for folder in result["folders"]] == ["C:\\", "D:\\"]
+
+
+def test_unconfigured_service_uses_native_h3(tela, monkeypatch, tmp_path):
+    nodes, project, sdk, _ = tela
+    prompt = {
+        "10": {"class_type": "easy telaLoader", "inputs": {}},
+        "11": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["10", 0]}},
+    }
+    monkeypatch.setattr(nodes.EasyTelaLoader, "hidden", types.SimpleNamespace(
+        unique_id="10", prompt=prompt), raising=False)
+    binary = tmp_path / "bin/tela"
+    binary.unlink()
+    for stale in (False, True):
+        if stale:
+            binary.touch(mode=0o755)
+            assert project.tela_policy(["11", 0], prompt) == "tela_shared"
+            binary.unlink()
+        config, direct = nodes.EasyTelaLoader.execute("auto").values
+        assert config == {"type": "FAST_TELA_CONFIG", "version": 1, "enabled": False}
+        assert direct is None
+        assert project.tela_policy(["11", 0], prompt) is None
+    prompt["12"] = {"inputs": {"model_loader": ["10", 1]}}
+    with pytest.raises(sdk.TelaError, match="请先"):
+        nodes.EasyTelaLoader.execute("auto")
