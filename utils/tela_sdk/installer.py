@@ -21,8 +21,9 @@ from packaging.version import Version
 
 from .client import PREVIEW_VERSION, TelaError, log
 from .loader import configure
+from .profiles import resolve_install_dir
 
-MIRRORS = {"github": "", "ghfast": "https://ghfast.top/", "gh-proxy": "https://gh-proxy.com/"}
+MIRRORS = {"github": "", "gh-proxy": "https://gh-proxy.com/"}
 REPO = "sfumato-ai/tela"
 
 
@@ -106,15 +107,14 @@ def _download(archive: Path, tag: str, item: dict, mirror: str, progress: Callab
 
 def install(
     cuda: str, mirror: str, progress: Callable[[int], None],
-    current_version: str | None, confirmation: object = None,
+    current_version: str | None, install_dir: object, confirmation: object = None,
 ) -> dict | None:
     if mirror not in MIRRORS:
         raise ValueError("无效的 GitHub 下载源")
+    root = resolve_install_dir(install_dir)
     progress(0)
     tag, item = release_asset(cuda)
     progress(0)
-    root = Path.home() / ".local" / "share" / "easy-media" / "tela"
-    root.mkdir(parents=True, exist_ok=True)
     destination = root / f"{tag}-{cuda}"
     if (destination / ".installing").exists():
         raise TelaError(f"Tela 正在安装或上次安装中断，请确认没有安装任务后移走残留目录：{destination}")
@@ -125,18 +125,12 @@ def install(
         prompt = dict(current=current_version, latest=tag, downgrade=current > latest)
         if confirmation != prompt:
             return prompt
-        # Keep the old executable intact, even if Windows has its DLLs open.
-        if destination.exists():
-            destination = root / f"{tag}-{cuda}-{secrets.token_hex(6)}"
     elif confirmation is not None:
         raise TelaError("Tela 版本已变更，请重新检查更新")
-    if destination.is_dir():
-        binary = destination / "bin" / ("tela.exe" if item["name"].endswith(".zip") else "tela")
-        if not binary.is_file():
-            raise TelaError("本地 Tela 安装不完整")
-        progress(100)
-        configure(binary, tag)
-        return
+    root.mkdir(parents=True, exist_ok=True)
+    # Never adopt or overwrite files that already exist in a user-selected folder.
+    if destination.exists() or destination.is_symlink():
+        destination = root / f"{tag}-{cuda}-{secrets.token_hex(6)}"
     with tempfile.TemporaryDirectory(dir=root) as directory:
         archive = Path(directory) / item["name"]
         _download(archive, tag, item, mirror, progress)
@@ -166,4 +160,4 @@ def install(
                     shutil.rmtree(stage)
                 except OSError as cleanup:
                     raise TelaError(f"Tela 安装失败，无法清理残留目录 {stage}：{cleanup}") from cleanup
-        configure(destination / binary.relative_to(stage), tag)
+        configure(destination / binary.relative_to(stage), tag, install_dir=root)

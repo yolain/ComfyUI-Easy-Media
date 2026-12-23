@@ -1,11 +1,12 @@
 import { useState } from 'react'
-import { AlertCircle, Cpu, Download, FolderCog, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
+import { AlertCircle, Cpu, Download, FolderCog, FolderOpen, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { TelaFolderPicker } from '@/components/widgets/TelaFolderPicker'
 import { useTelaEngine } from '@/hooks/use-tela-engine'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { LocaleContext, useT } from '@/lib/i18n'
@@ -28,6 +29,9 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const [open, setOpen] = useState(false)
   const [pathOpen, setPathOpen] = useState(false)
   const [executable, setExecutable] = useState('')
+  const [browsing, setBrowsing] = useState(false)
+  const [directoryDraft, setDirectoryDraft] = useState<string>()
+  const installDir = directoryDraft ?? status?.install_dir ?? ''
   const [cuda, setCuda] = useState('cu128')
   const [mirror, setMirror] = useState('github')
   const running = Boolean(status?.pid)
@@ -117,33 +121,57 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
             <Square />{t('tela.cancelDownload')}
           </Button>
         ) : (
-          <Popover open={open} onOpenChange={setOpen}>
+          <Popover open={open} onOpenChange={next => {
+            setOpen(next)
+            if (!next) setBrowsing(false)
+          }}>
             <PopoverTrigger asChild>
               <Button size="sm" variant="outline" className={actionClass} disabled={locked || running}>
                 <Download />{installLabel}
               </Button>
             </PopoverTrigger>
-            <PopoverContent align="end" className="grid w-64 gap-3 p-4 text-xs">
-              <span className="font-medium">{t('tela.latest')}</span>
-              <Select value={cuda} onValueChange={setCuda}>
-                <SelectTrigger aria-label="CUDA"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="cu128">CUDA 12.8</SelectItem>
-                  <SelectItem value="cu134">CUDA 13.4</SelectItem>
-                </SelectContent>
-              </Select>
-              <Select value={mirror} onValueChange={setMirror}>
-                <SelectTrigger aria-label={t('tela.source')}><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="github">GitHub</SelectItem>
-                  <SelectItem value="ghfast">ghfast.top</SelectItem>
-                  <SelectItem value="gh-proxy">gh-proxy.com</SelectItem>
-                </SelectContent>
-              </Select>
-              <Button size="sm" disabled={locked || running} onClick={() => {
-                setOpen(false)
-                void run('install', { cuda, mirror })
-              }}>{installLabel}</Button>
+            <PopoverContent align="end" className="grid w-80 gap-3 p-4 text-xs">
+              {browsing ? (
+                <TelaFolderPicker app={app} initialPath={installDir.trim()} onClose={path => {
+                  if (path) setDirectoryDraft(path)
+                  setBrowsing(false)
+                }} />
+              ) : (
+                <>
+                  <span className="font-medium">{t('tela.latest')}</span>
+                  <div className="grid gap-1.5">
+                    <span className="text-muted-foreground">{t('tela.installDir')}</span>
+                    <div className="flex items-center gap-1.5">
+                      <Input aria-label={t('tela.installDir')} value={installDir} required
+                        placeholder={t('tela.installDirHint')} disabled={locked || running}
+                        autoComplete="off" spellCheck={false}
+                        onChange={event => setDirectoryDraft(event.target.value)} />
+                      <Button size="icon" variant="outline" className="shrink-0" disabled={locked || running}
+                        title={t('tela.browse')} aria-label={t('tela.browse')} onClick={() => setBrowsing(true)}>
+                        <FolderOpen />
+                      </Button>
+                    </div>
+                  </div>
+                  <Select value={cuda} onValueChange={setCuda}>
+                    <SelectTrigger aria-label="CUDA"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="cu128">CUDA 12.8</SelectItem>
+                      <SelectItem value="cu134">CUDA 13.4</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Select value={mirror} onValueChange={setMirror}>
+                    <SelectTrigger aria-label={t('tela.source')}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="github">GitHub</SelectItem>
+                      <SelectItem value="gh-proxy">{t('tela.cnMirror')}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <Button size="sm" disabled={locked || running || !installDir.trim()} onClick={async () => {
+                    setOpen(false)
+                    if (await run('install', { cuda, mirror, install_dir: installDir.trim() })) setDirectoryDraft(undefined)
+                  }}>{installLabel}</Button>
+                </>
+              )}
             </PopoverContent>
           </Popover>
         )}

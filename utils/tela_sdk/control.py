@@ -1,6 +1,7 @@
 """Fixed local engine controls. Workflow data cannot supply executable paths or URLs."""
 from __future__ import annotations
 
+import os
 import secrets
 import threading
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 from . import installer, service
 from .client import Client, TelaError, log
 from .loader import PROFILE, bind_components, configure, discover_profile, local_profile, resolve_components
-from .profiles import profiles, resolve_tela_executable
+from .profiles import profiles, resolve_install_dir, resolve_tela_executable
 
 _action = threading.Lock()
 _install_lock = threading.Lock()
@@ -28,6 +29,7 @@ def status() -> dict:
     with _install_lock:
         return dict(info, installed=installed, executable=executable or "",
                     installed_version=version, install_id=_install_id,
+                    install_dir=p.get("install_dir", "") if p else "",
                     operation=_operation, percent=_percent)
 
 
@@ -42,8 +44,36 @@ def _progress(value: int) -> None:
             _install_id = ""
 
 
+def _browse_install_dir(value: object) -> dict:
+    """List one level on the ComfyUI host, without changing install settings."""
+    from ..media import list_dir_shallow
+
+    if value == "" and os.name == "nt":
+        import psutil
+
+        drives = sorted({
+            disk.mountpoint for disk in psutil.disk_partitions(all=True)
+            if "remote" not in disk.opts and "cdrom" not in disk.opts
+            and disk.mountpoint[1:2] == ":"
+        })
+        return dict(path="", parent=None, folders=[dict(name=d, path=d) for d in drives])
+
+    directory = resolve_install_dir("/" if value == "" else value)
+    if not directory.is_dir():
+        raise ValueError("Tela 下载目录不存在")
+    parent = str(directory.parent) if directory.parent != directory else ("" if os.name == "nt" else None)
+    folders = [
+        dict(name=item["name"], path=str(directory / item["name"]))
+        for item in list_dir_shallow(directory, "", "local", set())
+        if item["type"] == "dir" and not item["name"].startswith(".")
+    ]
+    return dict(path=str(directory), parent=parent, folders=folders)
+
+
 def control(action: str, data: dict) -> dict:
     global _operation, _install_id, _percent
+    if action == "browse":
+        return _browse_install_dir(data.get("path", ""))
     if action == "cancel":
         # The installer holds _action while downloading. Signal it independently.
         with _install_lock:
@@ -73,7 +103,7 @@ def control(action: str, data: dict) -> dict:
         elif action == "install":
             confirmation = installer.install(
                 data.get("cuda", "cu128"), data.get("mirror", "github"), _progress,
-                current["installed_version"], data.get("confirmation"),
+                current["installed_version"], data.get("install_dir"), data.get("confirmation"),
             )
         elif action == "start":
             p = local_profile()

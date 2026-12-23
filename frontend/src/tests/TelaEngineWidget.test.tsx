@@ -59,11 +59,15 @@ describe('TelaEngineWidget', () => {
     fireEvent.click(screen.getByText('Install'))
     expect(await screen.findByText('Latest Tela release')).toBeTruthy()
     expect(api).toHaveBeenCalledTimes(1)
+    const directory = screen.getByRole('textbox', { name: 'Install directory on the ComfyUI host' })
+    expect(directory.getAttribute('value')).toBe('')
+    expect(screen.getAllByText('Install').at(-1)!.hasAttribute('disabled')).toBe(true)
+    fireEvent.change(directory, { target: { value: '  D:\\AI Tools\\Tela  ' } })
     api.mockResolvedValueOnce(Response.json({ error: 'Checksum failed' }, { status: 400 }))
       .mockResolvedValueOnce(Response.json({ ...stopped, installed: false }))
     fireEvent.click(screen.getAllByText('Install').at(-1)!)
     expect((await screen.findByRole('alert')).textContent).toContain('Checksum failed')
-    expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'install', cuda: 'cu128', mirror: 'github' })
+    expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'install', cuda: 'cu128', mirror: 'github', install_dir: 'D:\\AI Tools\\Tela' })
   })
 })
 
@@ -82,7 +86,7 @@ it('only saves the host executable after confirmation', async () => {
 })
 
 it('cancels the current download while the install request is still pending', async () => {
-  const api = mount(stopped)
+  const api = mount({ ...stopped, install_dir: '/mnt/tela' })
   fireEvent.click(await screen.findByText('Update'))
   await screen.findByText('Latest Tela release')
   let finish!: (response: Response) => void
@@ -105,10 +109,13 @@ it('cancels the current download while the install request is still pending', as
 
 it.each([false, true])('uses Comfy confirmation before reinstalling (accept=%s)', async accept => {
   const confirm = vi.fn().mockResolvedValue(accept)
-  const api = mount(stopped, 'zh', confirm)
+  const api = mount({ ...stopped, install_dir: '/mnt/old' }, 'zh', confirm)
   const confirmation = { current: accept ? '0.5.27' : '0.5.26', latest: 'v0.5.26', downgrade: accept }
   fireEvent.click(await screen.findByText('更新'))
   await screen.findByText('Tela 最新正式版')
+  const directory = screen.getByRole('textbox', { name: '下载及安装目录（ComfyUI 主机）' })
+  expect(directory.getAttribute('value')).toBe('/mnt/old')
+  fireEvent.change(directory, { target: { value: '/mnt/new' } })
   api.mockResolvedValueOnce(Response.json({ ...stopped, confirmation }))
   if (accept) api.mockResolvedValueOnce(Response.json(stopped))
   api.mockResolvedValueOnce(Response.json(stopped))
@@ -119,5 +126,35 @@ it.each([false, true])('uses Comfy confirmation before reinstalling (accept=%s)'
   await screen.findByText('已停止')
   const posts = api.mock.calls.filter(([, init]) => init.method === 'POST')
   expect(posts).toHaveLength(accept ? 2 : 1)
-  if (accept) expect(JSON.parse(posts[1][1].body)).toEqual({ action: 'install', cuda: 'cu128', mirror: 'github', confirmation })
+  if (accept) expect(JSON.parse(posts[1][1].body)).toEqual({ action: 'install', cuda: 'cu128', mirror: 'github', install_dir: '/mnt/new', confirmation })
+})
+
+it('browses host drives and folders without starting an install until confirmed', async () => {
+  const api = mount({ ...stopped, installed: false }, 'zh')
+  fireEvent.click(await screen.findByText('下载'))
+  const drive = 'D:\\'
+  const path = drive + 'AI Tools'
+  const root = { path: '', parent: null, folders: [{ name: drive, path: drive }] }
+  const listing = { path: drive, parent: '', folders: [{ name: 'AI Tools', path }] }
+  const empty = { path, parent: drive, folders: [] }
+  for (const response of [root, listing, empty, listing, empty, empty]) {
+    api.mockResolvedValueOnce(Response.json(response))
+  }
+  fireEvent.click(await screen.findByRole('button', { name: '选择文件夹' }))
+  fireEvent.click(await screen.findByText(drive))
+  fireEvent.click(await screen.findByText('AI Tools'))
+  await screen.findByText('没有子文件夹')
+  fireEvent.click(screen.getByRole('button', { name: '返回上一级' }))
+  fireEvent.click(await screen.findByText('AI Tools'))
+  await screen.findByText('没有子文件夹')
+  fireEvent.click(screen.getByRole('button', { name: '选择此文件夹' }))
+  const input = await screen.findByRole('textbox')
+  expect(input.getAttribute('value')).toBe(path)
+  fireEvent.click(screen.getByRole('button', { name: '选择文件夹' }))
+  await screen.findByText('没有子文件夹')
+  fireEvent.click(screen.getByRole('button', { name: '取消' }))
+  expect((await screen.findByRole('textbox')).getAttribute('value')).toBe(path)
+  expect(api.mock.calls.slice(1).map(([, init]) => JSON.parse(init.body))).toEqual(
+    ['', drive, path, drive, path, path].map(path => ({ action: 'browse', path })),
+  )
 })

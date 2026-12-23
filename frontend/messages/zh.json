@@ -1,6 +1,15 @@
 {
   "tela": {
     "path": "进程路径",
+    "cnMirror": "gh-proxy.com（CN镜像）",
+    "browse": "选择文件夹",
+    "drives": "本机磁盘",
+    "up": "返回上一级",
+    "emptyFolder": "没有子文件夹",
+    "chooseFolder": "选择此文件夹",
+    "browseError": "无法打开该文件夹",
+    "installDir": "下载及安装目录（ComfyUI 主机）",
+    "installDirHint": "D:\\AI\\Tela 或 /opt/tela",
     "pathHint": "安装目录、bin 目录或可执行文件的绝对路径",
     "stopToEdit": "停止引擎后可修改路径",
     "configurePending": "保存中",

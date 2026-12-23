@@ -20,6 +20,8 @@ from test_minimax_node import _load_minimax_node, _tela_inputs
 def tela(monkeypatch, tmp_path):
     monkeypatch.setenv("EASY_MEDIA_TEST_PROJECT_OUTPUT", str(tmp_path))
     project = _load_minimax_node(monkeypatch)._project_module
+    # Other node tests can leave a partial media stub in the shared package.
+    monkeypatch.delitem(sys.modules, "easy_media.utils.media", raising=False)
     root = Path(__file__).parents[1]
     spec = importlib.util.spec_from_file_location("easy_media.nodes.tela", root / "nodes/tela.py")
     nodes = importlib.util.module_from_spec(spec)
@@ -189,7 +191,27 @@ def test_native_controls_and_busy_guards(tela, monkeypatch):
     process.terminate.assert_called_once()
 
 
-def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path, monkeypatch):
+@pytest.fixture
+def install_root(tela, tmp_path, monkeypatch):
+    folders = sys.modules["folder_paths"]
+    for name in ("temp", "input", "output", "user"):
+        monkeypatch.setattr(folders, f"get_{name}_directory", lambda kind=name: str(tmp_path / kind), raising=False)
+    return tmp_path / "AI Tools" / "引擎" / "Tela"
+
+
+def test_install_requires_explicit_local_directory_before_downloading(tela, install_root, tmp_path, monkeypatch):
+    control = tela[-1]
+    release = Mock()
+    monkeypatch.setattr(control.installer, "release_asset", release)
+    for path in (None, "", "relative", "//server/share", str(tmp_path / "bin/tela"),
+                 *(str(tmp_path / name / "tela") for name in ("input", "output", "temp", "user"))):
+        with pytest.raises(ValueError):
+            control.control("install", {"install_dir": path})
+    release.assert_not_called()
+    assert not control.status()["install_dir"]
+
+
+def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path, monkeypatch, install_root):
     nodes, _, sdk, control = tela
     installer = control.installer
     nodes.EasyTelaLoader.execute("h3.safetensors")
@@ -197,6 +219,7 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
     monkeypatch.setattr(installer.platform, "machine", lambda: "AMD64")
+    options = {"mirror": "gh-proxy", "install_dir": str(install_root)}
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as package:
         package.writestr("bin/tela.exe", b"fixture")
@@ -215,14 +238,17 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     with pytest.raises(ValueError):
         control.control("install", {"mirror": "http://localhost"})
     with pytest.raises(sdk.TelaError, match="SHA-256"):
-        control.control("install", {"mirror": "ghfast"})
+        control.control("install", options)
     assert sdk.profile("easy-media")["executable"] == before
-    assert [url.split("/")[2] for url in urls] == ["ghfast.top", "github.com", "gh-proxy.com"]
+    assert [url.split("/")[2] for url in urls] == ["gh-proxy.com", "github.com"]
     asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
-    destination = tmp_path / ".local/share/easy-media/tela/v0.5.26-cu128"
+    assert not (tmp_path / ".local").exists()
+    assert not control.status()["install_dir"]
+    destination = install_root / "v0.5.26-cu128"
     original_unpack = installer.unpack
 
     def interrupted(archive, stage):
+        assert archive.parent.parent == install_root
         original_unpack(archive, stage)
         assert (stage / ".installing").exists()
         assert sdk.profile("easy-media")["executable"] == before
@@ -230,7 +256,7 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
 
     monkeypatch.setattr(installer, "unpack", interrupted)
     with pytest.raises(PermissionError, match="locked DLL"):
-        control.control("install", {"mirror": "ghfast"})
+        control.control("install", options)
     assert not destination.exists()
     assert sdk.profile("easy-media")["executable"] == before
 
@@ -243,28 +269,39 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
         return original_rename(path, target)
 
     monkeypatch.setattr(Path, "rename", deny_directory_rename)
-    result = control.control("install", {"mirror": "ghfast"})
+    result = control.control("install", options)
+    assert result["install_dir"] == str(install_root)
+    assert sdk.profile("easy-media")["install_dir"] == str(install_root)
     assert result["installed_version"] == "v0.5.26"
     assert Path(result["executable"]) == destination / "bin/tela.exe"
     assert not (destination / ".installing").exists()
     urls.clear()
-    check = control.control("install", {"mirror": "ghfast"})
+    new_root = tmp_path / "another disk"
+    check = control.control("install", {**options, "install_dir": str(new_root)})
+    assert not new_root.exists()
+    assert control.status()["install_dir"] == str(install_root)
     assert check["executable"] == result["executable"]
     assert check["confirmation"] == dict(current="v0.5.26", latest="v0.5.26", downgrade=False)
     assert not urls
-    reinstall = control.control("install", {"mirror": "ghfast", "confirmation": check["confirmation"]})
+    reinstall = control.control("install", {**options, "confirmation": check["confirmation"]})
     assert len(urls) == 1 and reinstall["executable"] != result["executable"]
     assert Path(result["executable"]).read_bytes() == Path(reinstall["executable"]).read_bytes() == b"fixture"
     control.configure(Path(reinstall["executable"]), "v0.5.27")
-    higher = control.control("install", {"confirmation": check["confirmation"]})
+    higher = control.control("install", {**options, "confirmation": check["confirmation"]})
     assert higher["confirmation"] == dict(current="v0.5.27", latest="v0.5.26", downgrade=True)
     assert len(urls) == 1
-    assert control.control("install", {"confirmation": higher["confirmation"]})["installed_version"] == "v0.5.26"
+    assert control.control("install", {**options, "confirmation": higher["confirmation"]})["installed_version"] == "v0.5.26"
     assert len(urls) == 2
     (destination / ".installing").touch()
     with pytest.raises(sdk.TelaError, match="中断"):
-        control.control("install", {"mirror": "ghfast"})
+        control.control("install", options)
     assert Path(sdk.profile("easy-media")["executable"]).read_bytes() == b"fixture"
+    other = {**options, "install_dir": str(new_root)}
+    pending = control.control("install", other)
+    changed = control.control("install", {**other, "confirmation": pending["confirmation"]})
+    assert Path(changed["executable"]).is_relative_to(new_root)
+    assert control.status()["install_dir"] == str(new_root)
+    assert (destination / "bin/tela.exe").read_bytes() == b"fixture"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mock executable")
@@ -485,14 +522,15 @@ def test_stopped_version_is_cached_until_executable_changes(tela, tmp_path, monk
 
 
 @pytest.mark.parametrize("phase", ["download", "unpack"])
-def test_cancel_install_removes_only_current_files(tela, tmp_path, monkeypatch, phase):
+def test_cancel_install_removes_only_current_files(tela, tmp_path, monkeypatch, phase, install_root):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     _, _, sdk, control = tela
     installer = control.installer
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    root = tmp_path / ".local/share/easy-media/tela"
+    root = install_root
+    options = {"install_dir": str(root)}
     previous = root / "v0.5.26-cu128/bin/tela.exe"
     previous.parent.mkdir(parents=True)
     previous.write_bytes(b"previous")
@@ -527,7 +565,7 @@ def test_cancel_install_removes_only_current_files(tela, tmp_path, monkeypatch, 
     monkeypatch.setattr(installer, "unpack", unpack)
     monkeypatch.setattr(installer, "urlopen", lambda *args, **kwargs: Response(data))
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(control.control, "install", {})
+        future = pool.submit(control.control, "install", options)
         try:
             assert paused.wait(5)
             status = control.status()
@@ -541,15 +579,16 @@ def test_cancel_install_removes_only_current_files(tela, tmp_path, monkeypatch, 
     assert sdk.profile("easy-media")["executable"] == str(previous)
     assert previous.read_bytes() == b"previous"
     assert list(root.iterdir()) == [previous.parents[1]]
-    assert control.control("install", {})["installed_version"] == "v0.5.27"
+    assert control.control("install", options)["installed_version"] == "v0.5.27"
 
 
-def test_download_retries_with_clean_archive_and_reports_each_failure(tela, tmp_path, monkeypatch):
+@pytest.mark.parametrize("wrong_size", [b"bad", b"too long"])
+def test_download_retries_with_clean_archive_and_reports_each_failure(tela, tmp_path, monkeypatch, wrong_size):
     installer = tela[-1].installer
     archive = tmp_path / "tela.zip"
     data = b"correct"
     item = dict(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
-    responses = iter([b"bad", b"corrupt", data])
+    responses = iter([wrong_size, data])
 
     def fetch(url, timeout):
         assert not archive.exists()
@@ -559,10 +598,40 @@ def test_download_retries_with_clean_archive_and_reports_each_failure(tela, tmp_
     installer._download(archive, "v0.5.26", item, "github", Mock())
     assert archive.read_bytes() == data
     archive.unlink()
-    responses = iter([b"bad", b"corrupt", b"too long"])
+    responses = iter([wrong_size, b"corrupt"])
     with pytest.raises(installer.TelaError) as error:
         installer._download(archive, "v0.5.26", item, "github", Mock())
-    assert "已接收 3 字节，预期 7 字节" in str(error.value)
-    assert "ghfast：SHA-256" in str(error.value)
-    assert "已接收 8 字节" in str(error.value)
+    assert f"已接收 {len(wrong_size)} 字节，预期 7 字节" in str(error.value)
+    assert "gh-proxy：SHA-256" in str(error.value)
     assert not archive.exists()
+
+
+def test_browse_install_dir_lists_only_direct_folders(tela, install_root, tmp_path):
+    control = tela[-1]
+    child = install_root / "子目录"
+    (child / "nested").mkdir(parents=True)
+    (install_root / ".hidden").mkdir()
+    (install_root / "file.txt").write_text("fixture")
+    result = control.control("browse", {"path": str(install_root)})
+    assert result == {
+        "path": str(install_root), "parent": str(install_root.parent),
+        "folders": [{"name": child.name, "path": str(child)}],
+    }
+    assert not (tmp_path / "profiles.json").exists()
+    for invalid in ("relative", str(tmp_path / "input"), str(install_root / "missing")):
+        with pytest.raises(ValueError):
+            control.control("browse", {"path": invalid})
+    assert not (install_root / "missing").exists()
+
+
+def test_browse_install_dir_windows_drives(tela, monkeypatch):
+    import psutil
+
+    control = tela[-1]
+    monkeypatch.setattr(control, "os", types.SimpleNamespace(name="nt"))
+    disks = [types.SimpleNamespace(mountpoint=letter + ":\\", opts=kind)
+             for letter, kind in (("D", "rw,fixed"), ("C", "rw,fixed"), ("E", "cdrom"), ("N", "rw,remote"))]
+    monkeypatch.setattr(psutil, "disk_partitions", lambda all: disks)
+    result = control.control("browse", {"path": ""})
+    assert result["parent"] is None and not result["path"]
+    assert [folder["path"] for folder in result["folders"]] == ["C:\\", "D:\\"]

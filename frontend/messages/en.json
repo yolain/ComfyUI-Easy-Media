@@ -1,6 +1,15 @@
 {
   "tela": {
     "path": "Executable path",
+    "cnMirror": "gh-proxy.com (CN)",
+    "browse": "Browse folders",
+    "drives": "Drives",
+    "up": "Up one level",
+    "emptyFolder": "No subfolders",
+    "chooseFolder": "Select folder",
+    "browseError": "Cannot open this folder",
+    "installDir": "Install directory on the ComfyUI host",
+    "installDirHint": "D:\\AI\\Tela or /opt/tela",
     "pathHint": "Absolute path to Tela or its installation folder",
     "stopToEdit": "Stop Tela to edit the path",
     "configurePending": "Saving",

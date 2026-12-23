@@ -70,21 +70,39 @@ def _managed_executable(value: object) -> str:
     return value
 
 
-def resolve_tela_executable(value: object) -> Path:
-    """Only accept a local Tela installation, never a command or uploaded file."""
+def _local_path(value: object) -> Path:
+    raw = value.strip().strip('"') if isinstance(value, str) else ""
+    if not Path(raw).is_absolute() or raw.replace("\\", "/").startswith("//") or "\x00" in raw:
+        raise ValueError("请填写 ComfyUI 主机上的本地绝对路径")
+    return Path(raw)
+
+
+def _validate_engine_location(path: Path) -> None:
     import folder_paths
 
-    raw = value.strip().strip('"') if isinstance(value, str) else ""
-    if not Path(raw).is_absolute() or raw.startswith(("//", "\\\\")) or "\x00" in raw:
-        raise ValueError("请填写本机 Tela 安装目录、bin 目录或可执行文件的绝对路径")
-    path = Path(_managed_executable(raw)).resolve()
-    if (path.name.lower() != _TELA_BINARY or not path.is_file() or not os.access(path, os.X_OK)
-            or str(path).startswith(("//", "\\\\"))):
-        raise ValueError(f"请检查路径和执行权限，未找到有效的 {_TELA_BINARY}")
+    if str(path).startswith(("//", "\\\\")):
+        raise ValueError("请使用本地 Tela 安装目录")
     for directory in (folder_paths.get_input_directory(), folder_paths.get_output_directory(),
                       folder_paths.get_temp_directory(), folder_paths.get_user_directory()):
         if directory and path.is_relative_to(Path(directory).resolve()):
-            raise ValueError("不能从 ComfyUI 上传、输出、临时或用户数据目录启动引擎")
+            raise ValueError("不能在 ComfyUI 上传、输出、临时或用户数据目录安装或启动引擎")
+
+
+def resolve_install_dir(value: object) -> Path:
+    """Validate a host-selected directory without creating it before confirmation."""
+    root = _local_path(value).resolve()
+    _validate_engine_location(root)
+    if root.exists() and not root.is_dir():
+        raise ValueError("Tela 下载位置必须是目录")
+    return root
+
+
+def resolve_tela_executable(value: object) -> Path:
+    """Only accept a local Tela installation, never a command or uploaded file."""
+    path = Path(_managed_executable(str(_local_path(value)))).resolve()
+    _validate_engine_location(path)
+    if path.name.lower() != _TELA_BINARY or not path.is_file() or not os.access(path, os.X_OK):
+        raise ValueError(f"请检查路径和执行权限，未找到有效的 {_TELA_BINARY}")
     return path
 
 

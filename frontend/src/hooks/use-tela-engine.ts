@@ -9,6 +9,7 @@ interface EngineStatus {
   operation: Action | ''
   percent: number
   install_id?: string
+  install_dir?: string
   confirmation?: { current: string; latest: string; downgrade: boolean }
   installed: boolean
   executable?: string

@@ -97,7 +97,9 @@ _H3_MODULE = re.compile(
 )
 
 
-def configure(executable: Path, version: str = "", *, only_if_missing: bool = False) -> None:
+def configure(
+    executable: Path, version: str = "", *, only_if_missing: bool = False, install_dir: Path | None = None,
+) -> None:
     with edit_profile(PROFILE, create=True) as entry:
         if only_if_missing and len(entry) > 1:
             return  # A concurrent manual configuration takes precedence.
@@ -106,6 +108,10 @@ def configure(executable: Path, version: str = "", *, only_if_missing: bool = Fa
         if entry.get("mode") != "managed":
             raise TelaError("easy-media 配置已被外部服务占用")
         entry.update(executable=str(executable), installed_version=version)
+        if install_dir is not None:
+            entry["install_dir"] = str(install_dir)
+        else:
+            entry.pop("install_dir", None)
 
 
 @lru_cache(maxsize=1)
