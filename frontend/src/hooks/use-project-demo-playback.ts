@@ -35,16 +35,16 @@ export function useProjectDemoPlayback(clips: ProjectDemoClip[], frameRate: numb
     setFailed(false)
   }, [clips, pause])
 
-  function play(video: HTMLVideoElement) {
+  const play = useCallback((video: HTMLVideoElement) => {
     void video.play().catch((error: unknown) => {
       if (videoRef.current !== video || !playingRef.current) return
       console.error('[ProjectDemo] Could not play the video', error)
       pause()
       setFailed(true)
     })
-  }
+  }, [pause])
 
-  function seek(frame: number) {
+  const seek = useCallback((frame: number) => {
     const nextFrame = Math.max(0, Math.min(timeline.total - 1, Math.round(frame)))
     const nextIndex = timeline.segments.findIndex((clip) => nextFrame < clip.start + clip.frames)
     const next = timeline.segments[nextIndex]
@@ -59,7 +59,7 @@ export function useProjectDemoPlayback(clips: ProjectDemoClip[], frameRate: numb
     }
     const video = videoRef.current
     if (video?.readyState) video.currentTime = Math.min(seconds, video.duration)
-  }
+  }, [frameRate, index, timeline])
 
   function loaded(video: HTMLVideoElement) {
     video.currentTime = Math.min(pendingTime.current, video.duration)
@@ -75,24 +75,31 @@ export function useProjectDemoPlayback(clips: ProjectDemoClip[], frameRate: numb
     }
   }
 
-  function toggle() {
-    if (playingRef.current) {
-      pause()
-      return
-    }
+  const start = useCallback((fromStart: boolean, muted?: boolean) => {
     if (!active) return
     playingRef.current = true
     setPlaying(true)
     setFailed(false)
     const video = videoRef.current
-    if (video?.error) {
-      video.load()
-    } else if (video?.ended && index === timeline.segments.length - 1) {
+    if (fromStart || (video?.ended && index === timeline.segments.length - 1)) {
       seek(0)
-      if (index === 0) play(video)
-    } else if (video) {
-      play(video)
+      if (index !== 0) {
+        // The first clip starts in loaded() after React replaces the video.
+        video?.pause()
+        return
+      }
     }
+    if (!video) return
+    if (typeof muted === 'boolean') video.muted = muted
+    if (video.error) video.load()
+    else play(video)
+  }, [active, index, play, seek, timeline.segments.length])
+
+  const playFromStart = useCallback((muted?: boolean) => start(true, muted), [start])
+
+  function toggle() {
+    if (playingRef.current) pause()
+    else start(false)
   }
 
   return {
@@ -104,6 +111,7 @@ export function useProjectDemoPlayback(clips: ProjectDemoClip[], frameRate: numb
     failed,
     frame: active ? active.start + Math.min(active.frames, Math.floor(time * frameRate)) : 0,
     pause,
+    playFromStart,
     seek,
     toggle,
     loaded,

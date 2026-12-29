@@ -353,6 +353,84 @@ def capture_geiru_audio(
     }
 
 
+def extract_direct_context_latent(
+    full_latent: dict[str, Any],
+    valid_end_frames: int,
+    context_length: int | str = "22",
+    *,
+    geiru_drop: bool = False,
+) -> dict[str, Any]:
+    """Slice a phase-0 AV context tail directly from an uncropped H3 latent.
+
+    Requires ``valid_end_frames`` to land on an H3 17k+5 grid boundary so the
+    extracted prefix starts on a phase-0 cycle boundary without a VAE decode/
+    re-encode round-trip.
+    """
+    streams = _streams_from_latent(full_latent)
+    if len(streams) < 2:
+        raise ValueError(
+            "easy h3 motion context: direct extraction requires both video and audio streams"
+        )
+    video, audio = streams[0], streams[1]
+    if video.ndim == 4:
+        video = video.unsqueeze(0)
+    if audio.ndim == 3:
+        audio = audio.unsqueeze(0)
+    if video.ndim != 5 or audio.ndim != 4 or int(audio.shape[2]) != 2:
+        raise ValueError(
+            "easy h3 motion context: invalid H3 AV latent shape for direct extraction"
+        )
+
+    end_steps = _steps_for_frames(int(valid_end_frames))
+    if end_steps is None or end_steps % 5 != 2:
+        raise ValueError(
+            f"valid_end_frames={valid_end_frames} does not land on an H3 17k+5 boundary; "
+            "direct phase-0 latent tail extraction is unsupported"
+        )
+    if end_steps > int(video.shape[2]):
+        raise ValueError(
+            f"valid_end_frames={valid_end_frames} ({end_steps} steps) exceeds "
+            f"latent length ({int(video.shape[2])} steps)"
+        )
+
+    available_valid_frames = int(valid_end_frames)
+    requested_frames = _snap_context_frames(int(context_length), available_valid_frames)
+    overlap_steps = _steps_for_frames(requested_frames)
+    if overlap_steps is None:
+        raise ValueError(
+            f"Requested context length {requested_frames} does not align to whole H3 steps"
+        )
+    start_step = end_steps - overlap_steps
+    if start_step < 0 or start_step % 5 != 0:
+        raise RuntimeError(
+            f"Direct context tail [{start_step}:{end_steps}] does not start on phase 0"
+        )
+
+    audio_end = min(int(audio.shape[-1]), round(int(valid_end_frames) * FRAME_RESCALE))
+    audio_steps = min(audio_end, round(requested_frames * FRAME_RESCALE))
+    if audio_steps < 1:
+        raise ValueError("easy h3 motion context: direct audio context window is empty")
+    audio_start = audio_end - audio_steps
+
+    video_tail = video[:1, :, start_step:end_steps].detach().to(device="cpu", copy=True).contiguous()
+    audio_tail = audio[:1, ..., audio_start:audio_end].detach().to(device="cpu", copy=True).contiguous()
+    output: dict[str, Any] = {
+        "samples": _official_nested_tensor((video_tail, audio_tail)),
+    }
+    # Preserve the final 5-frame video slice as anchor_samples when available.
+    anchor_steps = _steps_for_frames(REENCODED_ANCHOR_FRAMES)
+    if anchor_steps is not None and end_steps >= anchor_steps and (end_steps - anchor_steps) % 5 == 0:
+        output["anchor_samples"] = (
+            video[:1, :, end_steps - anchor_steps : end_steps]
+            .detach()
+            .to(device="cpu", copy=True)
+            .contiguous()
+        )
+    if geiru_drop and int(audio.shape[-1]) > audio_end:
+        output.update(capture_geiru_audio(full_latent, int(valid_end_frames)))
+    return output
+
+
 def apply_context_swap_noise(
     latent: dict[str, Any],
     context_length: int | str = "22",
@@ -674,7 +752,7 @@ def _reencoded_anchor_av_latent(
     context_frames: int,
     anchor_frames: int = REENCODED_ANCHOR_FRAMES,
 ) -> dict[str, Any]:
-    """Hard-pin a short re-encoded video anchor at the end of a soft prefix."""
+    """Hard-pin video context while preserving the target audio and its mask."""
     context_steps = _steps_for_frames(int(context_frames))
     anchor_video_steps = _steps_for_frames(int(anchor_frames))
     if context_steps is None or anchor_video_steps is None:
@@ -736,8 +814,8 @@ def _reencoded_anchor_av_latent(
         )
     )
     LOGGER.info(
-        "Re-encoded video anchor: soft context=%d frames, hard anchor=%d frames "
-        "(video steps=%d:%d); audio remains generative",
+        "Video context: prefix=%d frames, hard hold=%d frames "
+        "(video steps=%d:%d); audio and its mask are preserved",
         context_frames,
         anchor_frames,
         anchor_start,
@@ -771,8 +849,10 @@ def apply_reencoded_anchor_motion_context(
     context_latent: dict[str, Any],
     context_length: int | str = "22",
     anchor_length: int | str = str(REENCODED_ANCHOR_FRAMES),
+    *,
+    hold_full_video_prefix: bool = False,
 ) -> tuple[Any, int, dict[str, Any]]:
-    """Use long native Motion Context with a short immutable video anchor."""
+    """Use native Motion Context with a short anchor or a fully held video prefix."""
     output, trim_frames = apply_motion_context(
         conditioning=conditioning,
         vae=vae,
@@ -780,20 +860,26 @@ def apply_reencoded_anchor_motion_context(
         context_length=context_length,
         audio_context_length=0,
         context_latent=context_latent,
+        include_video_context=not hold_full_video_prefix,
     )
     video_keyframes, audio_keyframes = _native_keyframe_stats(output)
-    if video_keyframes < 1 or audio_keyframes < 1:
+    if audio_keyframes < 1 or (not hold_full_video_prefix and video_keyframes < 1):
         raise RuntimeError(
             "easy h3 anchor context requires Motion Context 0.4.0+ native "
             "video/audio keyframes and ComfyUI 0.34.0+; got "
             f"video_keyframes={video_keyframes}, audio_keyframes={audio_keyframes}"
         )
-    anchored = _reencoded_anchor_av_latent(
-        latent,
-        _video_anchor_from_context_latent(context_latent, int(anchor_length)),
-        context_frames=int(trim_frames),
-        anchor_frames=int(anchor_length),
-    )
+    if hold_full_video_prefix:
+        anchored = _reencoded_anchor_av_latent(
+            latent, context_latent, context_frames=trim_frames, anchor_frames=trim_frames,
+        )
+    else:
+        anchored = _reencoded_anchor_av_latent(
+            latent,
+            _video_anchor_from_context_latent(context_latent, int(anchor_length)),
+            context_frames=int(trim_frames),
+            anchor_frames=int(anchor_length),
+        )
     return output, trim_frames, anchored
 
 
@@ -992,6 +1078,8 @@ def apply_motion_context(
     context_latent: dict[str, Any] | None = None,
     audio_vae: Any | None = None,
     context_audio: dict[str, Any] | None = None,
+    *,
+    include_video_context: bool = True,
 ) -> tuple[Any, int]:
     """Attach previous-clip video/audio tails to MiniMax H3 conditioning."""
     target_video = _video_from_latent(latent)
@@ -1032,7 +1120,10 @@ def apply_motion_context(
         )
 
     _ensure_native_layout()
-    if source_kind == "latent":
+    if not include_video_context:
+        # A fully held video prefix already supplies these frames to the denoiser.
+        blocks, offsets, span = [], [], pinned_frames
+    elif source_kind == "latent":
         blocks, offsets, span = _video_tail_from_latent(
             context_latent,
             pinned_frames,
@@ -1098,8 +1189,7 @@ def apply_motion_context(
         keyframes.append(audio_keyframe)
     output = _replace_head_keyframes(conditioning, span, target_frames, keyframes)
     LOGGER.info(
-        "Pinned %d H3 frames as %d blocks; trim=%d, audio=%d frames/%d steps",
-        pinned_frames,
+        "H3 native context: %d video guide blocks; prefix=%d frames; audio=%d frames/%d steps",
         len(blocks),
         span,
         audio_frames,

@@ -865,3 +865,29 @@ async def prepare_face_beauty(request: web.Request) -> web.Response:
     except Exception as error:
         traceback.print_exc()
         return web.json_response({"error": str(error)}, status=500)
+
+
+@PromptServer.instance.routes.get("/easy-media/tela/status")
+async def tela_status(request: web.Request) -> web.Response:
+    from .utils.tela_sdk.control import status
+
+    try:
+        return web.json_response(await asyncio.to_thread(status), headers={"Cache-Control": "no-store"})
+    except (ValueError, OSError, RuntimeError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+
+@PromptServer.instance.routes.post("/easy-media/tela/control")
+async def tela_control(request: web.Request) -> web.Response:
+    from .utils.tela_sdk.control import control
+
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("Tela 参数无效")
+        result = await asyncio.to_thread(control, data.get("action"), data)
+        return web.json_response(result)
+    except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)

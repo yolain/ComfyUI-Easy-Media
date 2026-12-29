@@ -21,6 +21,9 @@ export const MULTITRACK_TASK_MODES = ['default', 'ref', 'edit', 'l2v', 'passthro
 export const MULTITRACK_DEFAULT_TASK_MODE: MultiTrackTaskMode = 'default'
 export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift', 'context_window'] as const
 export const MULTITRACK_DEFAULT_CONTINUITY_MODE: MultiTrackContinuityMode = 'shot'
+export const MULTITRACK_CONTEXT_OVERLAP_OPTIONS = [5, 22, 39, 56, 73, 90] as const
+export type MultiTrackContextOverlapFrames = (typeof MULTITRACK_CONTEXT_OVERLAP_OPTIONS)[number]
+export const MULTITRACK_DEFAULT_CONTEXT_OVERLAP_FRAMES: MultiTrackContextOverlapFrames = 22
 export const MULTITRACK_REF_IMAGE_SIZES = ['match', 'max'] as const
 export const MULTITRACK_DEFAULT_REF_IMAGE_SIZE: MultiTrackRefImageSize = 'match'
 export const MULTITRACK_DEFAULT_VOLUME_DB = 0
@@ -497,16 +500,47 @@ function normalizeRefImageSize(value: unknown): MultiTrackRefImageSize {
     : MULTITRACK_DEFAULT_REF_IMAGE_SIZE
 }
 
+export function normalizeContextOverlapFrames(value: unknown): MultiTrackContextOverlapFrames {
+  if (typeof value === 'number' && Number.isInteger(value)) {
+    const exact = MULTITRACK_CONTEXT_OVERLAP_OPTIONS.find((option) => option === value)
+    if (exact !== undefined) return exact
+  }
+  return MULTITRACK_DEFAULT_CONTEXT_OVERLAP_FRAMES
+}
+
+export function isContextOverlapContinuityMode(mode: MultiTrackContinuityMode | undefined): boolean {
+  return mode === 'context' || mode === 'context_drift' || mode === 'context_swap'
+}
+
+export function isJointTask(segment: MultiTrackSegment, next?: MultiTrackSegment): boolean {
+  return segment.content.task_mode !== 'passthrough' && (
+    segment.content.joint_decode === true || (
+      next?.content.joint_decode === true && next.content.task_mode !== 'passthrough'
+      && isContextOverlapContinuityMode(next.content.continuity_mode)
+    )
+  )
+}
+
+export function formatJointTaskLabel(
+  baseLabel: string | number,
+  jointDecode: boolean | undefined,
+  t: (key: string, params?: Record<string, string | number>) => string,
+): string | number {
+  return jointDecode === true ? t('multitrack.jointTaskSuffix', { n: baseLabel }) : baseLabel
+}
+
 export function getInheritedTaskSegmentContent(
   segments: MultiTrackSegment[],
   startFrame: number,
   fallbackTaskMode: MultiTrackTaskMode = MULTITRACK_DEFAULT_TASK_MODE,
-): Pick<MultiTrackSegmentContent, 'task_mode' | 'system_prompt' | 'continuity_mode' | 'ref_image_size'> {
+): Pick<MultiTrackSegmentContent, 'task_mode' | 'system_prompt' | 'continuity_mode' | 'ref_image_size' | 'context_overlap_frames' | 'joint_decode'> {
   const previousSegment = segments
     .filter((segment) => segment.start_frame < startFrame)
     .sort((left, right) => right.start_frame - left.start_frame)[0]
   const systemPrompt = previousSegment?.content.system_prompt
   const previousContinuity = previousSegment?.content.continuity_mode
+  const previousOverlap = previousSegment?.content.context_overlap_frames
+  const previousJointDecode = previousSegment?.content.joint_decode
 
   return {
     task_mode: previousSegment?.content.task_mode ?? fallbackTaskMode,
@@ -515,6 +549,8 @@ export function getInheritedTaskSegmentContent(
       : previousContinuity ?? MULTITRACK_DEFAULT_CONTINUITY_MODE,
     ref_image_size: previousSegment?.content.ref_image_size ?? MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
     ...(systemPrompt ? { system_prompt: systemPrompt } : {}),
+    ...(previousOverlap !== undefined ? { context_overlap_frames: normalizeContextOverlapFrames(previousOverlap) } : {}),
+    ...(typeof previousJointDecode === 'boolean' ? { joint_decode: previousJointDecode } : {}),
   }
 }
 
@@ -1873,6 +1909,21 @@ function normalizeTaskSegmentContent(content: MultiTrackSegment['content']): Mul
     continuity_mode: normalizeContinuityMode(content.continuity_mode),
     ref_image_size: normalizeRefImageSize(content.ref_image_size),
     images: Array.isArray(content.images) ? content.images : [],
+  }
+  // Older Tela workflows stored the overlap as context_length.
+  const overlap = content.context_overlap_frames ?? (
+    content.context_length === undefined ? undefined : Number(content.context_length)
+  )
+  delete normalized.context_length
+  if (overlap !== undefined) {
+    normalized.context_overlap_frames = normalizeContextOverlapFrames(overlap)
+  } else {
+    delete normalized.context_overlap_frames
+  }
+  if (content.joint_decode !== undefined) {
+    normalized.joint_decode = content.joint_decode === true
+  } else {
+    delete normalized.joint_decode
   }
   if (normalized.user_prompt === undefined && typeof normalized.text === 'string') {
     normalized.user_prompt = normalized.text

@@ -129,23 +129,61 @@ def existing_video_project(monkeypatch, tmp_path):
     return node_module, project_video, project_dir, manifest
 
 
-def test_get_project_videos_returns_active_generations_and_input_widget_values(existing_video_project):
-    nodes, _, project_dir, _ = existing_video_project
+@pytest.mark.parametrize("joint", [True, False])
+def test_get_project_video_uses_selected_version(existing_video_project, monkeypatch, joint):
+    from easy_media.utils.h3_conditioning_cache import save_project_conditioning
+
+    nodes, project_video, project_dir, manifest = existing_video_project
     node = nodes.EasyGetVideosFromProject
-    outputs = node.define_schema().outputs
-    assert [output.name for output in outputs] == ["VIDEO", "project_name", "segment_start_number", "segment_count"]
-    assert [output.kwargs.get("is_output_list", False) for output in outputs] == [True, False, False, False]
-    videos, *widget_values = node.execute("demo", 1, -1).values
-    assert widget_values == ["demo", 1, -1]
-    assert [Path(video.path).name for video in videos] == [
-        "video_0_2.mp4", "video_2_1.mp4",
-    ]
-    videos, *widget_values = node.execute("demo", 2, 2).values
-    assert widget_values == ["demo", 2, 2]
-    assert [Path(video.path) for video in videos] == [project_dir / "video_2_1.mp4"]
+    schema = node.define_schema()
+    assert [item.name for item in schema.inputs] == ["project_name", "segment_number"]
+    assert [item.name for item in schema.outputs] == ["VIDEO", "LATENT", "CONDITIONING", "width", "height", "frames"]
+    version = manifest["segments"]["0"]["generations"]["2"]
+    version["joint_decode"] = joint
+    for stage, value in (("render", 1), ("context", 2)):
+        for kind in ("latent", "conditioning"):
+            field = f"{stage}_{kind}"
+            version[field] = f"{field}_0_2.safetensors"
+        project_video.save_h3_latent(_h3_context_latent(value), project_dir / version[f"{stage}_latent"])
+        save_project_conditioning([[torch.tensor([value]), {"data": (1, 2)}]], project_dir / version[f"{stage}_conditioning"])
+    (project_dir / "project.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(project_video, "ffprobe_info", lambda _: dict(width=512, height=320, frame_count=39))
+    video, latent, conditioning, *dimensions = node.execute("demo", 1).values
+    assert Path(video.path) == project_dir / "video_0_2.mp4"
+    assert dimensions == [512, 320, 39]
+    assert torch.all(latent["samples"].unbind()[0] == (1 if joint else 2))
+    assert conditioning[0][0].item() == (1 if joint else 2)
+    assert conditioning[0][1]["data"] == (1, 2)
+    with pytest.raises(ValueError, match="no active"):
+        node.execute("demo", 2)
 
 
-def test_overwrite_project_video_keeps_generation_and_updates_h3_av_tail(
+@pytest.mark.parametrize("save_mode", ["new", "override"])
+def test_save_joint_version_round_trip(existing_video_project, monkeypatch, save_mode):
+    from easy_media.utils.h3_conditioning_cache import save_project_conditioning
+
+    nodes, project_video, directory, manifest = existing_video_project
+    versions = manifest["segments"]["0"]["generations"]
+    generation = versions["2"]
+    generation.update(joint_decode=True, render_latent="render_latent_0_2.safetensors",
+                      render_conditioning="render_conditioning_0_2.safetensors")
+    project_video.save_h3_latent(_h3_context_latent(1), directory / generation["render_latent"])
+    save_project_conditioning([[torch.ones(1), {}]], directory / generation["render_conditioning"])
+    (directory / "project.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(project_video, "_stage_replacement_video",
+                        lambda video, original, locked_audio, staged: staged.write_text(video))
+    monkeypatch.setattr(project_video, "ffprobe_info", lambda _: dict(width=512, height=320, frame_count=39))
+    nodes.EasySaveVideosToProject.execute("new video", "demo", 1, save_mode, _h3_context_latent(7))
+    video, latent, conditioning, *_ = nodes.EasyGetVideosFromProject.execute("demo", 1).values
+    assert Path(video.path).read_text() == "new video"
+    assert torch.all(latent["samples"].unbind()[0] == 7)
+    assert conditioning[0][0].item() == 1
+    segment = json.loads((directory / "project.json").read_text())["segments"]["0"]
+    assert segment["active_generation"] == (3 if save_mode == "new" else 2)
+    assert segment["generations"]["1"] == versions["1"]
+
+
+def test_overwrite_project_video_keeps_generation_and_full_render_latent(
     existing_video_project, monkeypatch,
 ):
     nodes, project_video, project_dir, manifest = existing_video_project
@@ -159,17 +197,16 @@ def test_overwrite_project_video_keeps_generation_and_updates_h3_av_tail(
     schema = node.define_schema()
     assert schema.is_output_node is True
     assert schema.node_id == "easy saveProjectVideos"
-    assert schema.display_name == "Save Videos to Project"
+    assert schema.display_name == "Save Video to Project"
     assert [port.name for port in schema.inputs] == [
-        "video", "latent", "project_name", "segment_start_number", "segment_count", "project_save",
+        "video", "latent", "project_name", "segment_number", "project_save",
     ]
     assert schema.inputs[1].kwargs["optional"] is True
-    assert schema.inputs[-1].kwargs["options"] == ["new", "override"]
-    assert schema.inputs[-1].kwargs["default"] == "new"
+    assert schema.inputs[-1].kwargs["options"] == ["override", "new"]
+    assert schema.inputs[-1].kwargs["default"] == "override"
     assert node.execute(
-        ["replacement"], ["demo"], [1], [1],
-        latent=[{"samples": _NestedTensor((video, audio))}],
-        project_save=["override"],
+        "replacement", "demo", 1,
+        latent={"samples": _NestedTensor((video, audio))},
     ).values == ("demo",)
 
     updated = json.loads((project_dir / "project.json").read_text())["segments"]
@@ -179,14 +216,14 @@ def test_overwrite_project_video_keeps_generation_and_updates_h3_av_tail(
     generation = updated["0"]["generations"]["2"]
     assert generation["continuity_mode"] == "context"
     assert (project_dir / generation["video"]).read_text() == "replacement"
-    context_path = project_dir / generation["context_latent"]
+    context_path = project_dir / generation["render_latent"]
     video_tail, audio_tail = project_video.load_h3_latent(context_path)["samples"].unbind()
-    assert torch.equal(video_tail, video[:, :, -7:])
-    assert torch.equal(audio_tail, audio[..., -37:])
+    assert torch.equal(video_tail, video)
+    assert torch.equal(audio_tail, audio)
 
     context_mtime = context_path.stat().st_mtime_ns
     assert node.execute(
-        ["second replacement"], ["demo"], [1], [1], project_save=["override"],
+        "second replacement", "demo", 1,
     ).values == ("demo",)
     assert (project_dir / generation["video"]).read_text() == "second replacement"
     assert context_path.stat().st_mtime_ns == context_mtime
@@ -203,18 +240,20 @@ def test_save_project_videos_refreshes_combine_after_publishing_batch(
     )
     notifications = []
 
-    def send_sync(event, payload):
+    def send_sync(event, payload, sid):
         paths = project_video.load_h3_project_video_paths(payload["project_name"], 1, -1)
-        notifications.append((event, payload, [path.read_text() for path in paths]))
+        notifications.append((event, payload, sid, [path.read_text() for path in paths]))
 
+    _set_project_workflow(nodes.EasySaveVideosToProject)
     monkeypatch.setattr(sys.modules["server"].PromptServer.instance, "send_sync", send_sync)
     nodes.EasySaveVideosToProject.execute(
-        ["first replacement", "second replacement"], ["demo"], [1], [-1], project_save=[project_save],
+        "first replacement", "demo", 1, project_save=project_save,
     )
     assert notifications == [(
         "easy_multitrack_project_refresh",
-        {"project_name": "demo", "phase": "after_save", "segment_index": 0},
-        ["first replacement", "second replacement"],
+        {"project_name": "demo", "phase": "after_save", "segment_index": 0, "workflow_id": "workflow-a"},
+        "client-a",
+        ["first replacement", "video_2_1.mp4"],
     )]
 
 
@@ -263,15 +302,16 @@ def test_overwrite_project_video_latent_reuses_saved_audio_context(
     video, _ = _h3_context_latent(9, 12)["samples"].unbind()
     _, saved_audio = _h3_context_latent(1)["samples"].unbind()
     nodes.EasySaveVideosToProject.execute(
-        ["replacement"], ["demo"], [1], [1], latent=[{"samples": video}], project_save=["override"],
+        "replacement", "demo", 1, latent={"samples": video}, project_save="override",
     )
     updated = json.loads((project_dir / "project.json").read_text())["segments"]["0"]["generations"]["2"]
     video_tail, audio_tail = project_video.load_h3_latent(
         project_dir / updated["context_latent"],
     )["samples"].unbind()
-    assert torch.equal(video_tail, video[:, :, -7:])
+    assert torch.equal(project_video.load_h3_latent(project_dir / updated["render_latent"])["samples"], video)
+    assert torch.all(video_tail == 1)
     assert torch.equal(audio_tail, saved_audio)
-    assert "context_latent_low" not in updated
+    assert updated["context_latent_low"] == generation["context_latent_low"]
 
 
 def test_overwrite_project_rejects_audio_only_and_incomplete_joint_latents(existing_video_project, monkeypatch):
@@ -312,9 +352,9 @@ def test_new_project_video_preserves_history_beyond_generation_limit(
         lambda video, original, locked_audio, staged: staged.write_text(video),
     )
 
-    latent = [_h3_context_latent(11)] if supply_latent else None
+    latent = _h3_context_latent(11) if supply_latent else None
     assert nodes.EasySaveVideosToProject.execute(
-        ["replacement"], ["demo"], [1], [1], latent=latent,
+        "replacement", "demo", 1, latent=latent, project_save="new",
     ).values == ("demo",)
 
     segment = json.loads(manifest_path.read_text())["segments"]["0"]
@@ -327,9 +367,9 @@ def test_new_project_video_preserves_history_beyond_generation_limit(
     assert (project_dir / generation["video"]).read_text() == "replacement"
     assert generation["continuity_mode"] == source["continuity_mode"]
     video_tail, _ = project_video.load_h3_latent(project_dir / generation["context_latent"])["samples"].unbind()
-    assert torch.all(video_tail == (11 if supply_latent else 2))
+    assert torch.all(video_tail == 2)
     if supply_latent:
-        assert "context_latent_low" not in generation
+        assert torch.all(project_video.load_h3_latent(project_dir / generation["render_latent"])["samples"].unbind()[0] == 11)
     else:
         assert generation["context_latent_low"] == "context_latent_low_0_11.safetensors"
         assert (project_dir / generation["context_latent_low"]).read_bytes() == original_files[
@@ -434,6 +474,7 @@ def _load_minimax_node(monkeypatch):
         DynamicCombo=_DynamicCombo,
         Hidden=types.SimpleNamespace(
             prompt="PROMPT", unique_id="UNIQUE_ID", execution_list="EXECUTION_LIST",
+            extra_pnginfo="EXTRA_PNGINFO",
         ),
         Custom=lambda **kwargs: _PortType,
         Float=_PortType,
@@ -525,7 +566,7 @@ def _load_minimax_node(monkeypatch):
     folder_paths.get_temp_directory = lambda: "/tmp"
     server = types.ModuleType("server")
     server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(send_sync=lambda _event, _payload: None)
+        instance=types.SimpleNamespace(client_id="client-a", send_sync=lambda _event, _payload, _sid: None)
     )
 
     package = types.ModuleType("easy_media")
@@ -600,6 +641,8 @@ def _load_minimax_node(monkeypatch):
     models_module.detect_turbo_lora_from_prompt = lambda prompt, node_id: None
 
     root = Path(__file__).parents[1]
+    motion_context_package.__path__ = [str(root / "modules" / "motion_context")]
+    monkeypatch.delitem(sys.modules, "easy_media.modules.motion_context.detail", raising=False)
     h3_presets_spec = importlib.util.spec_from_file_location(
         "easy_media.utils.h3_presets", root / "utils" / "h3_presets.py"
     )
@@ -677,6 +720,33 @@ def _load_minimax_node(monkeypatch):
     assert motion_context_spec is not None and motion_context_spec.loader is not None
     motion_context_module = importlib.util.module_from_spec(motion_context_spec)
     motion_context_spec.loader.exec_module(motion_context_module)
+    monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.core", motion_context_module)
+    planner_spec = importlib.util.spec_from_file_location(
+        "easy_media.modules.motion_context.planner",
+        root / "modules" / "motion_context" / "planner.py",
+    )
+    assert planner_spec is not None and planner_spec.loader is not None
+    planner_module = importlib.util.module_from_spec(planner_spec)
+    monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.planner", planner_module)
+    planner_spec.loader.exec_module(planner_module)
+    streaming_vae_spec = importlib.util.spec_from_file_location(
+        "easy_media.modules.motion_context.streaming_vae",
+        root / "modules" / "motion_context" / "streaming_vae.py",
+    )
+    assert streaming_vae_spec is not None and streaming_vae_spec.loader is not None
+    streaming_vae_module = importlib.util.module_from_spec(streaming_vae_spec)
+    monkeypatch.setitem(
+        sys.modules, "easy_media.modules.motion_context.streaming_vae", streaming_vae_module
+    )
+    streaming_vae_spec.loader.exec_module(streaming_vae_module)
+    joint_decode_spec = importlib.util.spec_from_file_location(
+        "easy_media.modules.motion_context.joint_decode",
+        root / "modules" / "motion_context" / "joint_decode.py",
+    )
+    assert joint_decode_spec is not None and joint_decode_spec.loader is not None
+    joint_decode_module = importlib.util.module_from_spec(joint_decode_spec)
+    monkeypatch.setitem(sys.modules, "easy_media.modules.motion_context.joint_decode", joint_decode_module)
+    joint_decode_spec.loader.exec_module(joint_decode_module)
     drift_control_module = types.ModuleType(
         "easy_media.modules.motion_context.drift_control_av"
     )
@@ -706,6 +776,7 @@ def _load_minimax_node(monkeypatch):
         "easy_media.modules": project_modules_package,
         "easy_media.modules.motion_context": motion_context_package,
         "easy_media.modules.motion_context.core": motion_context_module,
+        "easy_media.modules.motion_context.planner": planner_module,
         "easy_media.modules.motion_context.drift_control_av": drift_control_module,
         "easy_media.utils": utils_package,
         "easy_media.utils.multitrack": multitrack_module,
@@ -814,6 +885,190 @@ def _graph_node(output, class_type):
     return next(
         node for node in output.expand.values() if node["class_type"] == class_type
     )
+
+
+@pytest.mark.parametrize("anchor,start,joint,overlap", [
+    (True, 1, True, 22),
+    (True, 3, True, 22),
+    (True, 1, False, 22),
+    (False, 2, True, 5),
+])
+def test_joint_context_detail_wires_single_pass_locked_audio(monkeypatch, anchor, start, joint, overlap):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(
+        module._project_module, "has_h3_context_latent",
+        lambda *args, **kwargs: anchor or kwargs.get("resolution") != "render_anchor",
+    )
+    inputs = _h3_project_inputs(
+        sampling_mode=_h3_sampling_mode("single"), seed=[42], segment_start_number=[start],
+    )
+    info = inputs["tracks_info"][0]
+    cuts = [0, 175, 328, 481, 634]
+    info["tracks"][0]["segments"] = [
+        {
+            "start_frame": begin, "end_frame": end,
+            "content": {
+                "task_mode": "ref", "continuity_mode": "context" if index else "shot",
+                "joint_decode": joint and index > 0, "context_overlap_frames": overlap,
+            },
+        }
+        for index, (begin, end) in enumerate(zip(cuts, cuts[1:]))
+    ]
+    info["tracks"].append({
+        "type": "audio", "audio_locked": True,
+        "segments": [{"start_frame": 0, "end_frame": cuts[-1], "content": {"media_type": "audio"}}],
+    })
+    graph = module.EasyMultiTrackProject.execute(**inputs).expand
+    details = {node_id: node["inputs"] for node_id, node in graph.items() if node["class_type"] == "easy h3ContextDetail"}
+    expected = list(range(max(1, start - 1), 4)) if joint else []
+    assert [int(node_id.rsplit("_", 1)[-1]) for node_id in details] == expected
+    if anchor and expected:
+        assert len({tuple(detail["root_anchor"]) for detail in details.values()}) == 1
+    for (node_id, detail), index in zip(details.items(), expected):
+        assert detail["masked_hold"] is True
+        assert detail["seed"] == 42 + index
+        assert detail["tail_noise"] == 0.02
+        motion = graph[detail["latent"][0]]
+        assert motion["class_type"] == "easy MiniMaxH3MotionContextHard"
+        assert motion["inputs"]["hold_full_video_prefix"] is True
+        if anchor:
+            assert detail["frames_from_root"] == cuts[index]
+            source = graph[detail["root_anchor"][0]]
+            if start == 1:
+                assert source["class_type"] == "easy h3FirstVideoToken"
+                assert source["inputs"]["latent"][0].endswith("first_pass_sample_0")
+            else:
+                assert source["class_type"] == "easy h3ProjectContextLatentLoad"
+                assert source["inputs"]["resolution"] == "render_anchor"
+                assert source["inputs"]["segment_index"] == 0
+        else:
+            assert "root_anchor" not in detail
+        guider = next(node for key, node in graph.items() if key.endswith(f"first_pass_guider_{index}"))
+        assert guider["inputs"]["model"] == [node_id, 0]
+        assert guider["inputs"]["conditioning"] == [node_id, 1]
+        artifact = next(node for key, node in graph.items() if key.endswith(f"artifact_{index}"))
+        metadata = json.loads(artifact["inputs"]["joint_metadata"])
+        assert metadata["audio_source"] == "locked"
+        assert metadata["hold_full_video_prefix"] is True
+        assert metadata["context_detail"] == {"tail_noise": 0.02, **({"first_segment_index": 0} if anchor else {})}
+    for index in range(max(1, start - 1), 4):
+        motion = next(node for key, node in graph.items() if key.endswith(f"hard_motion_context_{index}"))
+        assert motion["inputs"].get("hold_full_video_prefix", False) is joint
+        assert motion["inputs"]["context_length"] == str(overlap)
+        audio_lock = next(node for key, node in graph.items() if key.endswith(f"audio_lock_{index}"))
+        span = graph[audio_lock["inputs"]["prepend_frames"][0]]["inputs"]
+        assert span["requested_overlap"] == overlap
+        assert span["valid_frames"] == cuts[index + 1] - cuts[index]
+        if joint:
+            artifact = next(node for key, node in graph.items() if key.endswith(f"artifact_{index}"))
+            metadata = json.loads(artifact["inputs"]["joint_metadata"])
+            assert metadata["valid_end_video_step"] == (overlap - 5) // 17 * 5 + 47
+            assert metadata["direct_latent_context_extractable"] is True
+    if joint:
+        assert all(node["class_type"] != "VAEEncode" for node in graph.values())
+
+
+def test_h3_context_detail_resume_reads_only_first_root_token(monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+
+    module = _load_minimax_node(monkeypatch)
+    project_dir = tmp_path / "easy_media" / "projects" / "demo"
+    project_dir.mkdir(parents=True)
+    path = project_dir / "render_latent_0_2.safetensors"
+    video = torch.arange(36, dtype=torch.float32).view(1, 3, 3, 2, 2)
+    save_file({"samples.0": video}, path)
+    root = {"joint_decode": True, "valid_frame_start": 0, "latent_stage": "final", "render_latent": path.name}
+    manifest = {"segments": {"0": {"active_generation": 2, "generations": {"2": root}}}}
+    manifest_path = project_dir / "project.json"
+    manifest_path.write_text(json.dumps(manifest))
+
+    loader = module.EasyH3ProjectContextLatentLoad
+    out = loader.execute("demo", 0, "render_anchor").values[0]
+    torch.testing.assert_close(out["samples"], video[:, :, :1])
+    assert loader.fingerprint_inputs("demo", 0, "render_anchor")[0] == str(path)
+
+    root["valid_frame_start"] = 22
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(FileNotFoundError, match="No active H3 render_anchor"):
+        loader.execute("demo", 0, "render_anchor")
+
+
+def test_joint_context_resume_expands_saved_tail_from_render_latent(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    project_dir = tmp_path / "easy_media" / "projects" / "demo"
+    project_dir.mkdir(parents=True)
+    render_path = project_dir / "render_latent_0_1.safetensors"
+    context_path = project_dir / "context_latent_0_1.safetensors"
+    full = _h3_context_latent(video_steps=57)
+    video, audio = full["samples"].unbind()
+    video.add_(torch.arange(57).view(1, 1, 57, 1, 1))
+    audio.add_(torch.arange(audio.shape[-1]))
+    module.save_h3_latent(full, render_path)
+    module.save_h3_latent(module.extract_direct_context_latent(full, 175, 22), context_path)
+    root = {
+        "continuity_mode": "shot", "joint_decode": True, "sampling_mode": "single",
+        "sampling_pass": "single", "latent_stage": "final", "audio_source": "locked",
+        "valid_frame_end_exclusive": 175, "valid_end_video_step": 52,
+        "direct_latent_context_extractable": True, "video_cut_aligned": True,
+        "render_latent": render_path.name, "context_latent": context_path.name,
+        "render_latent_hash": module.h3_artifact_file_sha256(render_path),
+    }
+    manifest = {"segments": {"0": {"active_generation": 1, "generations": {"1": root}}}}
+    manifest_path = project_dir / "project.json"
+    manifest_path.write_text(json.dumps(manifest))
+    inputs = _h3_project_inputs(
+        project_name=["demo"], sampling_mode=_h3_sampling_mode("single"),
+        segment_start_number=[2], segment_count=[1], project_save=["new"],
+    )
+    inputs["tracks_info"][0]["tracks"] = [
+        {"type": "task", "segments": [
+            {"start_frame": 0, "end_frame": 175, "content": {"continuity_mode": "shot", "joint_decode": True}},
+            {"start_frame": 175, "end_frame": 328, "content": {
+                "continuity_mode": "context", "joint_decode": True, "context_overlap_frames": 39,
+            }},
+        ]},
+        {"type": "audio", "audio_locked": True,
+         "segments": [{"start_frame": 0, "end_frame": 328, "content": {"media_type": "audio"}}]},
+    ]
+
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    assert _graph_node(result, "easy h3ProjectContextLatentLoad")["inputs"]["render_context_frames"] == 39
+    assert _graph_node(result, "easy MiniMaxH3MotionContextHard")["inputs"]["hold_full_video_prefix"] is True
+    assert all(node["class_type"] != "VAEEncode" for node in result.expand.values())
+    node = module.EasyH3ProjectContextLatentLoad
+    restored = node.execute("demo", 0, render_context_frames=39).values[0]
+    restored_video, restored_audio = restored["samples"].unbind()
+    torch.testing.assert_close(restored_video, video[:, :, 40:52], rtol=0, atol=0)
+    torch.testing.assert_close(restored_audio, audio[..., 227:292], rtol=0, atol=0)
+    assert node.fingerprint_inputs("demo", 0, render_context_frames=39)[0] == str(render_path)
+
+    root["video_cut_aligned"] = False
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="only saved 22 context frames"):
+        module.EasyMultiTrackProject.execute(**inputs)
+
+
+@pytest.mark.parametrize("root_end,strict", [(175, True), (174, False)])
+def test_dual_joint_decode_preserves_full_hires_prefix_at_a_native_cut(monkeypatch, root_end, strict):
+    module = _load_minimax_node(monkeypatch)
+    inputs = _h3_project_inputs(sampling_mode=_h3_sampling_mode("dual"), upscale_by=[1.0])
+    info = inputs["tracks_info"][0]
+    info["tracks"][0]["segments"] = [
+        {"start_frame": 0, "end_frame": root_end, "content": {"continuity_mode": "shot", "joint_decode": True}},
+        {"start_frame": root_end, "end_frame": root_end + 153,
+         "content": {"continuity_mode": "context", "joint_decode": True}},
+    ]
+    info["tracks"].append({
+        "type": "audio", "audio_locked": True,
+        "segments": [{"start_frame": 0, "end_frame": root_end + 153, "content": {"media_type": "audio"}}],
+    })
+    result = module.EasyMultiTrackProject.execute(**inputs)
+    first = _graph_node(result, "easy MiniMaxH3MotionContextHard")["inputs"]
+    second = _graph_node(result, "easy MiniMaxH3HiResContinuity")["inputs"]
+
+    assert first.get("hold_full_video_prefix", False) is strict
+    assert second["video_anchor_only"] is not strict
+    assert second["video_transition_steps"] == (0 if strict else 4)
 
 
 @pytest.mark.parametrize(("length", "steps", "settings", "overlap", "sequential"), [
@@ -1878,9 +2133,13 @@ def test_multitrack_h3_project_schema_exposes_pipeline_configuration(monkeypatch
     assert inputs["segment_start_number"].kwargs["default"] == 1
     assert inputs["segment_start_number"].kwargs["min"] == 1
     assert inputs["segment_count"].kwargs["default"] == -1
+    assert "context_first_segment_anchor" not in inputs
+    assert "context_tail_noise" not in inputs
     assert [output.name for output in schema.outputs] == [
         "PROJECT_NAME",
         "LOCKED_AUDIO",
+        "SEGMENT_NUMBER",
+        "SEGMENT_COUNT",
     ]
 
 
@@ -2013,8 +2272,8 @@ def test_h3_project_context_loads_saved_passthrough_shot_tail(monkeypatch):
         for node in result.expand.values()
     )
     assert any(
-        node["class_type"] == "ComfyMathExpression"
-        and node["inputs"]["expression"] == "a + 34"
+        node["class_type"] == "easy h3ContextSampleSpan"
+        and node["inputs"]["requested_overlap"] == 22
         for node in result.expand.values()
     )
     artifact = _graph_node(result, "easy h3ProjectArtifact")
@@ -2024,6 +2283,9 @@ def test_h3_project_context_loads_saved_passthrough_shot_tail(monkeypatch):
 def test_h3_project_static_prepare_exposes_media_cache_boundary(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     static_schema = module._project_module.EasyH3ProjectStaticPrepare.define_schema()
+    assert [port.name for port in static_schema.outputs[8:]] == [
+        "LOCKED_AUDIO", "SAMPLER", "SIGMAS", "SAMPLER_2ND", "SIGMAS_2ND", "CONTEXT_SIGMAS_2ND",
+    ]
 
     assert static_schema.node_id == "easy h3ProjectStaticPrepare"
     assert static_schema.enable_expand is True
@@ -2611,6 +2873,26 @@ def test_multitrack_h3_project_does_not_log_execution_events_while_expanding(
     ]
 
 
+def _set_project_workflow(node: type, workflow_id: str | None = "workflow-a") -> None:
+    assert "EXTRA_PNGINFO" in node.define_schema().hidden
+    node.hidden = types.SimpleNamespace(
+        unique_id="17", extra_pnginfo={"workflow": {"id": workflow_id}}
+    )
+
+
+@pytest.mark.parametrize("client_id, workflow_id", [(None, "workflow-a"), ("", "workflow-a"), ("client-a", None)])
+def test_project_notifications_never_broadcast_without_a_destination(
+    monkeypatch: pytest.MonkeyPatch, client_id: str | None, workflow_id: str | None
+) -> None:
+    module = _load_minimax_node(monkeypatch)
+    node = module.EasyMultiTrackProjectVideoCombine
+    _set_project_workflow(node, workflow_id)
+    server = sys.modules["server"].PromptServer.instance
+    server.client_id = client_id
+    server.send_sync = lambda *_args: pytest.fail("unscoped project event")
+    node.execute("demo", {"project_name": "demo", "auto_combine": False})
+
+
 def test_h3_segment_execution_markers_log_the_current_segment(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     messages = []
@@ -2620,13 +2902,9 @@ def test_h3_segment_execution_markers_log_the_current_segment(monkeypatch):
         "log_node_info",
         lambda node_name, message: messages.append((node_name, message)),
     )
-    server = types.ModuleType("server")
-    server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(
-            send_sync=lambda event, payload: notifications.append((event, payload))
-        )
-    )
-    monkeypatch.setitem(sys.modules, "server", server)
+    _set_project_workflow(module.EasyH3SegmentSamplingStart)
+    server = sys.modules["server"].PromptServer.instance
+    server.send_sync = lambda *args: notifications.append(args)
 
     latent = {"samples": torch.zeros(1)}
     sampling_output = module.EasyH3SegmentSamplingStart.execute(
@@ -2644,7 +2922,9 @@ def test_h3_segment_execution_markers_log_the_current_segment(monkeypatch):
                 "phase": "before",
                 "segment_index": 3,
                 "sampling_pass": "first",
+                "workflow_id": "workflow-a",
             },
+            "client-a",
         ),
     ]
     assert len(messages) == 1
@@ -2870,7 +3150,18 @@ def test_h3_project_artifact_schema(monkeypatch):
         "audio",
         "geiru_drop",
         "geiru_context_frames",
+        "render_latent",
+        "conditioning",
+        "context_length",
+        "joint_metadata",
+        "preview_decoder",
+        "vae",
+        "audio_vae",
+        "render_trim_frames",
+        "render_valid_frames",
     ]
+    assert artifact_inputs["render_latent"].kwargs["optional"] is True
+    assert artifact_inputs["joint_metadata"].kwargs["optional"] is True
     assert artifact_inputs["context_latent_low"].kwargs["optional"] is True
     assert artifact_inputs["seed"].kwargs["optional"] is True
     assert artifact_inputs["project_save"].kwargs["options"] == [
@@ -2889,33 +3180,32 @@ def test_multitrack_h3_project_render_schema_uses_project_data_widget(monkeypatc
     assert not getattr(schema, "is_output_node", False)
     assert inputs["project_name"].kwargs["force_input"] is True
     assert "project_data" in inputs
-    assert schema.hidden == ["UNIQUE_ID"]
+    assert inputs["model_loader"].kwargs["optional"] is True
+    assert inputs["model_loader"].kwargs["lazy"] is True
+    assert schema.hidden == ["UNIQUE_ID", "EXTRA_PNGINFO", "PROMPT"]
     assert [output.name for output in schema.outputs] == [
         "VIDEO",
         "FILENAME_PREFIX",
     ]
+    assert module.EasyMultiTrackProjectVideoCombine.check_lazy_status(
+        "demo",
+        {"project_name": "demo", "clips": []},
+    ) == []
 
 
 def test_multitrack_h3_project_render_returns_video_and_filename_prefix(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     compose_calls = []
     notifications = []
-    monkeypatch.setattr(
-        module._project_module,
-        "compose_h3_project_video",
-        lambda project_name, data: compose_calls.append((project_name, data))
-        or Path("/temp/demo.mp4"),
-    )
-    module.EasyMultiTrackProjectVideoCombine.hidden = types.SimpleNamespace(
-        unique_id="17"
-    )
-    server = types.ModuleType("server")
-    server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(
-            send_sync=lambda event, payload: notifications.append((event, payload))
-        )
-    )
-    monkeypatch.setitem(sys.modules, "server", server)
+    def compose(project_name, data, *, on_progress, **kwargs):
+        compose_calls.append((project_name, data))
+        on_progress("merging", 0.5)
+        return Path("/temp/demo.mp4")
+
+    monkeypatch.setattr(module._project_module, "compose_h3_project_video", compose)
+    _set_project_workflow(module.EasyMultiTrackProjectVideoCombine)
+    server = sys.modules["server"].PromptServer.instance
+    server.send_sync = lambda *args: notifications.append(args)
 
     output = module.EasyMultiTrackProjectVideoCombine.execute(
         "demo",
@@ -2925,10 +3215,18 @@ def test_multitrack_h3_project_render_returns_video_and_filename_prefix(monkeypa
     assert output.values[0].path == "/temp/demo.mp4"
     assert output.values[1] == "easy_media/projects/demo/out/demo"
     assert compose_calls == [("demo", {"project_name": "demo", "clips": []})]
-    assert notifications == [(
+    assert notifications[0] == (
         "easy-media.project.selected",
-        {"node_id": "17", "project_name": "demo"},
-    )]
+        {"node_id": "17", "project_name": "demo", "workflow_id": "workflow-a"},
+        "client-a",
+    )
+    assert notifications[1:] == [
+        ("easy-media.project.combine-progress", {
+            "node_id": "17", "project_name": "demo", "workflow_id": "workflow-a",
+            "stage": stage, "percent": percent,
+        }, "client-a")
+        for stage, percent in [("preparing", None), ("merging", 50), ("finished", None)]
+    ]
 
 
 def test_project_video_combine_blocks_both_outputs_when_auto_combine_is_disabled(monkeypatch):
@@ -3045,6 +3343,7 @@ def test_easy_h3_hard_and_hires_context_have_chinese_localization():
         "video_anchor_only",
         "masked_hold",
         "geiru_drop",
+        "hold_full_video_prefix",
     }
     assert "easy MiniMaxH3HiResContinuity" in node_defs
     assert "easy MiniMaxH3MotionContextAnchor" not in node_defs
@@ -3086,6 +3385,8 @@ def test_multitrack_h3_project_has_matching_chinese_localization():
     assert translation["outputs"] == {
         "0": {"name": "项目名称"},
         "1": {"name": "锁定音频"},
+        "2": {"name": "片段编号"},
+        "3": {"name": "片段数量"},
     }
 
 
@@ -3108,6 +3409,7 @@ def test_multitrack_h3_project_expands_single_task_sampling_pipeline(monkeypatch
 
     nodes_by_type = {node["class_type"]: node for node in result.expand.values()}
     assert result.values[0][1] == 0
+    assert result.values[2:] == (1, 1)
     assert nodes_by_type["KSamplerSelect"]["inputs"]["sampler_name"] == "er_sde"
     assert "ManualSigmas" in nodes_by_type
     conditioning = nodes_by_type["easy minimaxH3ToVideo"]["inputs"]
@@ -3613,7 +3915,7 @@ def test_multitrack_h3_selflift_supports_context_and_locked_audio(
         node_id
         for node_id, node in result.expand.items()
         if node["class_type"] == "easy minimaxH3AudioLock"
-        and node["inputs"]["prepend_frames"] == 22
+        and node["inputs"]["prepend_frames"] != 0
     )
     context_type = (
         "easy MiniMaxH3MotionContextHard"
@@ -4633,16 +4935,17 @@ def test_multitrack_h3_geiru_keeps_the_same_sample_length_and_trims(monkeypatch,
     _, shot_tail = graph_node("trim_hires_context_latent_0")
     assert "geiru_source" not in shot_tail["inputs"]
     length_id, length_node = graph_node("context_length_1")
-    assert length_node["inputs"]["expression"] == "a + 34"
+    assert length_node["class_type"] == "easy h3ContextSampleSpan"
+    assert length_node["inputs"]["requested_overlap"] == 22
     _, cache = graph_node("conditioning_cache_1")
-    assert cache["inputs"]["generation_frames"] == [length_id, 1]
+    assert cache["inputs"]["generation_frames"] == [length_id, 0]
     _, delivery = graph_node("motion_context_trim_1")
-    assert delivery["inputs"]["output_frames"] == length_node["inputs"]["values.a"]
+    assert delivery["inputs"]["output_frames"] == length_node["inputs"]["valid_frames"]
     latent_trim_id, latent_trim = graph_node("trim_hires_context_latent_1")
     assert "geiru_source" in latent_trim["inputs"]
     _, artifact = graph_node("artifact_1")
     assert artifact["inputs"]["geiru_drop"] is True
-    assert artifact["inputs"]["geiru_context_frames"] == 22
+    assert artifact["inputs"]["geiru_context_frames"] == [length_id, 1]
     assert artifact["inputs"]["context_latent"] == [latent_trim_id, 0]
 
     motion = _graph_node(output, "easy MiniMaxH3MotionContextHard")
@@ -4654,7 +4957,7 @@ def test_multitrack_h3_geiru_keeps_the_same_sample_length_and_trims(monkeypatch,
         assert low_tail["inputs"]["geiru_source"] == latent_trim["inputs"]["geiru_source"]
         hires = _graph_node(output, "easy MiniMaxH3HiResContinuity")
         assert hires["inputs"]["context_length"] == "22"
-    _, join = graph_node("geiru_join_frame_1")
+    join = output.expand[latent_trim["inputs"]["geiru_join_frame"][0]]
     _, delivery = graph_node("motion_context_trim_1")
     assert join["inputs"]["values.b"] == delivery["inputs"]["trim_frames"]
 
@@ -4664,7 +4967,7 @@ def test_multitrack_h3_geiru_keeps_the_same_sample_length_and_trims(monkeypatch,
         node for node_id, node in regular_output.expand.items()
         if node_id.endswith("context_length_1")
     )
-    assert regular_length["inputs"]["expression"] == "a + 34"
+    assert regular_length["inputs"]["requested_overlap"] == 22
     regular_motion = _graph_node(regular_output, "easy MiniMaxH3MotionContextHard")
     assert regular_motion["inputs"]["context_length"] == "22"
     assert "geiru_drop" not in regular_motion["inputs"]
@@ -4690,7 +4993,7 @@ def test_multitrack_h3_geiru_keeps_explicit_last_frame_targets(monkeypatch, task
     assert motion["inputs"]["geiru_drop"] is True
     assert motion["inputs"]["context_length"] == "22"
     length = next(node for name, node in output.expand.items() if name.endswith("context_length_1"))
-    assert length["inputs"]["expression"] == "a + 34"
+    assert length["inputs"]["requested_overlap"] == 22
 
 
 def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
@@ -4753,29 +5056,16 @@ def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
         for node_id, node in result.expand.items()
         if node["class_type"] == "easy minimaxH3AudioLock"
     ]
-    assert [node["inputs"]["prepend_frames"] for _, node in audio_locks] == [0, 22]
-    context_audio_lock_id = next(
-        node_id
-        for node_id, node in audio_locks
-        if node["inputs"]["prepend_frames"] == 22
-    )
-    assert motion["inputs"]["latent"] == [context_audio_lock_id, 0]
-    math_id, math_node = next(
+    span_id, span = next(
         (node_id, node)
         for node_id, node in result.expand.items()
-        if node["class_type"] == "ComfyMathExpression"
+        if node["class_type"] == "easy h3ContextSampleSpan"
     )
-    context_conditioning = next(
-        node
-        for node in nodes
-        if node["class_type"] == "easy minimaxH3ToVideo"
-        and node["inputs"]["length"] == [math_id, 1]
-    )
-    assert math_node["inputs"]["expression"] == "a + 34"
-    task_length_link = math_node["inputs"]["values.a"]
-    assert task_length_link == 124
-    assert "a" not in math_node["inputs"]
-    assert context_conditioning["inputs"]["length"] == [math_id, 1]
+    assert [node["inputs"]["prepend_frames"] for _, node in audio_locks] == [0, [span_id, 1]]
+    assert motion["inputs"]["latent"] == [audio_locks[1][0], 0]
+    assert span["inputs"]["requested_overlap"] == 22
+    assert span["inputs"]["valid_frames"] == 120
+    assert any(node["class_type"] == "easy minimaxH3ToVideo" and node["inputs"]["length"] == [span_id, 0] for node in nodes)
     trim = next(
         node
         for node in nodes
@@ -4818,7 +5108,7 @@ def test_multitrack_h3_context_chain_uses_previous_segment_latent(monkeypatch):
     assert artifacts[1][1]["inputs"]["previous"] == [artifacts[0][0], 0]
 
 
-def test_multitrack_h3_context_uses_embedded_five_frame_anchor(monkeypatch):
+def test_multitrack_h3_context_uses_direct_latent_anchor(monkeypatch):
     module = _load_minimax_node(monkeypatch)
     info = _h3_project_inputs()["tracks_info"][0]
     info["tracks"][0]["segments"].append(
@@ -4850,8 +5140,8 @@ def test_multitrack_h3_context_uses_embedded_five_frame_anchor(monkeypatch):
     assert set(context_trim["inputs"]) == {
         "latent",
         "context_length",
-        "anchor_images",
-        "vae",
+        "direct_extract",
+        "valid_end_frames",
     }
     first_artifact = next(
         node
@@ -4869,7 +5159,7 @@ def test_multitrack_h3_context_uses_embedded_five_frame_anchor(monkeypatch):
     )
 
 
-def test_multitrack_h3_partial_shot_run_embeds_anchor_in_context_latent(
+def test_multitrack_h3_partial_shot_run_uses_the_full_chain_alignment(
     monkeypatch,
 ):
     module = _load_minimax_node(monkeypatch)
@@ -4906,8 +5196,9 @@ def test_multitrack_h3_partial_shot_run_embeds_anchor_in_context_latent(
         if node["class_type"] == "easy h3ProjectArtifact"
     )
     assert artifact["inputs"]["context_latent"] == [context_id, 0]
-    assert "anchor_images" in context_trim["inputs"]
-    assert "vae" in context_trim["inputs"]
+    assert context_trim["inputs"]["direct_extract"] is True
+    assert context_trim["inputs"]["valid_end_frames"] == 124
+    assert json.loads(artifact["inputs"]["joint_metadata"])["context_timeline_range"] == [0, 124]
     assert "anchor_latent" not in artifact["inputs"]
 
 
@@ -5204,6 +5495,15 @@ def test_multitrack_h3_context_swap_uses_drift_control_only_in_first_pass(
         for node in result.expand.values()
         if node["class_type"] == "easy h3ProjectArtifact"
     ]
+    for artifact in artifacts:
+        for field in ("context_latent", "context_latent_low"):
+            trim = result.expand[artifact["inputs"][field][0]]
+            assert trim["inputs"]["direct_extract"] is True
+            assert "geiru_source" not in trim["inputs"]
+    assert all(
+        "first_pass_reencode_" in node_id
+        for node_id, node in result.expand.items() if node["class_type"] == "VAEEncode"
+    )
     low_context_id = first_noise["inputs"]["context_latent"][0]
     low_context = result.expand[low_context_id]
     assert low_context["class_type"] == "easy h3MotionContextLatentTrim"
@@ -5350,7 +5650,11 @@ def test_multitrack_h3_consecutive_context_uses_previous_trimmed_latent(monkeypa
         node["inputs"]["prepend_frames"]
         for node in result.expand.values()
         if node["class_type"] == "easy minimaxH3AudioLock"
-    ] == [0, 22, 22]
+    ] == [0, *[
+        [node_id, 1]
+        for node_id, node in result.expand.items()
+        if node["class_type"] == "easy h3ContextSampleSpan"
+    ]]
 
 
 def test_multitrack_h3_loop_start_loads_previous_project_context(monkeypatch):
@@ -5549,7 +5853,8 @@ def test_multitrack_h3_selflift_context_start_requires_exact_low_latent(monkeypa
             )
         )
 
-    assert checked_resolutions == [("high", True), ("low", False)]
+    # Resume checks both high-resolution availability and its aligned range.
+    assert checked_resolutions == [("high", True), ("high", True), ("low", False)]
 
 
 def test_multitrack_h3_selflift_resumes_after_saved_passthrough(
@@ -5885,6 +6190,47 @@ def test_h3_project_artifact_shot_saves_outgoing_context(monkeypatch, tmp_path):
     assert context_path.read_bytes() != old_context
 
 
+@pytest.mark.parametrize("failure", ["latent", "manifest"])
+def test_h3_project_artifact_override_rolls_back_every_published_file(monkeypatch, tmp_path, failure):
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.setattr(module.folder_paths, "get_output_directory", lambda: str(tmp_path))
+    project_dir = tmp_path / "easy_media/projects/demo"
+    project_dir.mkdir(parents=True)
+    stage = project_dir / ".stage.mp4"
+    stage.write_bytes(b"old media")
+    info = _h3_project_inputs()["tracks_info"][0]
+    previous = _h3_context_latent(1)
+    module.EasyH3ProjectArtifact.execute("demo", "new", 0, previous, info, video_path=str(stage), render_latent=previous)
+    assets = {path.name: path.read_bytes() for path in project_dir.iterdir()}
+    stage.write_bytes(b"new media")
+
+    if failure == "latent":
+        original_save = module.save_h3_latent
+
+        def fail_save(latent, destination):
+            if destination.name.startswith("render_latent_"):
+                raise OSError("disk write failed")
+            original_save(latent, destination)
+
+        monkeypatch.setattr(module, "save_h3_latent", fail_save)
+    else:
+        original_replace = Path.replace
+
+        def fail_publish(source, destination):
+            if destination == project_dir / "project.json":
+                raise OSError("disk write failed")
+            return original_replace(source, destination)
+
+        monkeypatch.setattr(Path, "replace", fail_publish)
+
+    with pytest.raises(OSError, match="disk write failed"):
+        module.EasyH3ProjectArtifact.execute(
+            "demo", "override", 0, _h3_context_latent(2), info,
+            video_path=str(stage), render_latent=_h3_context_latent(2),
+        )
+    assert {path.name: path.read_bytes() for path in project_dir.iterdir() if path != stage} == assets
+
+
 def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
     monkeypatch, tmp_path
 ):
@@ -5900,7 +6246,7 @@ def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
     staged.write_bytes(b"video")
     notifications = []
 
-    def send_sync(event, payload):
+    def send_sync(event, payload, sid):
         manifest = json.loads((project_dir / "project.json").read_text())
         active_generation = str(
             manifest["segments"]["0"]["active_generation"]
@@ -5908,13 +6254,10 @@ def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
         video_name = manifest["segments"]["0"]["generations"][
             active_generation
         ]["video"]
-        notifications.append((event, payload, (project_dir / video_name).is_file()))
+        notifications.append((event, payload, sid, (project_dir / video_name).is_file()))
 
-    server = types.ModuleType("server")
-    server.PromptServer = types.SimpleNamespace(
-        instance=types.SimpleNamespace(send_sync=send_sync)
-    )
-    monkeypatch.setitem(sys.modules, "server", server)
+    _set_project_workflow(module.EasyH3ProjectArtifact)
+    sys.modules["server"].PromptServer.instance.send_sync = send_sync
 
     module.EasyH3ProjectArtifact.execute(
         project_name="demo",
@@ -5928,7 +6271,8 @@ def test_h3_project_artifact_notifies_only_after_new_video_is_in_manifest(
     assert notifications == [
         (
             "easy_multitrack_project_refresh",
-            {"project_name": "demo", "phase": "after_save", "segment_index": 0},
+            {"project_name": "demo", "phase": "after_save", "segment_index": 0, "workflow_id": "workflow-a"},
+            "client-a",
             True,
         )
     ]
@@ -7045,7 +7389,7 @@ def test_minimax_node_has_complete_chinese_localization():
     assert "重采样" not in translation["description"]
     assert "重采样" not in translation["inputs"]["videos"]["tooltip"]
     assert "任何参考视频" in translation["inputs"]["audio_vae"]["tooltip"]
-    assert "仅缩小，不放大" in translation["inputs"]["ref_image_size"]["tooltip"]
+    assert "均仅缩小" in translation["inputs"]["ref_image_size"]["tooltip"]
     assert "输入后会自动改走参考生视频" in translation["inputs"]["videos"]["tooltip"]
     assert "输入后会自动改走参考生视频" in translation["inputs"]["audios"]["tooltip"]
 
@@ -7312,7 +7656,6 @@ def test_project_timing_keeps_native_nodes_and_inputs(monkeypatch):
     assert {node["class_type"] for node in tagged} == {
         "SamplerCustomAdvanced",
         "VAEEncode",
-        "VAEEncodeAudio",
         "VAEDecode",
         "VAEDecodeAudio",
     }
@@ -7321,10 +7664,8 @@ def test_project_timing_keeps_native_nodes_and_inputs(monkeypatch):
     assert all(label.startswith("timing-demo / ") for label in labels)
     assert any("first_pass_sample_0" in label for label in labels)
     assert any("second_pass_sample_0" in label for label in labels)
-    assert any("hires_context_1_video_encode" in label for label in labels)
-    assert any("hires_context_1_audio_encode" in label for label in labels)
-    assert any("low_context_1_video_encode" in label for label in labels)
-    assert any("low_context_1_audio_encode" in label for label in labels)
+    assert any("first_pass_reencode_1" in label for label in labels)
+    assert not any("_context_1_" in label for label in labels)
 
     monkeypatch.setattr(
         module._project_module,
@@ -7380,9 +7721,12 @@ def test_locked_media_preserves_source_span_in_both_passes(
     for index, node in enumerate(conditioning):
         length = node["inputs"]["length"]
         if index == 1 and continuity != "shot":
-            expression = graph[length[0]]["inputs"]
-            assert expression["values.a"] == expected_generated
-            assert expression["expression"] == "a + 34"
+            span = graph[length[0]]
+            assert span["class_type"] == "easy h3ContextSampleSpan"
+            assert span["inputs"]["valid_frames"] == duration
+            assert span["inputs"]["preserve_source_timing"] is True
+            assert span["inputs"]["requested_overlap"] == 22
+            assert length[1] == 0
         else:
             assert length == expected_generated
         if track_type == "video":
@@ -7394,7 +7738,8 @@ def test_locked_media_preserves_source_span_in_both_passes(
         if n["class_type"] == "easy h3ContextMediaTrim"
         and not n["inputs"].get("phase_align_video_encode")
     ]
-    assert len(trims) == (4 if sampling == "dual" else 2)
+    direct_count = (2 if continuity == "shot" else 1) if track_type == "audio" and duration == 124 else 0
+    assert len(trims) == (4 - direct_count if sampling == "dual" else 2)
     assert all(n["inputs"]["output_frames"] == duration for n in trims)
     assert all(
         n["inputs"].get("fit_video_duration", False) is (track_type == "video")
@@ -7411,7 +7756,7 @@ def test_locked_media_preserves_source_span_in_both_passes(
     # Every delivered segment, including the initial shot, supplies fresh context.
     encodes = [n for n in graph.values() if n["class_type"] == "VAEEncode"
                and "hires_context" in n["inputs"]["pixels"][0]]
-    assert len(encodes) == 2
+    assert len(encodes) == 2 - direct_count
 
 
 def test_audio_locked_context_mv_delivers_exact_timeline_spans(monkeypatch):
@@ -7669,3 +8014,1133 @@ def test_minimax_prompt_override_node_has_complete_chinese_localization():
     assert translation["inputs"]["video_track_lock"]["name"] == "视频轨锁定"
     assert translation["inputs"]["audio_track_lock"]["name"] == "音频轨锁定"
     assert translation["outputs"] == {"0": {"name": "提示词覆盖"}}
+
+
+@pytest.mark.parametrize("valid_end, reuse", [(39, True), (38, False)])
+def test_joint_artifact_reuses_only_aligned_render_context(monkeypatch, tmp_path, valid_end, reuse):
+    module = _load_minimax_node(monkeypatch)
+    project_dir = tmp_path / "easy_media" / "projects" / "demo"
+    project_dir.mkdir(parents=True)
+    staged = project_dir / ".staging_video_0.mp4"
+    staged.write_bytes(b"video")
+    full = _h3_context_latent(video_steps=17)
+    tail = module.extract_direct_context_latent(full, 39, 22)
+    module.EasyH3ProjectArtifact.execute(
+        project_name="demo", project_save="new", segment_index=0, context_latent=tail,
+        video_path=f"output/{staged.relative_to(tmp_path)}", render_latent=full,
+        conditioning=[[torch.ones(1), {"test": True}]],
+        tracks_info=_h3_project_inputs()["tracks_info"][0], render_valid_frames=valid_end,
+        joint_metadata=json.dumps({"sampling_mode": "single", "direct_latent_context_extractable": True}),
+    )
+    segment = json.loads((project_dir / "project.json").read_text())["segments"]["0"]
+    generation = segment["generations"][str(segment["active_generation"])]
+    assert (project_dir / generation["render_conditioning"]).is_file()
+    assert ("context_latent" not in generation) == reuse
+    assert bool(list(project_dir.glob("context_latent_*.safetensors"))) != reuse
+    restored = module.EasyH3ProjectContextLatentLoad.execute("demo", 0).values[0]
+    for actual, expected in zip(restored["samples"].unbind(), tail["samples"].unbind()):
+        torch.testing.assert_close(actual, expected)
+
+
+def _tela_inputs():
+    inputs = _h3_project_inputs(project_name=["tela"], sampling_plan=["light"], project_save=["new"])
+    info = inputs["tracks_info"][0]
+    info["width"] = 1376
+    segment = info["tracks"][0]["segments"][0]
+    segment["end_frame"] = 240
+    segment["content"].update(task_mode="ref", images=[{"media_index": 0}])
+    inputs["model_loader"] = [{"engine": dict(kind="tela", version=1, profile="local",
+                                              model_id="h3", two_stage_policy="strict",
+                                              warnings=[], loras=[])}]
+    return inputs
+
+
+def _add_tela_lock(inputs, start, end):
+    track = dict(type="audio", audio_locked=True, segments=[
+        dict(start_frame=start, end_frame=end, content={"media_type": "audio"}),
+    ])
+    inputs["tracks_info"][0]["tracks"].append(track)
+    return track
+
+
+@pytest.mark.parametrize("mode", ["single", "dual", "selflift"])
+def test_tela_audio_lock_uses_only_the_active_shot(monkeypatch, mode):
+    import base64
+    import soundfile as sf
+
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _with_context_windows(_tela_inputs(), [124, 125], ["shot", "shot"])
+    inputs.update(segment_count=[-1], sampling_mode=[mode], upscale_model=["up.safetensors"])
+    loader = inputs["model_loader"][0]
+    loader["engine"]["two_stage_policy"] = "tela_shared"
+    _add_tela_lock(inputs, 124, 249)
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    graph = result.expand
+    tasks = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert "locked_audio" not in tasks[0]
+    segment = graph[tasks[1]["locked_audio"][0]]["inputs"]
+    assert tasks[1]["locked_audio"][1] == 8 and result.values[1] == [segment["project_static"][0], 8]
+    assert (segment["task_start_frame"], segment["task_duration_frames"]) == (124, 125)
+    assert [n["inputs"]["timeline_frames"] for n in graph.values()
+            if n["class_type"] == "easy telaArtifact"] == [0, 125]
+
+    waveform = torch.full((1, 1, 249000), -0.5)
+    waveform[..., 124000:] = 0.25
+    audio = import_module("easy_media.utils.multitrack")._trim_track_audio(
+        dict(waveform=waveform, sample_rate=24000), segment["task_start_frame"],
+        segment["task_duration_frames"], segment["fps"])
+    args = ([loader], [dict(tasks[1]["plan"], turbo=True)], ["shot"], [124], [torch.zeros(1, 8, 8, 3)])
+    execute = project.EasyTelaTask.execute
+    task, refs = execute(*args, audios=[None], locked_audio=[audio]).values
+    payload, _ = sdk.build_request(loader["engine"], task, refs)
+    assert payload["audio"] == "forced" and payload["frames"] == 141 and len(payload["audios"]) == 1
+    samples, rate = sf.read(BytesIO(base64.b64decode(payload["audios"][0]["data"].split(",")[1])))
+    assert rate == 24000 and len(samples) == 125000 and (samples == 0.25).all()
+    with pytest.raises(ValueError, match="未读取到锁定音频"):
+        execute(*args, locked_audio=[None])
+    with pytest.raises(ValueError, match="独立参考音频"):
+        execute(*args, audios=[audio], locked_audio=[audio])
+    for sounds in [(), (b"one", b"two")]:
+        with pytest.raises(ValueError, match="一条独立音轨"):
+            sdk.build_request(loader["engine"], task, (sdk.References(audios=sounds),))
+
+
+@pytest.mark.parametrize("start,expected", [(0, "forced"), (124, "forced:5167ms-10333ms")])
+def test_tela_window_audio_lock_shares_one_wav(monkeypatch, start, expected):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _with_context_windows(_tela_inputs(), [124, 124], ["shot", "context_window"])
+    _add_tela_lock(inputs, start, 248)
+    loader = inputs["model_loader"][0]
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    first, second = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    prep = graph[first["locked_audio"][0]]["inputs"]
+    assert prep["task_duration_frames"] == 248 and prep["window_audio_ranges"] == [(start, 248, "audio")]
+    assert "locked_audio" not in second
+    audio = dict(waveform=torch.full((1, 1, 248000), 0.25), sample_rate=24000)
+    image = torch.zeros(1, 8, 8, 3)
+    execute = project.EasyTelaTask.execute
+    task, refs = execute([loader], [dict(first["plan"], turbo=True)], ["one"], [124],
+                         [image], locked_audio=[audio]).values
+    task, refs = execute([loader], [dict(second["plan"], turbo=True)], ["two"], [124],
+                         [image + 1], prior_task=[task], prior_refs=[refs]).values
+    payload, _ = sdk.build_request(loader["engine"], task, refs)
+    assert payload["audio"] == expected and len(payload["audios"]) == 1
+    assert "window" not in payload["audios"][0] and payload["frames"] == 260
+    assert payload["prompt"] == "one || two"
+    for invalid in ["forced:5ms-1ms", "forced:0ms-20000ms", "track.wav"]:
+        with pytest.raises(ValueError, match="音频"):
+            sdk.build_request(loader["engine"], dict(task, audio=invalid), refs)
+
+
+def test_tela_video_lock_uses_soundtrack_when_available(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _tela_inputs()
+    video = _add_tela_lock(inputs, 0, 240)
+    video["type"] = video["segments"][0]["content"]["media_type"] = "video"
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    node = _graph_node(result, "easy telaTask")["inputs"]
+    loader = inputs["model_loader"][0]
+    args = ([loader], [dict(node["plan"], turbo=True)], ["shot"], [243], [torch.zeros(1, 8, 8, 3)])
+    audio = dict(waveform=torch.full((1, 1, 240000), 0.25), sample_rate=24000)
+    for source, mode in [(audio, "forced"), (None, "generate")]:
+        task, refs = project.EasyTelaTask.execute(*args, locked_audio=[source]).values
+        payload, _ = sdk.build_request(loader["engine"], task, refs)
+        assert payload["audio"] == mode
+        assert len(payload.get("audios", [])) == (1 if source else 0)
+
+
+def test_tela_audio_lock_guards(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _with_context_windows(_tela_inputs(), [124] * 3, ["shot", "context_window", "context_window"])
+    track = _add_tela_lock(inputs, 0, 124)
+    track["muted"] = True
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    assert result.values[1] is None
+    assert "locked_audio" not in _graph_node(result, "easy telaTask")["inputs"]
+    track["muted"] = False
+    with pytest.raises(ValueError, match="Single"):
+        project.EasyMultiTrackProject.execute(**inputs, sampling_mode=["dual"])
+    track["segments"].append(dict(start_frame=248, end_frame=372, content={"media_type": "audio"}))
+    with pytest.raises(ValueError, match="连续音频"):
+        project.EasyMultiTrackProject.execute(**inputs)
+    track["type"] = track["segments"][0]["content"]["media_type"] = "video"
+    result = project.EasyMultiTrackProject.execute(**inputs)
+    first = _graph_node(result, "easy telaTask")["inputs"]
+    assert first["plan"]["audio"] == "forced:0ms-5167ms"
+    assert result.expand[first["locked_audio"][0]]["inputs"]["window_audio_ranges"] == [(0, 124, "video")]
+
+
+@pytest.mark.parametrize("continuity", ["shot", "context_window"])
+def test_tela_locked_video_soundtrack_and_audio_priority(monkeypatch, continuity):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _with_context_windows(_tela_inputs(), [125, 125], ["shot", continuity])
+    inputs["segment_count"] = [-1]
+    video = _add_tela_lock(inputs, 0, 250)
+    video["type"] = video["segments"][0]["content"]["media_type"] = "video"
+    _add_tela_lock(inputs, 125, 250)
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    first, second = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert first["plan"]["audio"] == second["plan"]["audio"] == "forced"
+    assert first["videos"][1] == 6
+    ranges = graph[first["locked_audio"][0]]["inputs"]["window_audio_ranges"]
+    if continuity == "shot":
+        assert ranges == [(0, 125, "video")]
+        assert graph[second["locked_audio"][0]]["inputs"]["task_start_frame"] == 125
+    else:
+        assert ranges == [(0, 125, "video"), (125, 250, "audio")]
+        assert "locked_audio" not in second
+
+    video["muted"] = True
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    first = next(n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    if continuity == "shot":
+        assert "locked_audio" not in first and first["plan"]["total_frames"] == 141
+    else:
+        assert first["plan"]["audio"] == "forced:5208ms-10417ms"
+
+
+@pytest.mark.parametrize("mode,source,target", [
+    ("single", [1376, 768], [1376, 768]),
+    ("dual", [1376, 768], [1920, 1088]),
+    ("selflift", [832, 448], [1376, 768]),
+])
+def test_tela_expansion(monkeypatch, tmp_path, mode, source, target):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _tela_inputs()
+    loader = inputs["model_loader"][0]
+    loader["engine"]["two_stage_policy"] = "tela_shared"
+    prompt = {
+        "11": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["26", 0]}},
+        "26": {"class_type": "fast telaConfig", "inputs": {"enabled": True, "two_stage_policy": "共用主分支"}},
+        "10": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["11", 0]}},
+    }
+    monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(
+        unique_id=["24"], prompt=[prompt]), raising=False)
+    monkeypatch.setattr(project, "detect_turbo_lora_from_prompt", lambda *_: types.SimpleNamespace(is_turbo=True))
+    inputs.update(model_loader=[["10", 0]], model_loader_2nd=[["21", 0]], sampling_mode=[mode],
+                  upscale_by=[1.4], upscale_model=["up.safetensors"], seed=[2**62 + 1])
+    output = project.EasyMultiTrackProject.execute(**inputs)
+    assert output.values[2:] == (1, 1)
+    graph = output.expand
+    nodes = {node["class_type"]: (key, node["inputs"]) for key, node in graph.items()}
+    assert len(graph) == 7
+    assert nodes["easy telaRelease"][1]["project_name"] == [nodes["easy telaArtifact"][0], 0]
+    assert nodes["easy telaRender"][1]["refs"] == [nodes["easy telaTask"][0], 1]
+    assert nodes["easy telaTask"][1]["images"] == [nodes["easy multiTrackTaskOutput"][0], 4]
+    assert nodes["easy telaTask"][1]["audios"] == [nodes["easy multiTrackTaskOutput"][0], 5]
+    assert nodes["easy telaTask"][1]["videos"] == [nodes["easy multiTrackTaskOutput"][0], 6]
+    assert "second" not in nodes["easy telaTask"][1]
+    plan = nodes["easy telaTask"][1]["plan"]
+    task = project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [torch.zeros(1, 16, 16, 3)]).values[0]
+    assert task["input_size"] == source and task["output_size"] == target
+    assert task["seed"] == 2**62 + 1 and task["project_node_id"] == "24"
+    assert len(task["sigmas"]) == 7
+    if mode == "dual":
+        assert task["upscale"]["denoise"] == 0.6316
+        loader["engine"]["two_stage_policy"] = plan["policy"] = "strict"
+        other = {"engine": dict(loader["engine"], loras=[{}], attention={})}
+        with pytest.raises(ValueError, match="无法严格匹配 attention"):
+            project.EasyTelaTask.execute([loader], [plan], ["example"], [243], [torch.zeros(1, 16, 16, 3)], [other])
+    elif mode == "selflift":
+        assert task["upscale"]["steps"] == [4, 2] and task["sampler"] == "euler"
+    else:
+        assert task["upscale"] is None
+    assert not list(tmp_path.rglob("project.json"))
+
+
+@pytest.mark.parametrize("mode", ["context", "context_drift", "context_window"])
+def test_tela_context_fails_before_writes(monkeypatch, tmp_path, mode):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _tela_inputs()
+    inputs["tracks_info"][0]["tracks"][0]["segments"][0]["content"]["continuity_mode"] = mode
+    with pytest.raises(ValueError, match="窗口"):
+        project.EasyMultiTrackProject.execute(**inputs)
+    assert not list(tmp_path.rglob("project.json"))
+
+
+def test_tela_artifact_preserves_active_version_on_failure(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    video = types.ModuleType("easy_media.utils.video")
+    monkeypatch.setitem(sys.modules, "easy_media.utils.video", video)
+    video.ffprobe_info = lambda _: dict(has_audio=True, has_video=True, width=1376, height=768,
+                                        frame_count=243, fps=24)
+    inputs = _tela_inputs()
+    staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(b"video")
+    task = dict(output_size=[1376, 768], segment_index=0, sampling_mode="single", frames=243, seed=33)
+    result = dict(version=1, job_id="test-job", staged_path=str(staged.relative_to(tmp_path)))
+    save = module.EasyTelaArtifact.execute
+    args = ("tela", inputs["tracks_info"][0], task, result)
+    save(*args)
+    manifest = tmp_path / "easy_media/projects/tela/project.json"
+    before = manifest.read_bytes()
+    generation = json.loads(before)["segments"]["0"]["generations"]["1"]
+    assert "context_latent" not in generation and generation["video"] == "video_0_1.mp4"
+    # Reuse the same project at a different resolution, including graph expansion.
+    info = inputs["tracks_info"][0]
+    info.update(width=832, height=448)
+    module._project_module.EasyMultiTrackProject.execute(**inputs)
+    task["output_size"] = [832, 448]
+    video.ffprobe_info = lambda _: dict(has_audio=True, has_video=True, width=832, height=448,
+                                        frame_count=243, fps=24)
+    staged.write_bytes(b"resized")
+    save(*args)
+    before = manifest.read_bytes()
+    saved = json.loads(before)
+    assert (saved["width"], saved["height"]) == (832, 448)
+    assert saved["segments"]["0"]["active_generation"] == 2
+    assert saved["segments"]["0"]["generations"]["1"] == generation
+    assert (manifest.parent / "video_0_1.mp4").read_bytes() == b"video"
+    staged.write_bytes(b"broken")
+    video.ffprobe_info = lambda _: {}
+    with pytest.raises(RuntimeError, match="test-job"):
+        save(*args)
+    assert not staged.exists() and manifest.read_bytes() == before
+
+
+@pytest.mark.parametrize("frames,timeline", [(24, 0), (141, 125)])
+def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Requires FFmpeg and ffprobe")
+    module = _load_minimax_node(monkeypatch)
+    monkeypatch.delitem(sys.modules, "easy_media.utils.video", raising=False)
+    video = import_module("easy_media.utils.video")
+    info = dict(_tela_inputs()["tracks_info"][0], width=128, height=96)
+    if timeline:
+        _add_tela_lock({"tracks_info": [info]}, 0, timeline)
+    staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
+    staged.parent.mkdir(parents=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=128x96:rate=24",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", str(frames / 24), "-c:v", "mpeg4",
+                    "-c:a", "aac", str(staged)], check=True)
+    task = dict(output_size=[128, 96], segment_index=0, sampling_mode="single", frames=frames, seed=33)
+    result = dict(version=1, job_id="test-job", staged_path=str(staged.relative_to(tmp_path)))
+    module.EasyTelaArtifact.execute("roundtrip", info, task, result, timeline_frames=timeline)
+    composed = module._project_module.compose_h3_project_video("roundtrip")
+    try:
+        probe = video.ffprobe_info(str(composed))
+        assert probe["has_audio"] and probe["frame_count"] == (timeline or frames)
+    finally:
+        composed.unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(("enabled", "policy", "expected"), [
+    (False, "共用主分支", None),
+    (True, "严格匹配", "strict"),
+    (True, "共用主分支", "tela_shared"),
+])
+def test_tela_fastuse_prompt_fields(monkeypatch, enabled, policy, expected):
+    project = _load_minimax_node(monkeypatch)._project_module
+    graph = {
+        "1": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["2", 0]}},
+        "2": {"class_type": "fast telaConfig", "inputs": {"启用Tela": enabled, "两阶段策略": policy}},
+    }
+    assert project.tela_policy(["1", 0], graph) == expected
+
+
+def test_tela_split_and_loader_guards(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _tela_inputs()
+    loader = inputs["model_loader"][0]
+    graph = {"1": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["2", 0]}},
+             "2": {"class_type": "fast telaConfig", "inputs": {"enabled": False}}}
+    assert project.tela_policy(["1", 0], graph) is None
+    graph["2"]["inputs"]["enabled"] = True
+    assert project.tela_policy(["1", 0], graph) == "strict"
+    with pytest.raises(ValueError, match="v1"):
+        project.tela_policy({"engine": {"kind": "tela", "version": 2}}, {})
+    with pytest.raises(ValueError, match="一个镜头"):
+        project.EasyTelaTask.execute([loader], [{}], ["one", "two"], [243], [])
+
+    helper = sys.modules["easy_media.utils.h3_tela"]
+    monkeypatch.setattr(helper, "select_h3_preset", lambda *_: dict(
+        sampler="euler", sigmas="1,0.8,0.6,0.4,0", split_step=1))
+    plan = dict(node="24", index=0, preset="light", turbo=True, mode="dual", policy="strict",
+                seed=7, upscaler="up.safetensors", size=[128, 96], target=[256, 192])
+    task = helper.tela_task(plan, loader, loader, "test", 243)
+    assert task["upscale"] == {"mode": "split", "steps": [1, 3], "model": "up.safetensors"}
+
+
+def test_tela_window_and_following_shot(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _with_context_windows(_tela_inputs(), [124, 124, 124], ["shot", "context_window", "shot"])
+    inputs.update(segment_count=[-1], project_save=["override"])
+    loader = inputs["model_loader"][0]
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    assert not any(n["class_type"].startswith("fast ") for n in graph.values())
+    tasks = [node["inputs"] for node in graph.values() if node["class_type"] == "easy telaTask"]
+    releases = [key for key, node in graph.items() if node["class_type"] == "easy telaRelease"]
+    assert len(tasks) == 3 and len(releases) == 2
+    assert "prior_task" in tasks[1] and "prior_task" not in tasks[2]
+    assert graph[tasks[2]["text"][0]]["inputs"]["task_index"] == 2
+    assert any(n["inputs"].get("previous") == [releases[0], 0] for n in graph.values())
+    assert [t["plan"]["index"] for t in tasks] == [0, 0, 1]
+    assert "window" not in tasks[2]["plan"]
+
+    plan = dict(tasks[0]["plan"], turbo=True)
+    image = torch.zeros((1, 16, 16, 3))
+    execute = project.EasyTelaTask.execute
+    first, first_refs = execute([loader], [plan], ["one"], [124], [image]).values
+    task, _ = execute([loader], [plan], ["two"], [124], [image],
+                      prior_task=[first], prior_refs=[first_refs]).values
+    sdk = import_module("easy_media.utils.tela_sdk")
+    payload, warnings = sdk.build_request(loader["engine"], task, b"png")
+    assert payload["frames"] == 260 and payload["prompt"] == "one || two"
+    assert {"window-frames=124", "window-overlap=39", "window-blend=pin:5"} <= set(payload["options"])
+    assert any("pin" in warning for warning in warnings)
+    task["sampler"] = "euler"
+    assert "window-blend=warmup:4:5" in sdk.build_request(loader["engine"], task, b"png")[0]["options"]
+    second, scoped = execute([loader], [plan], ["two"], [124], [image + 1],
+                             prior_task=[first], prior_refs=[first_refs]).values
+    payload, _ = sdk.build_request(loader["engine"], second, scoped)
+    assert [item["window"] for item in payload["refs"]] == ["0", "1"]
+
+    inputs.update(segment_start_number=[2], segment_count=[1])
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    assert [n["inputs"]["task_index"] for n in graph.values()
+            if n["class_type"] == "easy multiTrackTaskOutput"] == [2]
+
+
+def test_tela_override_restores_previous_video(monkeypatch, tmp_path):
+    module = _load_minimax_node(monkeypatch)
+    video = types.ModuleType("easy_media.utils.video")
+    monkeypatch.setitem(sys.modules, "easy_media.utils.video", video)
+    video.ffprobe_info = lambda _: dict(has_audio=True, has_video=True, width=1376, height=768,
+                                        frame_count=243, fps=24)
+    staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
+    staged.parent.mkdir(parents=True)
+    task = dict(output_size=[1376, 768], segment_index=0, sampling_mode="single", frames=243, seed=33)
+    result = dict(version=1, job_id="test-job", staged_path=str(staged.relative_to(tmp_path)))
+    save = module.EasyTelaArtifact.execute
+    args = ("tela", _tela_inputs()["tracks_info"][0], task, result)
+    staged.write_bytes(b"first")
+    save(*args)
+    target = tmp_path / "easy_media/projects/tela/video_0_1.mp4"
+    staged.write_bytes(b"second")
+    save(*args, project_save="override")
+    assert target.read_bytes() == b"second"
+
+    def fail_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(module, "_register_h3_generation", fail_write)
+    staged.write_bytes(b"third")
+    with pytest.raises(RuntimeError, match="disk full"):
+        save(*args, project_save="override")
+    assert target.read_bytes() == b"second" and not staged.exists()
+
+
+@pytest.mark.parametrize("status,error,expected", [
+    ("failed", {"param": "window-frames", "code": "render_failed",
+                "message": "bad window\nsecret-token data:audio/wav;base64,QUJD"}, "window-frames | render_failed | bad window"),
+    ("failed", "invalid window size", "invalid window size"),
+    ("cancelled", None, "服务端未返回错误详情"),
+])
+def test_tela_poll_reports_safe_job_error(monkeypatch, status, error, expected):
+    _load_minimax_node(monkeypatch)
+    sdk = import_module("easy_media.utils.tela_sdk")
+    client = sdk.Client({"endpoint": "http://127.0.0.1:8765", "request_timeout_s": 10})
+    client.key = "secret-token"
+    monkeypatch.setattr(client, "get", lambda *_: {
+        "id": "vid_test", "status": status, "error": error, "prompt": "private prompt",
+    })
+    with pytest.raises(sdk.TelaError) as exc:
+        client.wait("vid_test", math.inf, lambda: None, lambda _: None)
+    message = str(exc.value)
+    assert status in message and expected in message
+    assert all(part not in message for part in (client.key, "QUJD", "private prompt", "\n"))
+
+
+def test_tela_upscaler_registration_merges_latest_profile(monkeypatch, tmp_path):
+    _load_minimax_node(monkeypatch)
+    profiles = import_module("easy_media.utils.tela_sdk.profiles")
+    path = tmp_path / "profiles.json"
+    monkeypatch.setenv("TELA_PROFILES_FILE", str(path))
+    local = dict(id="local", endpoint="http://localhost:8080")
+    config = dict(profiles=[local, dict(id="other", endpoint="http://localhost:8081")])
+    path.write_text(json.dumps(config))
+    active = profiles.profile("local")
+    local["latent_upscalers"] = ["existing.safetensors"]
+    path.write_text(json.dumps(config))
+    for _ in range(2):
+        profiles.register_upscaler(active, "up.safetensors")
+    local["latent_upscalers"].append("up.safetensors")
+    assert json.loads(path.read_text()) == config
+
+
+@pytest.mark.parametrize("audio_mode, dual, version, client_id", [
+    ("generate", False, "0.5.23", "client-a"),
+    ("forced", False, "0.5.26", None),
+    ("generate", True, "0.5.26", "client-a"),
+])
+def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, version, client_id):
+    import base64
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    project = _load_minimax_node(monkeypatch)._project_module
+    monkeypatch.setattr(project.folder_paths, "models_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(sys.modules["comfy.model_management"], "throw_exception_if_processing_interrupted",
+                        lambda: None, raising=False)
+    events = []
+    transport = sys.modules["server"].PromptServer.instance
+    transport.client_id = client_id
+    transport.last_node_id = "24.0.telaRender"
+    transport.send_sync = lambda *args: events.append(args)
+    monkeypatch.setitem(sys.modules, "comfy_execution.utils", types.SimpleNamespace(
+        get_executing_context=lambda: types.SimpleNamespace(prompt_id="prompt-1")
+    ))
+    # First PNG advances to seq 2 before the GET. Later frames race completion
+    # or are corrupt, and must not prevent the last good update or MP4 download.
+    polls = iter([("queued", 0, None), ("in_progress", 20, None), ("in_progress", 37, 1),
+                  ("in_progress", 41, 2), ("in_progress", 52, 3), ("in_progress", 52, 3),
+                  ("in_progress", 82, 4),
+                  ("in_progress", 95, 5), ("completed", 100, None)])
+    previews = iter([2, None, 3, 4, 5])
+    png = BytesIO()
+    Image.new("RGB", (32, 16), "red").save(png, "PNG")
+    client_module = import_module("easy_media.utils.tela_sdk.client")
+    monkeypatch.setattr(client_module, "time", types.SimpleNamespace(
+        monotonic=client_module.time.monotonic, sleep=lambda _: None,
+    ))
+    calls = []
+    payloads = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, value, status=200, seq=None):
+            calls.append((self.command, self.path))
+            binary = isinstance(value, bytes)
+            data = value if binary else json.dumps(value).encode()
+            self.send_response(status)
+            if seq:
+                self.send_header("Content-Type", "image/png")
+                self.send_header("X-Tela-Preview-Seq", str(seq))
+                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else str(seq))
+                self.send_header("X-Tela-Preview-Steps", "8")
+            else:
+                self.send_header("Content-Type", "video/mp4" if binary else "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path == "/v1/videos/vid_test":
+                status, progress, seq = next(polls)
+                self.reply({"id": "vid_test", "status": status, "progress": progress,
+                            "preview_available": seq is not None, "preview_seq": seq})
+                return
+            if self.path == "/v1/videos/vid_test/preview":
+                seq = next(previews)
+                if seq is None:
+                    self.reply({}, 404)
+                else:
+                    self.reply(b"invalid" if seq == 4 else png.getvalue(), seq=seq)
+                return
+            self.reply({
+                "/readyz": {"ready": True},
+                "/health": {"ready": True, "version": version},
+                "/v1/models": {"data": [{"id": "h3"}]},
+                "/v1/videos/vid_test/content": b"local fixture",
+            }[self.path])
+
+        def do_POST(self):
+            payloads.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if "invalid=1" in payloads[-1]["options"]:
+                self.reply({"error": {"param": "options", "code": "invalid_value",
+                                      "message": "option 'invalid' is not allowed over HTTP secret-token"}}, 400)
+                return
+            self.reply({"id": "vid_test"})
+
+        def do_DELETE(self):
+            self.reply({})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        profile = dict(id="local", mode="external", endpoint=f"http://127.0.0.1:{server.server_port}")
+        config = tmp_path / "profiles.json"
+        config.write_text(json.dumps({"profiles": [profile]}))
+        monkeypatch.setenv("TELA_PROFILES_FILE", str(config))
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            loader = _tela_inputs()["model_loader"][0]
+            plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
+                        seed=99717929091005, size=[128, 96], target=[128, 96])
+            if dual:
+                loader["engine"]["spectral"] = "on"
+                plan.update(mode="dual", upscaler="up.safetensors", target=[256, 192])
+            locked = None
+            if audio_mode == "forced":
+                plan["audio"] = "forced"
+                locked = [dict(waveform=torch.full((1, 1, 124000), 0.25), sample_rate=24000)]
+            task, refs = project.EasyTelaTask.execute(
+                [loader], [plan], ["shot"], [124], [torch.zeros(2, 32, 32, 3)], locked_audio=locked,
+            ).values
+            result, = project.EasyTelaRender.execute(loader, task, refs).values
+            if dual:
+                assert "latent-upscaler=up.safetensors:denoise=0.6316:size=256x192" in payloads[0]["options"]
+                assert "sampler=euler" in payloads[0]["options"]
+                assert not any(o.startswith("spectral=") for o in payloads[0]["options"])
+                profile["latent_upscalers"] = ["up.safetensors"]
+            assert json.loads(config.read_text()) == {"profiles": [profile]}
+            bar = _ProgressBar.instances[-1]
+            assert bar.total == 100
+            assert [value for value, _ in bar.updates] == [0, 20, 37, 41, 52, 82, 95, 100]
+            if version == "0.5.26" and client_id:
+                assert payloads[0]["preview"] is True
+                assert calls.count(("GET", "/v1/videos/vid_test/preview")) == 5
+                assert [event[1]["step"] for event in events] == [3, 4, 8]
+                for name, data, sid in events:
+                    assert name == "easy_media.sampling_preview" and sid == client_id
+                    assert data["node_id"] == data["display_node_id"] == "24"
+                    assert data["prompt_id"] == "prompt-1" and data["segment_index"] == 0
+                    assert data["total"] == 8 and data["sampling_pass"] == "tela"
+                    assert data["frame_count"] == 1 and data["fps"] is None
+                    assert Image.open(BytesIO(base64.b64decode(data["image"]))).size == (32, 16)
+            else:
+                assert "preview" not in payloads[0]
+                assert not events and not any(path.endswith("/preview") for _, path in calls)
+            assert payloads[0]["options"][0] == "lora=none"
+            assert payloads[0]["audio"] == audio_mode
+            if locked:
+                assert len(payloads[0]["audios"]) == 1
+                assert payloads[0]["audios"][0]["data"].startswith("data:audio/wav;base64,")
+            else:
+                assert "audios" not in payloads[0]
+            assert len(payloads[0]["refs"]) == 2
+            assert (tmp_path / result["staged_path"]).read_bytes() == b"local fixture"
+            assert len(payloads) == 1 and payloads[0]["seed"] == plan["seed"]
+            assert payloads[0]["refs"][0]["data"].startswith("data:image/png;base64,")
+            assert not any(method == "DELETE" for method, _ in calls)
+            assert project.EasyTelaRelease.execute(result, "demo").values == ("demo",)
+            assert calls[-1] == ("DELETE", "/v1/videos/vid_test")
+            sdk = import_module("easy_media.utils.tela_sdk")
+            client = sdk.Client(sdk.profile("local"))
+            client.key = "secret-token"
+            with pytest.raises(sdk.TelaError, match="HTTP 400.*options.*invalid_value.*not allowed") as exc:
+                client.submit({"options": ["invalid=1"]})
+            assert client.key not in str(exc.value)
+            assert len(payloads) == 2
+        finally:
+            server.shutdown()
+            worker.join()
+
+
+def test_tela_mixed_references(monkeypatch, tmp_path):
+    import base64
+    import shutil
+    import subprocess
+    import soundfile as sf
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Requires FFmpeg and ffprobe")
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _tela_inputs()
+    info = inputs["tracks_info"][0]
+    info["tracks"][0]["segments"][0]["content"].update(
+        images=[{"media_index": i} for i in range(3)], ref_image_size="max")
+    for kind in ("audio", "video", "audio", "video"):
+        info["tracks"].append(dict(type=kind, segments=[dict(start_frame=0, end_frame=24, content={})]))
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    plan["turbo"] = True
+    assert plan["ref_image_size"] == "max"
+    loader = inputs["model_loader"][0]
+    images = [torch.stack([torch.zeros(8, 16, 3), torch.ones(8, 16, 3)]), torch.ones(1, 20, 14, 3)]
+    audio = [dict(waveform=torch.full((1, 1, 1600), v), sample_rate=16000) for v in (0.25, -0.5)]
+    saved = []
+
+    class Clip:
+        def __init__(self, width):
+            self.width = width
+
+        def save_to(self, path, format):
+            assert format == "mp4"
+            saved.append(Path(path))
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                            f"color=size={self.width}x64:rate=24", "-f", "lavfi", "-i", "sine",
+                            "-t", "0.5", "-c:v", "mpeg4", "-c:a", "aac", path], check=True)
+
+    prompt = "<Picture 1> <Picture 2> <Picture 3> <Video 1> <Video 2> <Audio 1>"
+    task, media = project.EasyTelaTask.execute([loader], [plan], [prompt], [243], images,
+                                                videos=[Clip(96), Clip(128)], audios=audio).values
+    payload, _ = sdk.build_request(loader["engine"], task, media)
+    assert payload["prompt"] == prompt and payload["audio"] == "generate"
+    assert not any(path.exists() for path in saved)
+
+    def decode(item):
+        return base64.b64decode(item["data"].split(",", 1)[1])
+
+    pictures = [Image.open(BytesIO(decode(item))) for item in payload["refs"]]
+    assert [im.size for im in pictures] == [(16, 8), (16, 8), (14, 20)]
+    assert [im.getpixel((0, 0))[0] for im in pictures] == [0, 255, 255]
+    assert all(item["size"] == "max" for item in payload["refs"])
+    assert len(payload["videos"]) == len(payload["audios"]) == 2
+    for i, item in enumerate(payload["videos"]):
+        clip = tmp_path / f"clip{i}.mp4"
+        clip.write_bytes(decode(item))
+        probe = import_module("easy_media.utils.video").ffprobe_info(str(clip))
+        assert probe["width"] == [96, 128][i] and probe["has_audio"] and probe["frame_count"] == 12
+    for i, item in enumerate(payload["audios"]):
+        samples, rate = sf.read(BytesIO(decode(item)))
+        assert rate == 16000 and len(samples) == 1600 and samples[0] == [0.25, -0.5][i]
+
+    for refs, key in [(sdk.References(videos=(b"v",)), "videos"), (sdk.References(audios=(b"a",)), "audios")]:
+        payload, _ = sdk.build_request(loader["engine"], task, (refs,))
+        assert key in payload and "refs" not in payload
+    with pytest.raises(ValueError, match="至少"):
+        sdk.build_request(loader["engine"], task, (sdk.References(),))
+
+
+def test_tela_window_reference_scope_and_limits(monkeypatch):
+    _load_minimax_node(monkeypatch)
+    media = import_module("easy_media.utils.tela_sdk.references")
+    shared = dict(images=(b"one", b"two"), audios=(b"voice",))
+    a = media.References(**shared, videos=(b"first",))
+    b = media.References(**shared, videos=(b"second", b"third"))
+    fields = media.reference_fields((a, b))
+    assert len(fields["refs"]) == 2 and len(fields["audios"]) == 1
+    assert all("window" not in item for item in fields["audios"] + fields["refs"])
+    assert [item["window"] for item in fields["videos"]] == ["0", "1", "1"]
+    with pytest.raises(ValueError, match="音频"):
+        media.reference_fields((a, media.References(audios=(b"changed",))))
+    for key in ("audios", "videos"):
+        with pytest.raises(ValueError, match="16"):
+            media.reference_fields((media.References(**{key: (b"ref",) * 17}),))
+
+
+@pytest.mark.parametrize("system", ["Windows", "Linux"])
+def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
+    from unittest.mock import Mock
+
+    _load_minimax_node(monkeypatch)
+    service = import_module("easy_media.utils.tela_sdk.service")
+    caplog.set_level("INFO", logger="easy_media.tela")
+    monkeypatch.setattr(service.platform, "system", lambda: system)
+    monkeypatch.setenv("TELA_WORK_DIR", str(tmp_path))
+    root = tmp_path / "Comfy temp"
+    monkeypatch.setattr(sys.modules["folder_paths"], "get_temp_directory", lambda: str(root))
+    client = types.SimpleNamespace(
+        profile=dict(id="local", executable=sys.executable, models_dir=str(tmp_path),
+                     residency="park"),
+        endpoint="http://127.0.0.1:8765", key="secret-token",
+    )
+    monkeypatch.setattr(service.subprocess, "run", Mock(return_value=types.SimpleNamespace(
+        returncode=0, stdout=b"sfumato tela 0.6.0 (abi v1)")))
+    child = Mock(pid=123, returncode=1, stdout=BytesIO(b"tela: Access is denied secret-token\n"))
+    child.poll.return_value = 1
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(service.subprocess, "Popen", launch)
+    deadline = service.time.monotonic() + 5
+    service._launch(client, deadline)
+    args = launch.call_args.args[0]
+    assert "--lora" not in args and "--ref-tokens" not in args
+    directory = Path(args[args.index("--work-dir") + 1])
+    assert directory.is_dir() and directory.parent == root.resolve()
+    for key in ("TELA_WORK_DIR", "TEMP", "TMP", "TMPDIR"):
+        assert launch.call_args.kwargs["env"][key] == str(directory)
+    assert os.environ["TELA_WORK_DIR"] == str(tmp_path)
+    assert str(directory) in caplog.text
+    with pytest.raises(service.TelaError, match="exit=1") as exc:
+        service._wait_ready(client, child, deadline, lambda: None)
+    assert "Access is denied" in str(exc.value) and "Access is denied" in caplog.text
+    assert client.key not in str(exc.value) + caplog.text
+
+    launch.reset_mock()
+    for invalid in ("", sys.executable):
+        monkeypatch.setattr(sys.modules["folder_paths"], "get_temp_directory", lambda: invalid)
+        with pytest.raises(service.TelaError, match="ComfyUI temp"):
+            service._launch(client, deadline)
+        launch.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "timeout", "exited", "denied", "timeout_busy",
+    "idle", "legacy", "changed_profile", "changed_busy", "busy", "queued", "unknown", "shared", "live_parent",
+    "other_exe", "other_args", "other_temp", "other_config", "no_state", "no_pid",
+])
+def test_tela_restart_recovery(monkeypatch, tmp_path, case):
+    from unittest.mock import Mock
+
+    _load_minimax_node(monkeypatch)
+    service = import_module("easy_media.utils.tela_sdk.service")
+    endpoint = "http://127.0.0.1:8765"
+    profile = dict(executable=str(tmp_path / "tela.exe"), models_dir=str(tmp_path / "models"),
+                   residency="park", startup_timeout_s=10, id="local")
+    Path(profile["models_dir"]).mkdir()
+    client = Mock(endpoint=endpoint, profile=profile)
+    health = dict(ready=True, version="0.5.23", jobs_in_progress=int(case in {"busy", "changed_busy"}),
+                  jobs_queued=int(case == "queued"))
+    client.get.return_value = {} if case == "unknown" else dict(health, version="0.5.22")
+    base = tmp_path / "state"
+    legacy = case == "legacy"
+    if case != "no_state":
+        saved = service._signature(profile, legacy=legacy)
+        base.with_suffix(".json").write_text("unrelated" if case == "other_config" else saved)
+    if case == "shared":
+        base.with_suffix(".shared").touch()
+    monkeypatch.setattr(service, "_temp_root", lambda: tmp_path)
+    proc = Mock(pid=321)
+    proc.parent.return_value = Mock(pid=123) if case == "live_parent" else None
+    proc.exe.return_value = sys.executable if case == "other_exe" else profile["executable"]
+    args = service._serve_args(profile, endpoint)
+    if legacy:
+        args.extend(["--lora", "none"])
+    if case == "other_args":
+        args.append("--unexpected")
+    root = tmp_path / "other" if case == "other_temp" else tmp_path
+    proc.cmdline.return_value = [*args, "--work-dir", str(root / "tela_serve_abcdefgh")]
+    connection = types.SimpleNamespace(pid=None if case == "no_pid" else proc.pid,
+                                       status="LISTEN", laddr=("127.0.0.1", 8765))
+    monkeypatch.setattr(service.psutil, "net_connections", lambda kind: [connection])
+    monkeypatch.setattr(service.psutil, "Process", lambda pid=None: proc)
+    if case in {"changed_profile", "changed_busy"}:
+        client.profile = dict(profile, executable=str(tmp_path / "new-tela.exe"),
+                              models_dir=str(tmp_path), residency="server")
+    if case in {"timeout", "timeout_busy"}:
+        proc.wait.side_effect = [service.psutil.TimeoutExpired(5), None]
+        monkeypatch.setattr(service, "_available", lambda url: False)
+        client.get.side_effect = [health, dict(health, jobs_queued=int(case == "timeout_busy"))]
+        if case == "timeout_busy":
+            with pytest.raises(service.TelaError, match="正忙"):
+                service._recover_orphan(client, base)
+            proc.kill.assert_not_called()
+        else:
+            service._recover_orphan(client, base)
+            proc.kill.assert_called_once()
+            assert proc.wait.call_count == 2
+        return
+    if case == "denied":
+        proc.cmdline.side_effect = service.psutil.AccessDenied(proc.pid)
+        monkeypatch.setattr(service, "_available", lambda url: False)
+        with pytest.raises(service.TelaError, match="读取启动参数失败.*AccessDenied.*321"):
+            service._recover_orphan(client, base)
+        proc.terminate.assert_not_called()
+        return
+    if case == "exited":
+        proc.wait.side_effect = service.psutil.NoSuchProcess(proc.pid)
+    if case in {"idle", "legacy", "changed_profile", "exited"}:
+        from contextlib import nullcontext
+
+        monkeypatch.setattr(service, "_startup_lock", lambda *args: nullcontext(base))
+        monkeypatch.setattr(service, "_owned", {})
+        monkeypatch.setattr(service, "_available", Mock(side_effect=[False, True]))
+        launch = Mock()
+        monkeypatch.setattr(service, "_launch", launch)
+        monkeypatch.setattr(service, "_wait_ready", Mock(return_value=health))
+        assert service._managed(client, lambda: None, []) == (health, False)
+        service._owned.pop(endpoint).lease.close()
+        client.get.assert_called_once_with("/health")
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+        launch.assert_called_once()
+    else:
+        with pytest.raises(service.TelaError):
+            service._recover_orphan(client, base)
+        proc.terminate.assert_not_called()
+
+@pytest.mark.parametrize("version, supported", [
+    ("0.5.22", False), ("0.5.23rc1", False), ("0.5.23", True), ("0.5.100", True),
+    ("0.6.0", True), ("1.0.0", True), ("unknown", False), (None, False),
+])
+def test_tela_minimum_version(monkeypatch, version, supported):
+    _load_minimax_node(monkeypatch)
+    sdk = import_module("easy_media.utils.tela_sdk")
+    client = sdk.Client(dict(endpoint="http://127.0.0.1:8765", request_timeout_s=5))
+    monkeypatch.setattr(client, "get", lambda *_: {"ready": True, "version": version})
+    if supported:
+        assert client.check()["version"] == version
+    else:
+        with pytest.raises(sdk.TelaError, match=">= 0.5.23"):
+            client.check()
+
+
+@pytest.mark.parametrize("mode", ["dual", "selflift"])
+def test_tela_strict_shares_main_loras(monkeypatch, mode):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _tela_inputs()
+    loader = inputs["model_loader"][0]
+    prompt = {
+        "11": {"class_type": "fast h3Loader", "inputs": {"开始加载": ["26", 0]}},
+        "26": {"class_type": "fast telaConfig", "inputs": {"enabled": True}},
+        "10": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["11", 0]}},
+        "21": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["22", 0]}},
+        "22": {"class_type": "fast lorasLoader", "inputs": {"模型加载器": ["11", 0]}},
+    }
+    monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(
+        unique_id=["24"], prompt=[prompt]), raising=False)
+    monkeypatch.setattr(project, "detect_turbo_lora_from_prompt", lambda *_: types.SimpleNamespace(is_turbo=True))
+    inputs.update(model_loader=[["10", 0]], model_loader_2nd=[["21", 0]], sampling_mode=[mode],
+                  upscale_by=[1.4], upscale_model=["up.safetensors"])
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    args = next(n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    assert args["second"] == ["11", 0]
+    assert args["model_loader"] == ["10", 0]
+    main = dict(name="main.safetensors", strength=0.75, mode="branch")
+    second = {"engine": dict(loader["engine"], loras=[dict(main, name="other.safetensors")])}
+    for stack in ([], [main]):
+        loader["engine"]["loras"] = stack
+        task = project.tela_task(args["plan"], loader, second, "shot", 124)
+        options = sdk.build_request(loader["engine"], task, b"png")[0]["options"]
+        expected = ["lora=none"] + (["lora=main.safetensors:0.75:branch"] if stack else [])
+        assert [o for o in options if o.startswith("lora=")] == expected
+    assert second["engine"]["loras"][0]["name"] == "other.safetensors"
+
+
+def test_tela_lora_stack_is_per_request(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    loader = _tela_inputs()["model_loader"][0]
+    plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
+                seed=42, size=[128, 96], target=[128, 96])
+    task = project.tela_task(plan, loader, None, "shot", 124)
+    normal = dict(name="normal.safetensors", strength=0.75, mode="branch")
+    codec = dict(name="CodecOPSD_H3.safetensors", strength=1.0, mode="fold")
+
+    def options(*stack):
+        engine = dict(loader["engine"], loras=list(stack))
+        return sdk.build_request(engine, task, b"png")[0]["options"]
+
+    assert options(normal, codec)[:4] == [
+        "lora=none", "lora=normal.safetensors:0.75:branch",
+        "lora=CodecOPSD_H3.safetensors:1:ref", "ref-tokens=codec",
+    ]
+    assert options(normal)[:2] == ["lora=none", "lora=normal.safetensors:0.75:branch"]
+    assert "ref-tokens=codec" not in options(normal)
+    assert [o for o in options() if o.startswith(("lora=", "ref-tokens="))] == ["lora=none"]
+    with pytest.raises(ValueError, match="CodecOPSD"):
+        options(codec, dict(codec, name="codecopsd_other.safetensors"))
+
+
+def test_tela_window_skips_codec_only_for_window_job(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    loader = _tela_inputs()["model_loader"][0]
+    engine = loader["engine"]
+    engine["loras"] = [
+        dict(name="turbo.safetensors", strength=1, mode="fold"),
+        dict(name="codecopsd_minimax_h3_ref2va.safetensors", strength=1, mode="fold"),
+        dict(name="motion.safetensors", strength=0.7, mode="fold"),
+    ]
+    plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
+                seed=42, size=[768, 1376], target=[768, 1376], audio="forced")
+    shot = project.tela_task(plan, loader, None, "one", 73)
+    window = dict(shot, frames=158, prompt="one || two",
+                  window=dict(length=73, context_overlap=39, continuation_percent=100))
+    refs = tuple(sdk.References(videos=(v,), audios=(b"wav",)) for v in (b"first", b"second"))
+    payload, warnings = sdk.build_request(engine, window, refs)
+    assert payload["audio"] == "forced" and len(payload["audios"]) == 1
+    assert [o for o in payload["options"] if o.startswith(("lora=", "ref-tokens="))] == [
+        "lora=none", "lora=turbo.safetensors:1:fold", "lora=motion.safetensors:0.7:fold", "ref-tokens=full",
+    ]
+    assert "window-blend=pin:5" in payload["options"]
+    assert any("CodecOPSD" in warning for warning in warnings)
+    options = sdk.build_request(engine, shot, refs[:1])[0]["options"]
+    assert "ref-tokens=codec" in options and "ref-tokens=full" not in options
+    assert "lora=codecopsd_minimax_h3_ref2va.safetensors:1:ref" in options
+
+
+@pytest.mark.parametrize("binary", ["tela.exe", "tela"])
+def test_tela_managed_executable_paths(monkeypatch, tmp_path, binary):
+    _load_minimax_node(monkeypatch)
+    profiles = import_module("easy_media.utils.tela_sdk.profiles")
+    service = import_module("easy_media.utils.tela_sdk.service")
+    monkeypatch.setattr(profiles, "_TELA_BINARY", binary)
+    root = tmp_path / "Tela Install"
+    exe = root / "bin" / binary
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    config = tmp_path / "profiles.json"
+    monkeypatch.setenv("TELA_PROFILES_FILE", str(config))
+    endpoint = "http://127.0.0.1:8765"
+    entries = [
+        dict(id=str(i), mode="managed", executable=str(path), endpoint=endpoint, models_dir=str(tmp_path))
+        for i, path in enumerate((root, exe.parent, exe))
+    ]
+    config.write_text(json.dumps({"profiles": entries}), encoding="utf-8")
+    loaded = profiles.profiles()
+    assert len(loaded) == 3
+    assert {service._serve_args(p, endpoint)[0] for p in loaded.values()} == {str(exe)}
+    assert len({service._signature(p) for p in loaded.values()}) == 1
+
+
+@pytest.mark.parametrize("spectral", ["off", "on", "speed"])
+@pytest.mark.parametrize("mode", ["single", "dual", "selflift"])
+def test_tela_spectral_and_upscaler_are_mutually_exclusive(monkeypatch, spectral, mode):
+    project = _load_minimax_node(monkeypatch)._project_module
+    sdk = import_module("easy_media.utils.tela_sdk")
+    loader = _tela_inputs()["model_loader"][0]
+    engine = loader["engine"]
+    engine.update(spectral=spectral)
+    plan = dict(node="24", index=0, policy="strict", seed=7, preset="light", turbo=True,
+                mode=mode, size=[128, 96], target=[128, 96] if mode == "single" else [256, 192],
+                upscaler="up.safetensors", scale=0.5, ratio=0.5)
+    task = project.tela_task(plan, loader, None, "test", 243)
+    payload, warnings = sdk.build_request(engine, task, b"image")
+    options = payload["options"]
+    use_spectral = mode == "single" and spectral != "off"
+    assert [o for o in options if o.startswith("spectral=")] == ([f"spectral={spectral}"] if use_spectral else [])
+    upscalers = [o for o in options if o.startswith("latent-upscaler=")]
+    if mode == "single":
+        assert upscalers == ([] if use_spectral else ["latent-upscaler=off"])
+    else:
+        assert len(upscalers) == 1 and upscalers[0].startswith("latent-upscaler=up.safetensors:")
+    assert any("关闭 Spectral" in w for w in warnings) == (mode != "single" and spectral != "off")
+    assert engine["spectral"] == spectral
+
+
+@pytest.mark.parametrize("spectral", ["on", "speed"])
+def test_tela_spectral_sampling(monkeypatch, spectral):
+    project = _load_minimax_node(monkeypatch)._project_module
+    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _: False, raising=False)
+    helper = sys.modules["easy_media.utils.h3_tela"]
+    loader = _tela_inputs()["model_loader"][0]
+    loader["engine"].update(spectral=spectral, two_stage_policy="tela_shared")
+    plan = dict(node="24", index=0, policy="tela_shared", seed=7, upscaler="up.safetensors",
+                size=[128, 96], target=[256, 192])
+    for name in helper.DEFAULT_H3_PRESETS:
+        for mode in ("single", "dual"):
+            for turbo in (True, False):
+                plan.update(preset=name, mode=mode, turbo=turbo)
+                assert project.tela_task(plan, loader, None, "test", 243)["sampler"] == "euler"
+    plan.update(preset="custom", sampling=dict(sampler_2nd="euler", sigmas_2nd="0.5,0", sigmas="1,0"))
+    for sampler in ("lcm", "euler", "piflow", "res_multistep", "dpmpp_2m"):
+        plan["sampling"]["sampler"] = sampler
+        assert project.tela_task(plan, loader, None, "test", 243)["sampler"] == sampler
+    for field in ("sampler", "sampler_2nd"):
+        plan["sampling"][field] = "er_sde"
+        with pytest.raises(ValueError, match=field + "=er_sde.*lcm.*euler.*piflow.*res_multistep.*dpmpp_2m"):
+            project.tela_task(plan, loader, None, "test", 243)
+        plan["sampling"][field] = "euler"
+
+
+def test_tela_strict_custom_refine_sampler(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    loader = _tela_inputs()["model_loader"][0]
+    loader["engine"]["spectral"] = "on"
+    sampling = dict(sampler="euler", sigmas="1,0.5,0", sampler_2nd="euler", sigmas_2nd="0.6,0.2,0")
+    plan = dict(node="24", index=0, policy="strict", seed=7, preset="custom", turbo=True,
+                mode="dual", size=[128, 96], target=[256, 192], upscaler="up.safetensors", sampling=sampling)
+    task = project.tela_task(plan, loader, loader, "test", 243)
+    assert task["upscale"] == dict(model="up.safetensors", mode="refine", denoise=0.6)
+    sampling["sampler_2nd"] = "lcm"
+    with pytest.raises(ValueError, match="sampler_2nd"):
+        project.tela_task(plan, loader, loader, "test", 243)
+
+
+def test_tela_spectral_custom_links(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _: False, raising=False)
+    inputs = _tela_inputs()
+    inputs.update(sampling_plan=["custom"], sampler=[["1", 0]], sigmas=[["2", 0]])
+    prompt = {"1": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "lcm"}},
+              "2": {"class_type": "ManualSigmas", "inputs": {"sigmas": "1,0.5,0"}}}
+    monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(
+        unique_id=["24"], prompt=[prompt]), raising=False)
+    loader = inputs["model_loader"][0]
+    loader["engine"]["spectral"] = "on"
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    task = project.tela_task(plan, loader, None, "test", 243)
+    assert task["sampler"] == "lcm" and task["sigmas"] == [1, 0.5, 0]
+
+
+def test_tela_context_chain_and_restart(monkeypatch, tmp_path):
+    import base64
+    import shutil
+    import subprocess
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("Requires FFmpeg and ffprobe")
+    module = _load_minimax_node(monkeypatch)
+    project = module._project_module
+    monkeypatch.delitem(sys.modules, "easy_media.utils.video", raising=False)
+    video = import_module("easy_media.utils.video")
+    sdk = import_module("easy_media.utils.tela_sdk")
+    inputs = _with_context_windows(_tela_inputs(), [56, 125], ["shot", "context"])
+    info = inputs["tracks_info"][0]
+    info.update(width=128, height=96)
+    inputs.update(segment_count=[-1], sampling_mode=["single"])
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    plans = [n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert "extend_project" not in plans[0] and plans[1]["extend_project"] == "tela"
+    assert [n["inputs"]["timeline_frames"] for n in graph.values()
+            if n["class_type"] == "easy telaArtifact"] == [0, 125]
+    inputs["segment_start_number"] = [2]
+    with pytest.raises(ValueError, match="恢复第 1 段"):
+        project.EasyMultiTrackProject.execute(**inputs)
+
+    staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
+    staged.parent.mkdir(parents=True)
+    result = dict(version=1, job_id="test", staged_path=str(staged.relative_to(tmp_path)))
+
+    def stage(frames, boundary):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=128x96:rate=24",
+                        "-f", "lavfi", "-i", "sine=frequency=440",
+                        "-vf", f"drawbox=color=white:t=fill:enable='gte(n,{boundary})'",
+                        "-t", str(frames / 24),
+                        "-c:v", "mpeg4", "-c:a", "aac", str(staged)], check=True)
+
+    def first_pixel(path):
+        return subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(path), "-frames:v", "1",
+                                        "-pix_fmt", "gray", "-f", "rawvideo", "-"])[0]
+
+    stage(90, 51)
+    first = dict(output_size=[128, 96], segment_index=0, sampling_mode="single", frames=90, seed=33)
+    module.EasyTelaArtifact.execute("tela", info, first, result)
+    assert plans[1]["context_length"] == 22
+    content = info["tracks"][0]["segments"][1]["content"]
+    content["context_length"] = "39"
+    restart = project.EasyMultiTrackProject.execute(**inputs).expand
+    plan = next(n["inputs"]["plan"] for n in restart.values() if n["class_type"] == "easy telaTask")
+    loader = inputs["model_loader"]
+    task, refs = project.EasyTelaTask.execute(
+        loader, [dict(plan, turbo=True)], ["next"], [124], [torch.zeros(1, 8, 8, 3)],
+    ).values
+    payload, _ = sdk.build_request(loader[0]["engine"], task, refs)
+    assert payload["frames"] == 175
+    option = next(o for o in payload["options"] if o.startswith("extend="))
+    assert option.startswith("extend=data:video/mp4;base64,") and option.endswith(":39")
+    anchor = tmp_path / "anchor.mp4"
+    anchor.write_bytes(base64.b64decode(option.split(",")[1].split(":")[0]))
+    assert video.ffprobe_info(str(anchor))["frame_count"] == 39 and first_pixel(anchor) > 240
+    empty = (type(refs[0])(),)
+    anchor_only, _ = sdk.build_request(loader[0]["engine"], task, empty)
+    assert "refs" not in anchor_only and option in anchor_only["options"]
+    with pytest.raises(ValueError, match="Spectral"):
+        sdk.build_request(dict(loader[0]["engine"], spectral="on"), dict(task, sampler="euler"), refs)
+    soft = dict(task, sampling_mode="dual", input_size=[64, 64],
+                upscale=dict(mode="refine", model="up.safetensors", denoise=0.6))
+    assert option + ":soft" in sdk.build_request(loader[0]["engine"], soft, refs)[0]["options"]
+    for length in (5, 22, 56, 73, 90):
+        content["context_overlap_frames"] = length
+        graph = project.EasyMultiTrackProject.execute(**inputs).expand
+        custom = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+        changed, _ = project.EasyTelaTask.execute(
+            loader, [dict(custom, turbo=True)], ["next"], [124], [torch.zeros(1, 8, 8, 3)],
+        ).values
+        request, _ = sdk.build_request(loader[0]["engine"], changed, refs)
+        assert any(o.endswith(f":{length}:no-audio") for o in request["options"])
+        assert request["frames"] == project.minimax_frame_count(125 + length, round_up=True)
+    stage(175, 39)
+    module.EasyTelaArtifact.execute("tela", info, task, result, timeline_frames=125)
+    saved = project.tela_previous_video("tela", 2)
+    probe = video.ffprobe_info(str(saved))
+    assert probe["frame_count"] == 125 and probe["has_audio"] and first_pixel(saved) > 240
+
+    # A shorter preceding video can provide only the largest complete H3 span.
+    stage(55, 16)
+    module.EasyTelaArtifact.execute("tela", info, dict(first, frames=55), result)
+    short, _ = project.EasyTelaTask.execute(
+        loader, [dict(custom, turbo=True)], ["next"], [124], [torch.zeros(1, 8, 8, 3)],
+    ).values
+    assert short["extend"]["frames"] == 39
+    assert short["frames"] == project.minimax_frame_count(125 + 39, round_up=True)

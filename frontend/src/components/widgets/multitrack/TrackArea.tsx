@@ -7,6 +7,7 @@ import { uploadInputMediaFile } from '@/lib/media-upload'
 import { uploadTaskImageFile } from '@/lib/task-image-utils'
 import { invalidateMediaListCache } from '@/stores/media-list-store'
 import {
+  isJointTask,
   getSegmentDragPlaceholder,
   getSegmentDragPreviewSegments,
   getMultiTrackTrackHeight,
@@ -697,6 +698,7 @@ export function TrackArea({
                   key={segment.id}
                   trackType={track.type}
                   segmentIndex={index}
+                  jointDecode={track.type === 'task' && isJointTask(segment, track.segments[index + 1])}
                   taskLabel={track.type === 'task' ? taskLabels?.get(segment.id) : undefined}
                   segment={previewSegment(segment)}
                   totalLength={data.total_length}
