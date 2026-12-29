@@ -1,6 +1,7 @@
 {
   "tela": {
     "path": "进程路径",
+    "manualDownload": "手动下载",
     "cnMirror": "gh-proxy.com",
     "browse": "选择文件夹",
     "drives": "本机磁盘",

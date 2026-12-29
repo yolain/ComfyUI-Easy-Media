@@ -10,6 +10,7 @@ interface EngineStatus {
   percent: number
   install_id?: string
   install_dir?: string
+  release_files?: Record<string, string>
   confirmation?: { current: string; latest: string; downgrade: boolean }
   installed: boolean
   executable?: string

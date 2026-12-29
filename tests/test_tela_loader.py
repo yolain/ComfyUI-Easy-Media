@@ -591,10 +591,12 @@ def test_download_retries_with_clean_archive_and_reports_each_failure(tela, tmp_
     archive = tmp_path / "tela.zip"
     data = b"correct"
     item = dict(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(installer, "_ATTEMPTS", 1)
     responses = iter([wrong_size, data])
 
     def fetch(url, timeout):
-        assert not archive.exists()
+        if archive.exists():
+            assert url.get_header("Range") == "bytes=3-"
         return io.BytesIO(next(responses))
 
     monkeypatch.setattr(installer, "urlopen", fetch)
@@ -662,3 +664,77 @@ def test_unconfigured_service_uses_native_h3(tela, monkeypatch, tmp_path):
     prompt["12"] = {"inputs": {"model_loader": ["10", 1]}}
     with pytest.raises(sdk.TelaError, match="请先"):
         nodes.EasyTelaLoader.execute("auto")
+
+
+def test_download_resumes_across_retries_and_sources(tela, tmp_path, monkeypatch):
+    installer = tela[-1].installer
+    archive = tmp_path / "tela.zip"
+    data = b"abcdefg"
+    item = dict(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+    sleep = Mock()
+    monkeypatch.setattr(installer, "time", types.SimpleNamespace(sleep=sleep))
+    requests = []
+
+    def fetch(request, timeout):
+        requests.append(request)
+        if len(requests) == 1:
+            return io.BytesIO(data[:3])
+        assert request.get_header("Range") == "bytes=3-"
+        if "gh-proxy.com" in request.full_url:
+            raise TimeoutError("offline")
+        response = io.BytesIO(data[3:])
+        response.status = 206
+        response.headers = {"Content-Range": "bytes 3-6/7"}
+        return response
+
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    installer._download(archive, "v0.5.26", item, "gh-proxy", Mock())
+    assert archive.read_bytes() == data
+    assert len(requests) == 4
+    assert [call.args for call in sleep.call_args_list] == [(1,), (2,)]
+
+
+def test_download_restarts_after_invalid_range(tela, tmp_path, monkeypatch):
+    installer = tela[-1].installer
+    archive = tmp_path / "tela.zip"
+    archive.write_bytes(b"abc")
+    data = b"abcdefg"
+    item = dict(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(installer, "time", Mock())
+    invalid = io.BytesIO(b"defg")
+    invalid.status = 206
+    invalid.headers = {"Content-Range": "bytes 2-5/7"}
+    fetch = Mock(side_effect=[invalid, io.BytesIO(data)])
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    installer._download(archive, "v0.5.26", item, "github", Mock())
+    assert fetch.call_count == 2
+    assert isinstance(fetch.call_args.args[0], str)
+    assert archive.read_bytes() == data
+
+
+def test_install_resumes_after_all_sources_fail(tela, install_root, monkeypatch):
+    installer = tela[-1].installer
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as package:
+        package.writestr("bin/tela.exe", b"fixture")
+    data = raw.getvalue()
+    asset = dict(name="tela.zip", size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(installer, "release_asset", lambda cuda: ("v0.5.27", asset))
+    monkeypatch.setattr(installer, "time", Mock())
+    monkeypatch.setattr(installer, "configure", Mock())
+    fetch = Mock(side_effect=[io.BytesIO(data[:32])] + [ConnectionResetError()] * 5)
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    args = ("cu128", "github", Mock(), None, str(install_root))
+    with pytest.raises(installer.TelaError, match="所有下载源均失败"):
+        installer.install(*args)
+    partial, = install_root.glob("*.part")
+    assert partial.read_bytes() == data[:32]
+    response = io.BytesIO(data[32:])
+    response.status = 206
+    response.headers = {"Content-Range": f"bytes 32-{len(data)-1}/{len(data)}"}
+    fetch = Mock(return_value=response)
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    installer.install(*args)
+    assert fetch.call_args.args[0].get_header("Range") == "bytes=32-"
+    assert not partial.exists()
+    assert (install_root / "v0.5.27-cu128/bin/tela.exe").read_bytes() == b"fixture"

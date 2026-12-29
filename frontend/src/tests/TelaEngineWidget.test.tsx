@@ -161,3 +161,12 @@ it('browses host drives and folders without starting an install until confirmed'
     ['', drive, path, drive, path, path].map(path => ({ action: 'browse', path })),
   )
 })
+
+it('links directly to the host package without requiring an install directory', async () => {
+  const filename = 'tela-linux-x86_64-cu128.tar.gz'
+  mount({ ...stopped, release_files: { cu128: filename } })
+  fireEvent.click(await screen.findByText('Update'))
+  const link = screen.getByRole('link', { name: 'Manual download' })
+  expect(link.getAttribute('href')).toBe(`https://github.com/sfumato-ai/tela/releases/latest/download/${filename}`)
+  expect(link.getAttribute('target')).toBe('_blank')
+})

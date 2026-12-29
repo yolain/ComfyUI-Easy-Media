@@ -11,10 +11,11 @@ import secrets
 import shutil
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Callable
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from packaging.version import Version
@@ -31,14 +32,21 @@ class InstallCancelled(Exception):
     """The active download was stopped before publishing the new version."""
 
 
-def release_asset(cuda: str) -> tuple[str, dict]:
+def release_filenames() -> dict[str, str]:
     system = platform.system()
     if system not in ("Windows", "Linux") or platform.machine().lower() not in ("x86_64", "amd64"):
-        raise TelaError("Tela 本机引擎需要 Windows 或 Linux x86-64 与 NVIDIA GPU")
-    if cuda not in ("cu128", "cu134"):
-        raise ValueError("无效的 CUDA 版本")
+        return {}
     suffix = "zip" if system == "Windows" else "tar.gz"
-    filename = f"tela-{system.lower()}-x86_64-{cuda}.{suffix}"
+    return {cuda: f"tela-{system.lower()}-x86_64-{cuda}.{suffix}" for cuda in ("cu128", "cu134")}
+
+
+def release_asset(cuda: str) -> tuple[str, dict]:
+    filenames = release_filenames()
+    if not filenames:
+        raise TelaError("Tela 本机引擎需要 Windows 或 Linux x86-64 与 NVIDIA GPU")
+    if cuda not in filenames:
+        raise ValueError("无效的 CUDA 版本")
+    filename = filenames[cuda]
     # Never trust a download mirror for the checksum or release identity.
     request = Request(f"https://api.github.com/repos/{REPO}/releases/latest", headers={"User-Agent": "EasyMedia"})
     with urlopen(request, timeout=20) as response:
@@ -69,6 +77,47 @@ def unpack(archive: Path, stage: Path) -> Path:
     return binary
 
 
+_ATTEMPTS = 3
+
+
+class _InvalidRange(http.client.HTTPException):
+    """A fresh request is needed before more data can be written."""
+
+
+def _receive(url: str, archive: Path, offset: int, expected: int, progress: Callable[[int], None]) -> int:
+    request = Request(url, headers={"Range": f"bytes={offset}-"}) if offset else url
+    with urlopen(request, timeout=45) as response:
+        status = getattr(response, "status", 200)
+        if status == 206:
+            header = response.headers.get("Content-Range", "")
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", header, re.I)
+            if not match or tuple(map(int, match.groups())) != (offset, expected - 1, expected):
+                raise _InvalidRange("续传范围与安装包不符")
+        elif status == 200:
+            # Servers may ignore Range and send the entire archive.
+            offset = 0
+        else:
+            raise http.client.HTTPException(f"HTTP {status}")
+        with archive.open("ab" if offset else "wb") as file:
+            read = getattr(response, "read1", response.read)
+            while chunk := read(256 * 1024):
+                offset += len(chunk)
+                if offset > expected:
+                    break
+                file.write(chunk)
+                progress(offset * 99 // expected)
+    return offset
+
+
+def _verified(archive: Path, digest: str, progress: Callable[[int], None]) -> bool:
+    checksum = hashlib.sha256()
+    with archive.open("rb") as file:
+        while chunk := file.read(1024 * 1024):
+            checksum.update(chunk)
+            progress(99)
+    return "sha256:" + checksum.hexdigest() == digest
+
+
 def _download(archive: Path, tag: str, item: dict, mirror: str, progress: Callable[[int], None]) -> None:
     sources = [mirror, *(key for key in MIRRORS if key != mirror)]
     failures = []
@@ -76,31 +125,39 @@ def _download(archive: Path, tag: str, item: dict, mirror: str, progress: Callab
     if type(expected) is not int or expected <= 0:
         raise TelaError("GitHub 返回的安装包大小无效")
     for source in sources:
-        progress(0)
         url = f"{MIRRORS[source]}https://github.com/{REPO}/releases/download/{tag}/{archive.name}"
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            with urlopen(url, timeout=45) as response, archive.open("xb") as file:
-                read = getattr(response, "read1", response.read)
-                while chunk := read(256 * 1024):
-                    size += len(chunk)
-                    if size > expected:
-                        break
-                    file.write(chunk)
-                    digest.update(chunk)
-                    progress(size * 99 // expected)
-            if size != expected:
-                reason = f"大小不符，已接收 {size} 字节，预期 {expected} 字节"
-            elif "sha256:" + digest.hexdigest() != item["digest"]:
-                reason = f"SHA-256 校验失败，已接收 {size} 字节，预期 {expected} 字节"
+        for attempt in range(_ATTEMPTS):
+            offset = archive.stat().st_size if archive.exists() else 0
+            progress(offset * 99 // expected)
+            retry = True
+            try:
+                size = _receive(url, archive, offset, expected, progress)
+            except (URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
+                size = archive.stat().st_size if archive.exists() else 0
+                reason = f"下载中断（{exc}）"
+                if isinstance(exc, _InvalidRange) or (isinstance(exc, HTTPError) and exc.code == 416):
+                    archive.unlink(missing_ok=True)
+                elif isinstance(exc, HTTPError) and exc.code < 500 and exc.code not in (408, 429):
+                    retry = False
             else:
-                return
-        except (URLError, http.client.HTTPException, ConnectionError, TimeoutError) as exc:
-            reason = f"下载中断，已接收 {size} 字节，预期 {expected} 字节（{exc}）"
-        archive.unlink(missing_ok=True)
-        failures.append(f"{source}：{reason}")
-        log.warning("Tela %s %s", tag, failures[-1])
+                reason = "大小不符"
+                if size > expected:
+                    archive.unlink()
+                    retry = False
+                elif size == expected:
+                    if _verified(archive, item["digest"], progress):
+                        return
+                    archive.unlink()
+                    reason = "SHA-256 校验失败"
+                    # A resumed file may contain bad bytes from the previous source.
+                    retry = bool(offset)
+            failure = f"{source}：{reason}，已接收 {size} 字节，预期 {expected} 字节"
+            log.warning("Tela %s %s", tag, failure)
+            if not retry:
+                break
+            if attempt + 1 < _ATTEMPTS:
+                time.sleep(2 ** attempt)
+        failures.append(failure)
     progress(0)
     raise TelaError("Tela 所有下载源均失败：" + "；".join(failures))
 
@@ -133,7 +190,19 @@ def install(
         destination = root / f"{tag}-{cuda}-{secrets.token_hex(6)}"
     with tempfile.TemporaryDirectory(dir=root) as directory:
         archive = Path(directory) / item["name"]
-        _download(archive, tag, item, mirror, progress)
+        # Keep incomplete transfers across install attempts, keyed by the trusted release digest.
+        partial = root / f".tela-{item['digest'].split(':')[1]}.part"
+        if not partial.is_symlink() and partial.is_file():
+            info = partial.stat()
+            if info.st_nlink == 1 and 0 < info.st_size < item["size"]:
+                partial.rename(archive)
+        try:
+            _download(archive, tag, item, mirror, progress)
+        except TelaError:
+            if archive.exists() and 0 < archive.stat().st_size < item["size"]:
+                if not partial.exists() and not partial.is_symlink():
+                    archive.rename(partial)
+            raise
         progress(99)
         # On Windows scanners can hold open files in the extracted tree, which
         # prevents renaming its parent. Publish the profile only after extraction.

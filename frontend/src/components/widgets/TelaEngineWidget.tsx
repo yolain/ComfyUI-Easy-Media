@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertCircle, Cpu, Download, FolderCog, FolderOpen, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
+import { AlertCircle, Cpu, Download, ExternalLink, FolderCog, FolderOpen, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -34,6 +34,8 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const installDir = directoryDraft ?? status?.install_dir ?? ''
   const [cuda, setCuda] = useState('cu128')
   const [mirror, setMirror] = useState('github')
+  const filename = status?.release_files?.[cuda]
+  const releasePage = 'https://github.com/sfumato-ai/tela/releases/latest'
   const running = Boolean(status?.pid)
   const ready = status?.state === 'ready'
   const locked = !status || Boolean(operation)
@@ -138,7 +140,15 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
                 }} />
               ) : (
                 <>
-                  <span className="font-medium">{t('tela.latest')}</span>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-medium">{t('tela.latest')}</span>
+                    <Button asChild variant="link" size="sm" className="h-6 shrink-0 gap-1 p-0 text-xs">
+                      <a href={filename ? `${releasePage}/download/${encodeURIComponent(filename)}` : releasePage}
+                        target="_blank" rel="noopener noreferrer" title={filename ?? 'GitHub'}>
+                        {t('tela.manualDownload')}<ExternalLink className="size-3" />
+                      </a>
+                    </Button>
+                  </div>
                   <div className="grid gap-1.5">
                     <span className="text-muted-foreground">{t('tela.installDir')}</span>
                     <div className="flex items-center gap-1.5">

@@ -32,6 +32,7 @@ def status() -> dict:
         version = service.installed_version(Path(executable)) or version
     with _install_lock:
         return dict(info, installed=installed, executable=executable or "",
+                    release_files=installer.release_filenames(),
                     installed_version=version, install_id=_install_id,
                     install_dir=p.get("install_dir", "") if p else "",
                     operation=_operation, percent=_percent)
