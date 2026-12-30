@@ -468,12 +468,15 @@ def _upstream_nodes(
 
 
 TURBO_KEYWORDS = ("turbo", "acc", "8step", "4step", "3step")
+DIFFUSION_TURBO_KEYWORDS = (*TURBO_KEYWORDS, "10erosmax")
 
-def _has_turbo_name(value: Any) -> bool:
+
+def _has_turbo_name(value: Any, *, diffusion_model: bool = False) -> bool:
     if not isinstance(value, (str, Path)):
         return False
     val_lower = str(value).lower()
-    return any(kw in val_lower for kw in TURBO_KEYWORDS)
+    keywords = DIFFUSION_TURBO_KEYWORDS if diffusion_model else TURBO_KEYWORDS
+    return any(kw in val_lower for kw in keywords)
 
 
 def _is_enabled(value: Any) -> bool:
@@ -564,7 +567,7 @@ def detect_turbo_lora_from_prompt(
             inputs = node.get("inputs")
             if isinstance(inputs, Mapping):
                 unet_name = inputs.get("unet_name")
-                if _has_turbo_name(unet_name):
+                if _has_turbo_name(unet_name, diffusion_model=True):
                     return TurboModelDetection(
                         status="turbo",
                         source="graph_prompt",
@@ -582,7 +585,7 @@ def detect_turbo_lora_from_prompt(
                 continue
             for model_key in ("主模型", "副模型"):
                 model_value = inputs.get(model_key)
-                if _has_turbo_name(model_value):
+                if _has_turbo_name(model_value, diffusion_model=True):
                     return TurboModelDetection(
                         status="turbo",
                         source="graph_prompt",

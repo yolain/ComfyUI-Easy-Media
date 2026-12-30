@@ -8940,7 +8940,7 @@ def test_tela_spectral_and_upscaler_are_mutually_exclusive(monkeypatch, spectral
 @pytest.mark.parametrize("spectral", ["on", "speed"])
 def test_tela_spectral_sampling(monkeypatch, spectral):
     project = _load_minimax_node(monkeypatch)._project_module
-    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _: False, raising=False)
+    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _, **kwargs: False, raising=False)
     helper = sys.modules["easy_media.utils.h3_tela"]
     loader = _tela_inputs()["model_loader"][0]
     loader["engine"].update(spectral=spectral, two_stage_policy="tela_shared")
@@ -8978,7 +8978,7 @@ def test_tela_strict_custom_refine_sampler(monkeypatch):
 
 def test_tela_spectral_custom_links(monkeypatch):
     project = _load_minimax_node(monkeypatch)._project_module
-    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _: False, raising=False)
+    monkeypatch.setattr(sys.modules["easy_media.utils.models"], "_has_turbo_name", lambda _, **kwargs: False, raising=False)
     inputs = _tela_inputs()
     inputs.update(sampling_plan=["custom"], sampler=[["1", 0]], sigmas=[["2", 0]])
     prompt = {"1": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "lcm"}},

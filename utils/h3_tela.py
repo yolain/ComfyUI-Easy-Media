@@ -185,7 +185,7 @@ def tela_task(
     if not turbo:
         from .models import _has_turbo_name
 
-        turbo = _has_turbo_name(engine["model_id"]) or any(
+        turbo = _has_turbo_name(engine["model_id"], diffusion_model=True) or any(
             _has_turbo_name(item["name"]) for item in engine["loras"]
         )
     name = plan["preset"]

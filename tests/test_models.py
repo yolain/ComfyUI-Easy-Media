@@ -246,6 +246,14 @@ def test_detect_turbo_model_does_not_treat_arbitrary_patches_as_turbo():
     assert result.patch_count == 1
 
 
+def test_10erosmax_matches_only_diffusion_model_names():
+    name = "H3_10ErosMax_v2.safetensors"
+    assert models._has_turbo_name(name, diffusion_model=True)
+    assert models._has_turbo_name(name.lower(), diffusion_model=True)
+    assert not models._has_turbo_name(name)
+    assert not models._has_turbo_name("H3_10Eros.safetensors", diffusion_model=True)
+
+
 def test_prompt_fallback_finds_nearest_core_turbo_lora_before_model_pack():
     prompt = {
         "100": {
