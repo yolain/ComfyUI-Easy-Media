@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactWidgetProps } from '@/lib/create-react-widget'
 import { TelaEngineWidget } from '@/components/widgets/TelaEngineWidget'
 
@@ -21,12 +21,14 @@ const slimCatalog = { ...catalog, releases: [
   { tag: 'v0.6.4', stable: true, recommended: '', packages: catalog.releases[0].packages },
 ] }
 
-function mount(initial: object, locale = 'en', confirm = vi.fn()) {
+beforeEach(() => sessionStorage.clear())
+
+function mount(initial: object, locale = 'en', confirm = vi.fn(), releases = vi.fn()) {
   const fetchApi = vi.fn().mockResolvedValueOnce(Response.json(initial))
   const props = {
     app: { api: { fetchApi: (url: string, init: RequestInit) => {
       const body = init.body && JSON.parse(String(init.body))
-      if (body?.action === 'releases') return Promise.resolve(Response.json(body.source === 'slim' ? slimCatalog : catalog))
+      if (body?.action === 'releases') return releases(body) ?? Promise.resolve(Response.json(body.source === 'slim' ? slimCatalog : catalog))
       return fetchApi(url, init)
     } }, extensionManager: { dialog: { confirm } }, ui: { settings: { settingsValues: { 'Comfy.Locale': locale } } } },
     node: { widgets: Object.entries({ ...components, engine: 'local', spectral: 'off' }).map(([name, value]) => ({ name, value })) },
@@ -75,6 +77,7 @@ describe('TelaEngineWidget', () => {
     const api = mount({ ...stopped, installed: false })
     await screen.findByText('Not configured')
     fireEvent.click(screen.getByText('Install'))
+    fireEvent.click(await screen.findByText('Upstream'))
     expect(await screen.findByText('Download and install automatically')).toBeTruthy()
     expect(api).toHaveBeenCalledTimes(1)
     const directory = screen.getByRole('textbox', { name: 'Install directory on the ComfyUI host' })
@@ -106,6 +109,7 @@ it('only saves the host executable after confirmation', async () => {
 it('cancels the current download while the install request is still pending', async () => {
   const api = mount({ ...stopped, install_dir: '/mnt/tela' })
   fireEvent.click(await screen.findByText('Update'))
+  fireEvent.click(await screen.findByText('Upstream'))
   await screen.findByText('Download and install automatically')
   let finish!: (response: Response) => void
   const install = new Promise<Response>(resolve => { finish = resolve })
@@ -133,6 +137,7 @@ it.each([false, true])('uses Comfy confirmation before reinstalling (accept=%s)'
   const api = mount({ ...stopped, install_dir: '/mnt/old' }, 'zh', confirm)
   const confirmation = { current: accept ? '0.5.27' : '0.5.26', latest: 'v0.5.26', downgrade: accept }
   fireEvent.click(await screen.findByText('更新'))
+  fireEvent.click(await screen.findByText('上游完整版'))
   await screen.findByText('自动下载并安装')
   const directory = screen.getByRole('textbox', { name: '下载及安装目录（ComfyUI 主机）' })
   expect(directory.getAttribute('value')).toBe('/mnt/old')
@@ -184,6 +189,7 @@ it('links directly to the host package without requiring an install directory', 
   const filename = 'tela-linux-x86_64-cu128.tar.gz'
   mount({ ...stopped, release_files: { cu128: filename } })
   fireEvent.click(await screen.findByText('Update'))
+  fireEvent.click(await screen.findByText('Upstream'))
   const link = await screen.findByRole('link', { name: 'Manual download' })
   expect(link.getAttribute('href')).toBe(`https://github.com/sfumato-ai/tela/releases/download/v0.6.3/${filename}`)
   expect(link.getAttribute('target')).toBe('_blank')
@@ -193,7 +199,6 @@ it('distinguishes slim snapshots and stable releases and keeps unmatched package
   const api = mount({ ...stopped, install_dir: '/mnt/tela' })
   fireEvent.click(await screen.findByText('Update'))
   await screen.findByRole('dialog')
-  fireEvent.click(await screen.findByText('Slim CI (unofficial)'))
   await screen.findByText('Snapshot')
   expect(screen.getByText('Stable')).toBeTruthy()
   expect(screen.getByText('Download and install automatically').hasAttribute('disabled')).toBe(true)
@@ -210,6 +215,7 @@ it('distinguishes slim snapshots and stable releases and keeps unmatched package
 it('clears a timed-out install request when polling finds the download running', async () => {
   const api = mount({ ...stopped, install_dir: '/mnt/tela', executable: '/old/tela' })
   fireEvent.click(await screen.findByText('Update'))
+  fireEvent.click(await screen.findByText('Upstream'))
   api.mockRejectedValueOnce(new Error('fetch timeout'))
     .mockResolvedValueOnce(Response.json({ ...stopped, executable: '/old/tela', operation: 'install', percent: 58 }))
   fireEvent.click(await screen.findByText('Download and install automatically'))
@@ -217,12 +223,41 @@ it('clears a timed-out install request when polling finds the download running',
   expect(screen.queryByRole('alert')).toBeNull()
 })
 
-it('opens Slim CI first on a Windows host and allows switching to upstream', async () => {
-  mount({ ...stopped, release_files: { cu128: 'tela-windows-x86_64-cu128.zip' } })
-  fireEvent.click(await screen.findByText('Update'))
+it.each(['Install', 'Update'])('opens Slim CI first every time %s is clicked', async label => {
+  mount({ ...stopped, installed: label === 'Update', release_files: { cu128: filename } })
+  fireEvent.click(await screen.findByText(label))
   await screen.findByText('Snapshot')
   expect(screen.getByText('Slim CI (unofficial)').getAttribute('aria-pressed')).toBe('true')
   fireEvent.click(screen.getByText('Upstream'))
   await screen.findByText(selection.tag)
   expect(screen.queryByText('Snapshot')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+  fireEvent.click(await screen.findByText(label))
+  await screen.findByText('Snapshot')
+  expect(screen.getByText('Slim CI (unofficial)').getAttribute('aria-pressed')).toBe('true')
+})
+
+it('reuses each source across tabs and dialog opens and keeps the last successful refresh', async () => {
+  const releases = vi.fn()
+  mount(stopped, 'en', vi.fn(), releases)
+  fireEvent.click(await screen.findByText('Update'))
+  await screen.findByText('Snapshot')
+  fireEvent.click(screen.getByText('Upstream'))
+  await screen.findByText(selection.tag)
+  fireEvent.click(screen.getByText('Slim CI (unofficial)'))
+  expect(screen.getByText('Snapshot')).toBeTruthy()
+  expect(releases).toHaveBeenCalledTimes(2)
+  const refresh = screen.getByRole('button', { name: 'Refresh releases' })
+  releases.mockResolvedValueOnce(Response.json({ ...slimCatalog, releases: [{ ...slimCatalog.releases[0], tag: '2027-01-01' }] }))
+  fireEvent.click(refresh)
+  await screen.findByText('2027-01-01')
+  expect(releases).toHaveBeenLastCalledWith({ action: 'releases', source: 'slim', refresh: true })
+  releases.mockRejectedValueOnce(new Error('timeout'))
+  fireEvent.click(refresh)
+  await screen.findByRole('alert')
+  expect(screen.getByText('2027-01-01')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+  fireEvent.click(await screen.findByText('Update'))
+  expect(await screen.findByText('2027-01-01')).toBeTruthy()
+  expect(releases).toHaveBeenCalledTimes(4)
 })

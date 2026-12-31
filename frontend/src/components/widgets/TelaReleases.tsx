@@ -16,7 +16,7 @@ interface Props {
 
 export function TelaReleases({ app, source, disabled, install }: Props) {
   const t = useT()
-  const { catalog, error, retry } = useTelaReleases(app, source)
+  const { catalog, error, loading, retry } = useTelaReleases(app, source)
   const [tag, setTag] = useState('')
   const [filename, setFilename] = useState('')
   const release = catalog?.releases.find(row => row.tag === tag) ?? catalog?.releases[0]
@@ -28,8 +28,8 @@ export function TelaReleases({ app, source, disabled, install }: Props) {
         <a href={`https://github.com/${repo}/releases`} target="_blank" rel="noopener noreferrer">{repo}<ExternalLink /></a>
       </Button>
       {catalog?.sm && <span>{catalog.sm} · CUDA {catalog.driver}</span>}
-      <Button variant="ghost" size="icon" className="size-6" aria-label={t('tela.refresh')} onClick={retry}>
-        {catalog || error ? <RefreshCw /> : <LoaderCircle className="animate-spin" />}
+      <Button variant="ghost" size="icon" className="size-6" aria-label={t('tela.refresh')} disabled={loading} onClick={retry}>
+        {loading ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
       </Button>
     </div>
     {error && <span role="alert" className="break-words text-destructive">{error}</span>}

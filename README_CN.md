@@ -238,7 +238,7 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 
 **更新 Tela。** 停止引擎后点「更新」，选择[上游完整版](https://github.com/sfumato-ai/tela/releases)或[非官方 Windows 瘦身包](https://github.com/yolain/tela-slim-ci/releases)。瘦身包按上游正式版本和日期快照标记。自动安装按第一张可见显卡和驱动支持的 CUDA 版本匹配，CUDA 13.0 及以上优先 cu134，12.8 及以上可用 cu128。瘦身包还需要对应架构和运行库。安装器从本机 CUDA Toolkit、已有 Tela 或 Python 环境补齐同主版本的 cudart 和 cuBLASLt DLL，不包含可选 W4A4 插件。校验、解压和 Windows 启动检查成功后切换运行路径，并删除上一次自动安装的版本目录。手动配置或其他配置仍在使用的目录会保留。请将个人文件放在版本目录之外。无法匹配时，可选其他包并点「手动下载」，解压后在「进程路径」指定程序。
 
-Windows 默认显示瘦身版，依次从 [jsDelivr](https://cdn.jsdelivr.net/gh/yolain/tela-slim-ci@catalog/releases.json)、[GitHub Raw](https://raw.githubusercontent.com/yolain/tela-slim-ci/catalog/releases.json)、GitHub API 获取版本列表和 SHA-256。上游完整版直接查询 GitHub API。发布列表在 ComfyUI 进程内缓存 5 分钟，手动刷新可跳过缓存。GitHub API 遇到 403 或 429 时会暂停重试，并优先使用 24 小时内的缓存。若经常触发 API 限流，可在启动 ComfyUI 前设置环境变量 `EASY_MEDIA_TELA_GITHUB_TOKEN`，使用仅能读取公开仓库的令牌。令牌仅用于 GitHub API，不发送给安装包镜像。
+下载和更新弹窗默认显示瘦身版，Linux 请切换至上游完整版。瘦身版依次从 [jsDelivr](https://cdn.jsdelivr.net/gh/yolain/tela-slim-ci@catalog/releases.json)、[GitHub Raw](https://raw.githubusercontent.com/yolain/tela-slim-ci/catalog/releases.json)、GitHub API 获取版本列表和 SHA-256。上游完整版直接查询 GitHub API。弹窗按发布源分别将列表保存到浏览器的 sessionStorage，切换标签或重新打开时直接读取。手动刷新成功后更新缓存。ComfyUI 进程也会缓存列表 5 分钟，手动刷新可跳过缓存。GitHub API 遇到 403 或 429 时会暂停重试，并优先使用 24 小时内的缓存。若经常触发 API 限流，可在启动 ComfyUI 前设置环境变量 `EASY_MEDIA_TELA_GITHUB_TOKEN`，使用仅能读取公开仓库的令牌。令牌仅用于 GitHub API，不发送给安装包镜像。
 
 **通过 FastUse 加载底模。** 将 `easy telaLoader` 的第一个输出「Tela 服务配置」接到 `fast h3Loader` 的「开始加载」，再将 H3 的模型加载器直连多轨项目或先串接 LoRA。此时由 H3 选择单个底模，Tela Loader 提供文本编码器、双 VAE、Spark 和 Spectral 设置。直接运行多轨项目即可自动启动引擎，无需在面板手动启动。切换底模前请先停止引擎。引擎停止时，面板仍会显示可读取的本机版本。
 

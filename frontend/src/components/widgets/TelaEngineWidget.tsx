@@ -34,8 +34,7 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const [browsing, setBrowsing] = useState(false)
   const [directoryDraft, setDirectoryDraft] = useState<string>()
   const installDir = directoryDraft ?? status?.install_dir ?? ''
-  const [selectedSource, setSource] = useState<string>()
-  const source = selectedSource ?? (status?.release_files?.cu128?.endsWith('.zip') ? 'slim' : 'upstream')
+  const [source, setSource] = useState('slim')
   const [mirror, setMirror] = useState('github')
   const running = Boolean(status?.pid)
   const ready = status?.state === 'ready'
@@ -126,7 +125,8 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
         ) : (
           <Dialog open={open} onOpenChange={next => {
             setOpen(next)
-            if (!next) setBrowsing(false)
+            if (next) setSource('slim')
+            else setBrowsing(false)
           }}>
             <DialogTrigger asChild>
               <Button size="sm" variant="outline" className={actionClass} disabled={locked || running}>
@@ -156,7 +156,7 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
-                  {['upstream', 'slim'].map(id => (
+                  {['slim', 'upstream'].map(id => (
                     <Button key={id} size="sm" variant={source === id ? 'secondary' : 'outline'}
                       aria-pressed={source === id} onClick={() => setSource(id)}>{t(`tela.${id}`)}</Button>
                   ))}
