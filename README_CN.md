@@ -234,6 +234,8 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 3. 点 **启动**，或直接运行项目自动启动。面板显示进程号、版本和可用显存。更换权重或更新引擎前先停止当前进程。清理显存会保留进程。LoRA 在每次渲染时生效，强度为 0 时 会跳过该项，无需重启。
 4. 独立配置 `easy-media` 默认使用 `127.0.0.1:8766`，保存在 `~/.config/tela/profiles.json`（可用 `TELA_PROFILES_FILE` 覆盖）。安装包和临时文件使用所填目录，引擎安装到该目录的版本子目录。安装成功后会记住目录，更新时可修改。更改目录不会移动或删除旧版本。
 
+**分片权重**。将底模放在 `models/diffusion_models/MAGI-2/` 等一级子目录，文本编码器放在 `models/text_encoders/` 的一级子目录。目录中须有 `model.safetensors.index.json`、`diffusion_pytorch_model.safetensors.index.json` 或唯一的 `*.safetensors.index.json`，且 `weight_map` 引用的分片须全部存在。刷新模型列表后手动选择目录名。
+
 **更新 Tela。** 下载中断、文件大小不符或 SHA-256 校验失败时，安装器会清理临时文件并依次尝试其余下载源。点击「停止下载」可取消本次安装。当前版本等于或高于最新正式版时，ComfyUI 会先请求确认。确认后重新下载最新正式版，保留原安装目录并切换到新目录。
 
 **通过 FastUse 加载底模。** 将 `easy telaLoader` 的第一个输出「Tela 服务配置」接到 `fast h3Loader` 的「开始加载」，再将 H3 的模型加载器直连多轨项目或先串接 LoRA。此时由 H3 选择单个底模，Tela Loader 提供文本编码器、双 VAE、Spark 和 Spectral 设置。直接运行多轨项目即可自动启动引擎，无需在面板手动启动。切换底模前请先停止引擎。引擎停止时，面板仍会显示可读取的本机版本。

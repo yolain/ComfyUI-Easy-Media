@@ -738,3 +738,53 @@ def test_install_resumes_after_all_sources_fail(tela, install_root, monkeypatch)
     assert fetch.call_args.args[0].get_header("Range") == "bytes=32-"
     assert not partial.exists()
     assert (install_root / "v0.5.27-cu128/bin/tela.exe").read_bytes() == b"fixture"
+
+
+def test_sharded_components_reach_managed_service(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, control = tela
+    folders = sys.modules["folder_paths"]
+    monkeypatch.setattr(folders, "get_filename_list", lambda folder: [
+        str(p.relative_to(tmp_path / folder)) for p in (tmp_path / folder).rglob("*.safetensors")
+    ])
+    model = tmp_path / "diffusion_models/MAGI-2"
+    encoder = tmp_path / "text_encoders/Qwen"
+    for directory in (model, encoder):
+        directory.mkdir()
+        weights = {f"layer.{i}": f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)}
+        for key, filename in weights.items():
+            save_file({key: torch.zeros(1)}, directory / filename)
+        (directory / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
+    (model.parent / "model-00001-of-00041.safetensors").touch()
+    options = nodes.component_options()
+    assert model.name in options["diffusion_model"] and encoder.name in options["text_encoder"]
+    assert not any("-of-" in name for names in options.values() for name in names)
+    _, base = nodes.EasyTelaLoader.execute(model.name, encoder.name).values
+    engine = base["engine"]
+    assert engine["model_id"] == model.name
+    ready = Mock()
+    monkeypatch.setattr(sdk.service, "ensure_ready", ready)
+    control.control("start", {"components": engine["components"]})
+    client, model_id, _ = ready.call_args.args
+    assert model_id == model.name
+    args = sdk.service._serve_args(client.profile, client.endpoint)
+    assert args[args.index("--checkpoint") + 1] == str(model)
+    assert args[args.index("--text-encoder") + 1] == str(encoder)
+    (model / weights["layer.2"]).unlink()
+    assert model.name not in nodes.component_options()["diffusion_model"]
+    with pytest.raises(ValueError, match="diffusion_model"):
+        nodes.EasyTelaLoader.execute(model.name, encoder.name)
+
+
+@pytest.mark.parametrize("index", [None, "{", "{}", '{"weight_map": {}}',
+                                   '{"weight_map": {"w": "../h3.safetensors"}}',
+                                   '{"weight_map": {"w": ["part.safetensors"]}}'])
+def test_unusable_shard_directory_is_not_selectable(tela, tmp_path, index):
+    nodes = tela[0]
+    directory = tmp_path / "diffusion_models/incomplete"
+    directory.mkdir()
+    (directory / "part.safetensors").touch()
+    if index is not None:
+        (directory / "model.safetensors.index.json").write_text(index)
+    assert directory.name not in nodes.component_options()["diffusion_model"]
+    with pytest.raises(ValueError, match="diffusion_model"):
+        nodes.EasyTelaLoader.execute(directory.name)

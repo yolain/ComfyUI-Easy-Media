@@ -1,6 +1,7 @@
 """Native ComfyUI loaders for the shared Tela v1 descriptor."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -78,12 +79,12 @@ def component_options() -> dict[str, list[str]]:
     except (OSError, ValueError, TypeError) as exc:
         log.warning("Tela 无法检查默认权重 (%s)", exc)
         root = None
-    names = model_names("diffusion_models")
+    names = model_names("diffusion_models", root)
     first = AUTO if root and _default_diffusion(root, names) else "Select…"
     options = {"diffusion_model": [first, *names]}
     for key in _DEFAULT_WEIGHTS:
         first = AUTO if root and _has_default(key, root) else "Select…"
-        options[key] = [first, *model_names(COMPONENTS[key])]
+        options[key] = [first, *model_names(COMPONENTS[key], root)]
     return options
 
 
@@ -155,13 +156,67 @@ def local_profile() -> dict:
     return p
 
 
-def model_names(folder: str) -> list[str]:
+_SHARDED_FOLDERS = {"diffusion_models", "text_encoders"}
+_SHARD = re.compile(r"-\d+-of-\d+\.safetensors$", re.I)
+
+
+def _shard_map(directory: Path) -> dict[str, str] | None:
+    # Match Tela's index priority. Never treat an arbitrary folder of weights as a model.
+    try:
+        indexes = {p.name: p for p in directory.iterdir()
+                   if p.name.lower().endswith(".safetensors.index.json") and p.is_file()}
+        index = (indexes.get("diffusion_pytorch_model.safetensors.index.json")
+                 or indexes.get("model.safetensors.index.json"))
+        if index is None:
+            if len(indexes) != 1:
+                return None
+            index = next(iter(indexes.values()))
+        data = json.loads(index.read_text(encoding="utf-8"))
+        weights = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(weights, dict) or not weights:
+            return None
+        if not all(isinstance(name, str) and name.endswith(".safetensors") for name in weights.values()):
+            return None
+        for name in set(weights.values()):
+            if (re.search(r"[:\\\x00]", name) or Path(name).is_absolute() or ".." in Path(name).parts
+                    or not (directory / name).is_file()):
+                return None
+        return weights
+    except (OSError, ValueError, RecursionError) as exc:
+        log.warning("Tela 无法读取分片索引 %s (%s)", directory, exc)
+        return None
+
+
+def _single_files(folder: str) -> list[str]:
     import folder_paths
 
-    # HTTP model IDs and LoRA options must be bare filenames.
     return [name for name in folder_paths.get_filename_list(folder)
             if name.lower().endswith(".safetensors")
-            and (folder not in ("diffusion_models", "loras") or Path(name).name == name)]
+            and (folder not in ("diffusion_models", "loras") or Path(name).name == name)
+            and (folder not in _SHARDED_FOLDERS or not _SHARD.search(name))]
+
+
+def model_names(folder: str, root: Path | None = None) -> list[str]:
+    import folder_paths
+
+    files = _single_files(folder)
+    if folder not in _SHARDED_FOLDERS:
+        return files
+    base = (root or Path(folder_paths.models_dir)) / folder
+    directories = set()
+    shards = set()
+    for path in base.glob("*"):
+        if not path.is_dir() or path.name in (AUTO, "Select…"):
+            continue
+        try:
+            asset(path.name)
+        except ValueError:
+            continue  # Tela's HTTP API only accepts bare model IDs.
+        weights = _shard_map(path)
+        if weights:
+            directories.add(path.name)
+            shards.update(str(Path(path.name) / name) for name in set(weights.values()))
+    return sorted(directories | (set(files) - shards))
 
 
 def resolve_components(p: dict, components: dict) -> dict:
@@ -169,7 +224,7 @@ def resolve_components(p: dict, components: dict) -> dict:
         raise TelaError("Tela 本机模型配置无效")
     if components.get("diffusion_model") != AUTO:
         return components
-    name = _default_diffusion(Path(p["models_dir"]), model_names("diffusion_models"))
+    name = _default_diffusion(Path(p["models_dir"]), _single_files("diffusion_models"))
     if not name:
         raise ValueError("Tela 未找到 diffusion_model 默认权重，请手动选择文件")
     return dict(components, diffusion_model=name)
@@ -187,7 +242,15 @@ def bind_components(p: dict, components: dict) -> dict:
             if not _has_default(key, Path(p["models_dir"])):
                 raise ValueError(f"Tela 未找到 {key} 默认权重，请手动选择文件")
             continue
-        if not isinstance(name, str) or name not in model_names(folder):
+        if isinstance(name, str) and folder in _SHARDED_FOLDERS and Path(name).name == name and name:
+            directory = Path(p["models_dir"]) / folder / name
+            if directory.is_dir():
+                asset(name)
+                if name in (AUTO, "Select…") or not _shard_map(directory):
+                    raise ValueError(f"Tela {key} 分片索引无效或分片缺失，请重新选择")
+                paths[key] = str(directory)
+                continue
+        if not isinstance(name, str) or name not in _single_files(folder):
             raise ValueError(f"Tela 请重新选择 {key}")
         path = Path(folder_paths.get_full_path_or_raise(folder, name)).resolve()
         if key == "diffusion_model":
@@ -233,6 +296,11 @@ def apply_service_config(engine: dict, config: dict) -> dict:
 def _keys(path: Path) -> list[str]:
     from safetensors import SafetensorError, safe_open
 
+    if path.is_dir():
+        weights = _shard_map(path)
+        if not weights:
+            raise ValueError(f"Tela {path.name} 分片索引无效或分片缺失")
+        return list(weights)
     try:
         with safe_open(str(path), framework="pt", device="cpu") as weights:
             return weights.keys()
