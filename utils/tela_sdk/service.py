@@ -25,6 +25,7 @@ if os.name == "nt":
 else:
     import fcntl
 
+from .cuda_runtime import process_env
 from .client import MIN_VERSION, Client, HTTPError, TelaError, log, supports_version
 
 
@@ -111,8 +112,7 @@ def _temp_root() -> Path:
 
 
 def _binary_version(exe: Path, timeout: float) -> str:
-    env = os.environ.copy()
-    env.pop("TELA_API_KEY", None)
+    env = process_env(exe)
     version = subprocess.run(
         [str(exe), "--version"], capture_output=True, env=env, timeout=timeout,
         stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -152,8 +152,7 @@ def _launch(client: Client, deadline: float) -> subprocess.Popen:
         raise TelaError("请将 Tela executable 设为安装目录、bin 目录或可执行文件的绝对路径，并检查执行权限")
     args = _serve_args(p, client.endpoint)
     listen = urlsplit(client.endpoint).netloc
-    env = os.environ.copy()
-    env.pop("TELA_API_KEY", None)
+    env = process_env(exe)
     if client.key:
         env["TELA_API_KEY"] = client.key
     try:

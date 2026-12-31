@@ -1,5 +1,7 @@
 import { useState } from 'react'
-import { AlertCircle, Cpu, Download, ExternalLink, FolderCog, FolderOpen, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
+import { AlertCircle, Cpu, Download, FolderCog, FolderOpen, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
+import { TelaReleases } from '@/components/widgets/TelaReleases'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -32,10 +34,8 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const [browsing, setBrowsing] = useState(false)
   const [directoryDraft, setDirectoryDraft] = useState<string>()
   const installDir = directoryDraft ?? status?.install_dir ?? ''
-  const [cuda, setCuda] = useState('cu128')
+  const [source, setSource] = useState('upstream')
   const [mirror, setMirror] = useState('github')
-  const filename = status?.release_files?.[cuda]
-  const releasePage = 'https://github.com/sfumato-ai/tela/releases/latest'
   const running = Boolean(status?.pid)
   const ready = status?.state === 'ready'
   const locked = !status || Boolean(operation)
@@ -123,52 +123,42 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
             <Square />{t('tela.cancelDownload')}
           </Button>
         ) : (
-          <Popover open={open} onOpenChange={next => {
+          <Dialog open={open} onOpenChange={next => {
             setOpen(next)
             if (!next) setBrowsing(false)
           }}>
-            <PopoverTrigger asChild>
+            <DialogTrigger asChild>
               <Button size="sm" variant="outline" className={actionClass} disabled={locked || running}>
                 <Download />{installLabel}
               </Button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="grid w-80 gap-3 p-4 text-xs">
-              {browsing ? (
+            </DialogTrigger>
+            <DialogContent aria-describedby={undefined} className="max-h-[90vh] w-[95vw] max-w-xl gap-3 overflow-y-auto text-xs text-foreground">
+              <DialogTitle>{t('tela.latest')}</DialogTitle>
+              {browsing && (
                 <TelaFolderPicker app={app} initialPath={installDir.trim()} onClose={path => {
                   if (path) setDirectoryDraft(path)
                   setBrowsing(false)
                 }} />
-              ) : (
-                <>
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-medium">{t('tela.latest')}</span>
-                    <Button asChild variant="link" size="sm" className="h-6 shrink-0 gap-1 p-0 text-xs">
-                      <a href={filename ? `${releasePage}/download/${encodeURIComponent(filename)}` : releasePage}
-                        target="_blank" rel="noopener noreferrer" title={filename ?? 'GitHub'}>
-                        {t('tela.manualDownload')}<ExternalLink className="size-3" />
-                      </a>
+              )}
+              <div hidden={browsing} className={browsing ? undefined : "grid min-w-0 gap-3"}>
+                <div className="grid gap-1.5">
+                  <span className="text-muted-foreground">{t('tela.installDir')}</span>
+                  <div className="flex items-center gap-1.5">
+                    <Input aria-label={t('tela.installDir')} value={installDir} required
+                      placeholder={t('tela.installDirHint')} disabled={locked || running}
+                      autoComplete="off" spellCheck={false}
+                      onChange={event => setDirectoryDraft(event.target.value)} />
+                    <Button size="icon" variant="outline" className="shrink-0" disabled={locked || running}
+                      title={t('tela.browse')} aria-label={t('tela.browse')} onClick={() => setBrowsing(true)}>
+                      <FolderOpen />
                     </Button>
                   </div>
-                  <div className="grid gap-1.5">
-                    <span className="text-muted-foreground">{t('tela.installDir')}</span>
-                    <div className="flex items-center gap-1.5">
-                      <Input aria-label={t('tela.installDir')} value={installDir} required
-                        placeholder={t('tela.installDirHint')} disabled={locked || running}
-                        autoComplete="off" spellCheck={false}
-                        onChange={event => setDirectoryDraft(event.target.value)} />
-                      <Button size="icon" variant="outline" className="shrink-0" disabled={locked || running}
-                        title={t('tela.browse')} aria-label={t('tela.browse')} onClick={() => setBrowsing(true)}>
-                        <FolderOpen />
-                      </Button>
-                    </div>
-                  </div>
-                  <Select value={cuda} onValueChange={setCuda}>
-                    <SelectTrigger aria-label="CUDA"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="cu128">CUDA 12.8</SelectItem>
-                      <SelectItem value="cu134">CUDA 13.4</SelectItem>
-                    </SelectContent>
-                  </Select>
+                </div>
+                <div className="flex items-center gap-2">
+                  {['upstream', 'slim'].map(id => (
+                    <Button key={id} size="sm" variant={source === id ? 'secondary' : 'outline'}
+                      aria-pressed={source === id} onClick={() => setSource(id)}>{t(`tela.${id}`)}</Button>
+                  ))}
                   <Select value={mirror} onValueChange={setMirror}>
                     <SelectTrigger aria-label={t('tela.source')}><SelectValue /></SelectTrigger>
                     <SelectContent>
@@ -176,14 +166,17 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
                       <SelectItem value="gh-proxy">{t('tela.cnMirror')}</SelectItem>
                     </SelectContent>
                   </Select>
-                  <Button size="sm" disabled={locked || running || !installDir.trim()} onClick={async () => {
+                </div>
+                <TelaReleases key={source} app={app} source={source} disabled={locked || running || !installDir.trim()}
+                  install={async (tag, filename) => {
                     setOpen(false)
-                    if (await run('install', { cuda, mirror, install_dir: installDir.trim() })) setDirectoryDraft(undefined)
-                  }}>{installLabel}</Button>
-                </>
-              )}
-            </PopoverContent>
-          </Popover>
+                    if (await run('install', { source, tag, filename, mirror, install_dir: installDir.trim() })) {
+                      setDirectoryDraft(undefined)
+                    }
+                  }} />
+              </div>
+            </DialogContent>
+          </Dialog>
         )}
       </div>
     </div>

@@ -20,7 +20,8 @@ from urllib.request import Request, urlopen
 
 from packaging.version import Version
 
-from .client import PREVIEW_VERSION, TelaError, log
+from . import cuda_runtime
+from .client import PREVIEW_VERSION, TelaError, log, supports_version
 from .loader import configure
 from .profiles import resolve_install_dir
 
@@ -38,6 +39,96 @@ def release_filenames() -> dict[str, str]:
         return {}
     suffix = "zip" if system == "Windows" else "tar.gz"
     return {cuda: f"tela-{system.lower()}-x86_64-{cuda}.{suffix}" for cuda in ("cu128", "cu134")}
+
+
+REPOS = {"upstream": REPO, "slim": "yolain/tela-slim-ci"}
+_VERSION = re.compile(r"v\d+\.\d+\.\d+")
+_SNAPSHOT = re.compile(r"\d{4}-\d{2}-\d{2}(?:-\d{6})?")
+
+
+def _github(source: str, endpoint: str) -> dict | list:
+    request = Request(f"https://api.github.com/repos/{REPOS[source]}/releases{endpoint}",
+                      headers={"User-Agent": "EasyMedia"})
+    with urlopen(request, timeout=20) as response:
+        return json.loads(response.read(12_000_000))
+
+
+def _packages(source: str, release: dict) -> list[dict]:
+    tag = release["tag_name"]
+    stable = bool(_VERSION.fullmatch(tag))
+    if release.get("draft") or release.get("prerelease"):
+        return []
+    if stable:
+        if Version(tag) < PREVIEW_VERSION:
+            return []
+    elif source != "slim" or not _SNAPSHOT.fullmatch(tag):
+        return []
+    prefix = re.escape(tag) + "-" if stable else ""
+    pattern = (rf"tela-slim-{prefix}\d{{8}}-\d{{6}}-(cu128|cu134)-(sm\d+)\.tar\.xz"
+               if source == "slim" else r"tela-(windows|linux)-x86_64-(cu128|cu134)\.(zip|tar\.gz)")
+    packages = []
+    for item in release["assets"]:
+        name = item["name"]
+        match = re.fullmatch(pattern, name)
+        if not match or not re.fullmatch(r"sha256:[0-9a-f]{64}", item.get("digest") or ""):
+            continue
+        if source == "slim":
+            cuda, sm = match.groups()
+            system = "windows"
+        else:
+            system, cuda, _ = match.groups()
+            sm = ""
+        packages.append(dict(name=name, cuda=cuda, sm=sm, system=system, size=item["size"],
+                             digest=item["digest"], repo=REPOS[source],
+                             url=f"https://github.com/{REPOS[source]}/releases/download/{tag}/{name}"))
+    return packages
+
+
+def _compatible(source: str, previous: str) -> tuple[str, int, list[str]]:
+    sm, driver = cuda_runtime.hardware()
+    choices = []
+    if release_filenames() and sm:
+        for cuda, minimum in (("cu134", 13000), ("cu128", 12080)):
+            if driver < minimum:
+                continue
+            if source == "slim":
+                if platform.system() != "Windows" or len(cuda_runtime.runtime_files(cuda, previous)) != 2:
+                    continue
+            elif sm not in ("sm86", "sm89", "sm120", "sm121"):
+                continue
+            choices.append(cuda)
+    return sm, driver, choices
+
+
+def _recommended(packages: list[dict], hardware: tuple[str, int, list[str]]) -> str:
+    sm, _, choices = hardware
+    return next((p["name"] for cuda in choices for p in packages if p["cuda"] == cuda
+                 and p["system"] == platform.system().lower() and p["sm"] in ("", sm)), "")
+
+
+def releases(source: str, previous: str) -> dict:
+    if source not in REPOS:
+        raise ValueError("未知 Tela 发布源")
+    hardware = _compatible(source, previous)
+    rows = []
+    for release in _github(source, "?per_page=30"):
+        packages = _packages(source, release)
+        if packages:
+            tag = release["tag_name"]
+            rows.append(dict(tag=tag, stable=bool(_VERSION.fullmatch(tag)), packages=packages,
+                             recommended=_recommended(packages, hardware), date=release.get("published_at", "")[:10]))
+    sm, driver, _ = hardware
+    return dict(releases=rows, sm=sm, driver=f"{driver // 1000}.{driver % 1000 // 10}" if driver else "")
+
+
+def selected_asset(source: str, tag: str, filename: str, previous: str) -> dict:
+    if source not in REPOS or not (_VERSION.fullmatch(tag) or _SNAPSHOT.fullmatch(tag)):
+        raise ValueError("无效的 Tela 发布版本")
+    release = _github(source, "/tags/" + tag)
+    packages = _packages(source, release)
+    if release["tag_name"] != tag or not filename or filename != _recommended(packages, _compatible(source, previous)):
+        raise TelaError("Tela 安装包已变更或与本机 GPU、CUDA 运行库不匹配，请刷新列表")
+    return next(p for p in packages if p["name"] == filename)
 
 
 def release_asset(cuda: str) -> tuple[str, dict]:
@@ -69,10 +160,10 @@ def unpack(archive: Path, stage: Path) -> Path:
             package.extractall(stage)
         binary = stage / "bin" / "tela.exe"
     else:
-        with tarfile.open(archive, "r:gz") as package:
+        with tarfile.open(archive, "r:*") as package:
             package.extractall(stage, filter="data")
-        binary = stage / "bin" / "tela"
-    if not binary.is_file() or (archive.suffix != ".zip" and not os.access(binary, os.X_OK)):
+        binary = stage / "bin" / ("tela.exe" if archive.suffix == ".xz" else "tela")
+    if not binary.is_file() or (binary.suffix != ".exe" and not os.access(binary, os.X_OK)):
         raise TelaError("Tela 安装包缺少可执行文件")
     return binary
 
@@ -125,7 +216,7 @@ def _download(archive: Path, tag: str, item: dict, mirror: str, progress: Callab
     if type(expected) is not int or expected <= 0:
         raise TelaError("GitHub 返回的安装包大小无效")
     for source in sources:
-        url = f"{MIRRORS[source]}https://github.com/{REPO}/releases/download/{tag}/{archive.name}"
+        url = f"{MIRRORS[source]}https://github.com/{item.get('repo', REPO)}/releases/download/{tag}/{archive.name}"
         for attempt in range(_ATTEMPTS):
             offset = archive.stat().st_size if archive.exists() else 0
             progress(offset * 99 // expected)
@@ -165,19 +256,25 @@ def _download(archive: Path, tag: str, item: dict, mirror: str, progress: Callab
 def install(
     cuda: str, mirror: str, progress: Callable[[int], None],
     current_version: str | None, install_dir: object, confirmation: object = None,
+    *, source: str = "upstream", tag: str = "", filename: str = "", previous: str = "",
 ) -> dict | None:
     if mirror not in MIRRORS:
         raise ValueError("无效的 GitHub 下载源")
     root = resolve_install_dir(install_dir)
     progress(0)
-    tag, item = release_asset(cuda)
+    if tag or filename or source != "upstream":
+        item = selected_asset(source, tag, filename, previous)
+        cuda = item["cuda"]
+    else:
+        tag, item = release_asset(cuda)
     progress(0)
-    destination = root / f"{tag}-{cuda}"
+    label = f"slim-{tag}-{cuda}-{item['sm']}" if source == "slim" else f"{tag}-{cuda}"
+    destination = root / label
     if (destination / ".installing").exists():
         raise TelaError(f"Tela 正在安装或上次安装中断，请确认没有安装任务后移走残留目录：{destination}")
-    current = Version(current_version) if current_version else None
-    latest = Version(tag)
-    if current is not None and current >= latest:
+    current = Version(current_version) if current_version and not _SNAPSHOT.fullmatch(current_version) else None
+    latest = Version(tag) if _VERSION.fullmatch(tag) else None
+    if current is not None and latest is not None and current >= latest:
         # Recheck both versions after the dialog so a stale confirmation cannot authorize another release.
         prompt = dict(current=current_version, latest=tag, downgrade=current > latest)
         if confirmation != prompt:
@@ -187,7 +284,7 @@ def install(
     root.mkdir(parents=True, exist_ok=True)
     # Never adopt or overwrite files that already exist in a user-selected folder.
     if destination.exists() or destination.is_symlink():
-        destination = root / f"{tag}-{cuda}-{secrets.token_hex(6)}"
+        destination = root / f"{label}-{secrets.token_hex(6)}"
     with tempfile.TemporaryDirectory(dir=root) as directory:
         archive = Path(directory) / item["name"]
         # Keep incomplete transfers across install attempts, keyed by the trusted release digest.
@@ -206,7 +303,7 @@ def install(
         progress(99)
         # On Windows scanners can hold open files in the extracted tree, which
         # prevents renaming its parent. Publish the profile only after extraction.
-        direct = archive.suffix == ".zip"
+        direct = archive.suffix in (".zip", ".xz")
         stage = destination if direct else Path(directory) / "stage"
         stage.mkdir()
         marker = stage / ".installing"
@@ -215,6 +312,16 @@ def install(
             if direct:
                 marker.touch(exist_ok=False)
             binary = unpack(archive, stage)
+            if filename or os.name == "nt":
+                cuda_runtime.complete_runtime(binary, cuda, previous)
+            if filename and binary.suffix == ".exe":
+                from .service import installed_version
+
+                actual = installed_version(binary)
+                if not supports_version(actual):
+                    raise TelaError("Tela 启动检查失败，请检查 CUDA 运行库或选择上游完整包")
+                if latest is not None and Version(actual) != latest:
+                    raise TelaError(f"Tela 安装包版本 {actual} 与所选版本 {tag} 不一致")
             progress(100)
             if direct:
                 marker.unlink()

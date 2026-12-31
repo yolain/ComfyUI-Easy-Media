@@ -77,6 +77,8 @@ def _browse_install_dir(value: object) -> dict:
 
 def control(action: str, data: dict) -> dict:
     global _operation, _install_id, _percent, _install_snapshot
+    if action == "releases":
+        return installer.releases(data.get("source", "upstream"), status()["executable"])
     if action == "browse":
         return _browse_install_dir(data.get("path", ""))
     if action == "cancel":
@@ -110,6 +112,8 @@ def control(action: str, data: dict) -> dict:
             confirmation = installer.install(
                 data.get("cuda", "cu128"), data.get("mirror", "github"), _progress,
                 current["installed_version"], data.get("install_dir"), data.get("confirmation"),
+                source=data.get("source", "upstream"), tag=data.get("tag", ""),
+                filename=data.get("filename", ""), previous=current["executable"],
             )
         elif action == "start":
             p = local_profile()

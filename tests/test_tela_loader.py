@@ -788,3 +788,82 @@ def test_unusable_shard_directory_is_not_selectable(tela, tmp_path, index):
     assert directory.name not in nodes.component_options()["diffusion_model"]
     with pytest.raises(ValueError, match="diffusion_model"):
         nodes.EasyTelaLoader.execute(directory.name)
+
+
+def test_slim_catalog_and_install(tela, tmp_path, monkeypatch, install_root):
+    import tarfile
+
+    control = tela[-1]
+    installer = control.installer
+    runtime = installer.cuda_runtime
+    monkeypatch.setattr(control.service, "installed_version", lambda exe: "0.6.3")
+    monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(runtime, "hardware", lambda: ("sm89", 13040))
+    toolkit = tmp_path / "CUDA"
+    monkeypatch.setenv("CUDA_PATH", str(toolkit))
+    (toolkit / "bin").mkdir(parents=True)
+    for name in ("cudart64_12.dll", "cublasLt64_12.dll"):
+        (toolkit / "bin" / name).write_bytes(b"runtime")
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:xz") as archive:
+        for name, data in [("bin/tela.exe", b"test"), ("BUILD_INFO.txt", b"CUDA=cu128")]:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    data = raw.getvalue()
+    stamp = "20261231-122241"
+    def release(tag, label):
+        return dict(tag_name=tag, assets=[
+            dict(name=f"tela-slim-{label}-{cuda}-{sm}.tar.xz", size=len(data),
+                 digest="sha256:" + hashlib.sha256(data).hexdigest())
+            for cuda in ("cu128", "cu134") for sm in ("sm86", "sm89")])
+    snapshot = release("2026-12-31", stamp)
+    stable = release("v0.6.3", "v0.6.3-" + stamp)
+    monkeypatch.setattr(installer, "_github", lambda source, path: [snapshot, stable] if path.startswith("?") else snapshot)
+    rows = control.control("releases", {"source": "slim"})["releases"]
+    assert [row["stable"] for row in rows] == [False, True]
+    assert rows[0]["recommended"] == f"tela-slim-{stamp}-cu128-sm89.tar.xz"
+    options = dict(source="slim", tag=rows[0]["tag"], filename=rows[0]["recommended"], install_dir=str(install_root))
+    with pytest.raises(installer.TelaError, match="GPU"):
+        control.control("install", dict(options, filename=options["filename"].replace("sm89", "sm86")))
+    def download(url, timeout):
+        assert url == "https://github.com/yolain/tela-slim-ci/releases/download/2026-12-31/" + options["filename"]
+        return io.BytesIO(data)
+    monkeypatch.setattr(installer, "urlopen", download)
+    result = control.control("install", options)
+    binary = Path(result["executable"])
+    assert binary.read_bytes() == b"test"
+    for name in ("cudart64_12.dll", "cublasLt64_12.dll"):
+        assert (binary.parent / name).read_bytes() == b"runtime"
+    (binary.parent / "cudart64_12.dll").unlink()
+    assert runtime.process_env(binary)["PATH"].startswith(str(toolkit / "bin"))
+    monkeypatch.setattr(installer, "_github", lambda source, path: stable)
+    monkeypatch.setattr(control.service, "installed_version", lambda exe: "0.6.2")
+    monkeypatch.setattr(installer, "urlopen", lambda url, timeout: io.BytesIO(data))
+    with pytest.raises(installer.TelaError, match="不一致"):
+        control.control("install", dict(options, tag=rows[1]["tag"], filename=rows[1]["recommended"]))
+    assert control.status()["executable"] == str(binary)
+    assert not (install_root / "slim-v0.6.3-cu128-sm89").exists()
+    monkeypatch.setattr(installer, "_github", lambda source, path: [snapshot] if path.startswith("?") else snapshot)
+    monkeypatch.setattr(runtime, "runtime_files", lambda *args: {})
+    assert not control.control("releases", {"source": "slim"})["releases"][0]["recommended"]
+    with pytest.raises(installer.TelaError, match="GPU"):
+        control.control("install", options)
+    assert control.status()["executable"] == str(binary)
+
+
+@pytest.mark.parametrize("sm,driver,expected", [
+    ("sm89", 12070, ""), ("sm86", 12080, "cu128"), ("sm120", 13000, "cu134"), ("sm75", 13040, ""),
+])
+def test_upstream_automatic_package_selection(tela, monkeypatch, sm, driver, expected):
+    installer = tela[-1].installer
+    monkeypatch.setattr(installer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(installer.cuda_runtime, "hardware", lambda: (sm, driver))
+    names = installer.release_filenames()
+    assets = [dict(name=name, size=42, digest="sha256:" + "a" * 64) for name in names.values()]
+    monkeypatch.setattr(installer, "_github", lambda source, endpoint: [dict(tag_name="v0.6.3", assets=assets)])
+    row = installer.releases("upstream", "")["releases"][0]
+    assert row["recommended"] == names.get(expected, "")
+    assert row["stable"]

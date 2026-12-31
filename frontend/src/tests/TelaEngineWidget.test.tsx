@@ -7,10 +7,28 @@ const components = { diffusion_model: 'h3.safetensors', text_encoder: 'auto', vi
 const stopped = { installed: true, state: 'stopped', operation: '' }
 const ready = { ...stopped, state: 'ready', pid: 42, version: '0.5.26', free: 8192, total: 24576 }
 
+const filename = 'tela-linux-x86_64-cu128.tar.gz'
+const selection = { source: 'upstream', tag: 'v0.6.3', filename }
+const catalog = { sm: 'sm89', driver: '12.8', releases: [{
+  tag: selection.tag, stable: true, recommended: filename,
+  packages: [{ name: filename, size: 1000000, url: `https://github.com/sfumato-ai/tela/releases/download/v0.6.3/${filename}` }],
+}] }
+
+const slimName = 'tela-slim-20261231-122241-cu134-sm89.tar.xz'
+const slimCatalog = { ...catalog, releases: [
+  { tag: '2026-12-31', stable: false, recommended: '',
+    packages: [{ name: slimName, size: 55000000, url: `https://github.com/yolain/tela-slim-ci/releases/download/2026-12-31/${slimName}` }] },
+  { tag: 'v0.6.4', stable: true, recommended: '', packages: catalog.releases[0].packages },
+] }
+
 function mount(initial: object, locale = 'en', confirm = vi.fn()) {
   const fetchApi = vi.fn().mockResolvedValueOnce(Response.json(initial))
   const props = {
-    app: { api: { fetchApi }, extensionManager: { dialog: { confirm } }, ui: { settings: { settingsValues: { 'Comfy.Locale': locale } } } },
+    app: { api: { fetchApi: (url: string, init: RequestInit) => {
+      const body = init.body && JSON.parse(String(init.body))
+      if (body?.action === 'releases') return Promise.resolve(Response.json(body.source === 'slim' ? slimCatalog : catalog))
+      return fetchApi(url, init)
+    } }, extensionManager: { dialog: { confirm } }, ui: { settings: { settingsValues: { 'Comfy.Locale': locale } } } },
     node: { widgets: Object.entries({ ...components, engine: 'local', spectral: 'off' }).map(([name, value]) => ({ name, value })) },
   } as unknown as ReactWidgetProps<string>
   render(<TelaEngineWidget {...props} />)
@@ -57,17 +75,17 @@ describe('TelaEngineWidget', () => {
     const api = mount({ ...stopped, installed: false })
     await screen.findByText('Not configured')
     fireEvent.click(screen.getByText('Install'))
-    expect(await screen.findByText('Latest Tela release')).toBeTruthy()
+    expect(await screen.findByText('Download and install automatically')).toBeTruthy()
     expect(api).toHaveBeenCalledTimes(1)
     const directory = screen.getByRole('textbox', { name: 'Install directory on the ComfyUI host' })
     expect(directory.getAttribute('value')).toBe('')
-    expect(screen.getAllByText('Install').at(-1)!.hasAttribute('disabled')).toBe(true)
+    expect(screen.getByText('Download and install automatically').hasAttribute('disabled')).toBe(true)
     fireEvent.change(directory, { target: { value: '  D:\\AI Tools\\Tela  ' } })
     api.mockResolvedValueOnce(Response.json({ error: 'Checksum failed' }, { status: 400 }))
       .mockResolvedValueOnce(Response.json({ ...stopped, installed: false }))
-    fireEvent.click(screen.getAllByText('Install').at(-1)!)
+    fireEvent.click(screen.getByText('Download and install automatically'))
     expect((await screen.findByRole('alert')).textContent).toContain('Checksum failed')
-    expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'install', cuda: 'cu128', mirror: 'github', install_dir: 'D:\\AI Tools\\Tela' })
+    expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'install', ...selection, mirror: 'github', install_dir: 'D:\\AI Tools\\Tela' })
   })
 })
 
@@ -88,7 +106,7 @@ it('only saves the host executable after confirmation', async () => {
 it('cancels the current download while the install request is still pending', async () => {
   const api = mount({ ...stopped, install_dir: '/mnt/tela' })
   fireEvent.click(await screen.findByText('Update'))
-  await screen.findByText('Latest Tela release')
+  await screen.findByText('Download and install automatically')
   let finish!: (response: Response) => void
   const install = new Promise<Response>(resolve => { finish = resolve })
   const active = { ...stopped, operation: 'install', percent: 33, install_id: 'current' }
@@ -97,7 +115,7 @@ it('cancels the current download while the install request is still pending', as
     .mockResolvedValueOnce(Response.json(active))
     .mockResolvedValueOnce(Response.json({ ...active, operation: 'cancel' }))
     .mockResolvedValueOnce(Response.json(stopped))
-  fireEvent.click(screen.getAllByText('Update').at(-1)!)
+  fireEvent.click(screen.getByText('Download and install automatically'))
   await waitFor(() => expect(api).toHaveBeenCalledTimes(3))
   expect(screen.queryByRole('alert')).toBeNull()
   await screen.findByText('Installing 33%', {}, { timeout: 2500 })
@@ -115,21 +133,21 @@ it.each([false, true])('uses Comfy confirmation before reinstalling (accept=%s)'
   const api = mount({ ...stopped, install_dir: '/mnt/old' }, 'zh', confirm)
   const confirmation = { current: accept ? '0.5.27' : '0.5.26', latest: 'v0.5.26', downgrade: accept }
   fireEvent.click(await screen.findByText('更新'))
-  await screen.findByText('Tela 最新正式版')
+  await screen.findByText('自动下载并安装')
   const directory = screen.getByRole('textbox', { name: '下载及安装目录（ComfyUI 主机）' })
   expect(directory.getAttribute('value')).toBe('/mnt/old')
   fireEvent.change(directory, { target: { value: '/mnt/new' } })
   api.mockResolvedValueOnce(Response.json({ ...stopped, confirmation }))
   if (accept) api.mockResolvedValueOnce(Response.json(stopped))
   api.mockResolvedValueOnce(Response.json(stopped))
-  fireEvent.click(screen.getAllByText('更新').at(-1)!)
+  fireEvent.click(screen.getByText('自动下载并安装'))
   await waitFor(() => expect(confirm).toHaveBeenCalledWith({
-    title: 'Tela 更新', message: expect.stringContaining(accept ? '降级到 v0.5.26' : '已是最新版本'),
+    title: 'Tela 更新', message: expect.stringContaining(accept ? '降级到 v0.5.26' : '当前版本为'),
   }))
   await screen.findByText('已停止')
   const posts = api.mock.calls.filter(([, init]) => init.method === 'POST')
   expect(posts).toHaveLength(accept ? 2 : 1)
-  if (accept) expect(JSON.parse(posts[1][1].body)).toEqual({ action: 'install', cuda: 'cu128', mirror: 'github', install_dir: '/mnt/new', confirmation })
+  if (accept) expect(JSON.parse(posts[1][1].body)).toEqual({ action: 'install', ...selection, mirror: 'github', install_dir: '/mnt/new', confirmation })
 })
 
 it('browses host drives and folders without starting an install until confirmed', async () => {
@@ -166,7 +184,25 @@ it('links directly to the host package without requiring an install directory', 
   const filename = 'tela-linux-x86_64-cu128.tar.gz'
   mount({ ...stopped, release_files: { cu128: filename } })
   fireEvent.click(await screen.findByText('Update'))
-  const link = screen.getByRole('link', { name: 'Manual download' })
-  expect(link.getAttribute('href')).toBe(`https://github.com/sfumato-ai/tela/releases/latest/download/${filename}`)
+  const link = await screen.findByRole('link', { name: 'Manual download' })
+  expect(link.getAttribute('href')).toBe(`https://github.com/sfumato-ai/tela/releases/download/v0.6.3/${filename}`)
   expect(link.getAttribute('target')).toBe('_blank')
+})
+
+it('distinguishes slim snapshots and stable releases and keeps unmatched packages manual', async () => {
+  const api = mount({ ...stopped, install_dir: '/mnt/tela' })
+  fireEvent.click(await screen.findByText('Update'))
+  await screen.findByRole('dialog')
+  fireEvent.click(await screen.findByText('Slim CI (unofficial)'))
+  await screen.findByText('Snapshot')
+  expect(screen.getByText('Stable')).toBeTruthy()
+  expect(screen.getByText('Download and install automatically').hasAttribute('disabled')).toBe(true)
+  expect(screen.getByRole('link', { name: 'Manual download' }).getAttribute('href'))
+    .toBe(slimCatalog.releases[0].packages[0].url)
+  fireEvent.click(screen.getByText('v0.6.4'))
+  api.mockResolvedValueOnce(Response.json({ path: '/mnt/tela', parent: '/mnt', folders: [] }))
+  fireEvent.click(screen.getByRole('button', { name: 'Browse folders' }))
+  await screen.findByText('No subfolders')
+  fireEvent.click(screen.getByRole('button', { name: 'Select folder' }))
+  expect(screen.getByText('v0.6.4').closest('button')?.getAttribute('aria-pressed')).toBe('true')
 })

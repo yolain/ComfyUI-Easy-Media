@@ -229,14 +229,14 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 
 在 Windows 或 Linux x86-64 的 NVIDIA 主机上，可直接连接 `easy telaLoader` → `easy telaLoraLoader`（可选，可串接多个）→ `easy multitrackProject` 的 `model_loader`。两个加载器都输出 FastUse 兼容的 `FAST_MODEL_LOADER`（Tela v1），无需安装 FastUse。
 
-1. 在引擎面板点 **下载**，点击目录旁的文件夹图标选择 ComfyUI 主机上的下载及安装目录，也可手动填写绝对路径（例如 `D:\AI\Tela` 或 `/opt/tela`），选择 CUDA 12.8 或 13.4 和下载源。可用 GitHub 直连或 gh-proxy.com（CN镜像），版本和 SHA-256 仍从 GitHub API 获取。只下载引擎，权重需单独准备。已有引擎可点击 Tela 旁的文件夹图标，在 **进程路径** 填写 ComfyUI 主机上的安装目录、bin 目录或可执行文件的绝对路径并保存。路径仅保存在主机配置中。也可在首次使用前设置环境变量 `EASY_MEDIA_TELA_EXECUTABLE` 为可执行文件绝对路径，或将 `tela` 加入 PATH。
+1. 在引擎面板点 **下载**，点击目录旁的文件夹图标选择 ComfyUI 主机上的下载及安装目录，也可手动填写绝对路径（例如 `D:\AI\Tela` 或 `/opt/tela`），选择版本和下载源。可用 GitHub 直连或 gh-proxy.com（CN镜像），版本和 SHA-256 仍从 GitHub API 获取。只下载引擎，权重需单独准备。已有引擎可点击 Tela 旁的文件夹图标，在 **进程路径** 填写 ComfyUI 主机上的安装目录、bin 目录或可执行文件的绝对路径并保存。路径仅保存在主机配置中。也可在首次使用前设置环境变量 `EASY_MEDIA_TELA_EXECUTABLE` 为可执行文件绝对路径，或将 `tela` 加入 PATH。
 2. 选择 H3 扩散模型、文本编码器、视频 VAE 和音频 VAE。底模和 LoRA 请用 `models/diffusion_models/` 和 `models/loras/` 根目录下的 safetensors 文件。扩散模型仅在根目录有文件名同时包含 `minimax` 和 `h3` 的可选权重时提供 `auto`。优先级依次为 INT8、NVFP4（仅 CUDA 计算能力 12.0 或 12.1）、INT4/W4A4、其他匹配项，同级按文件名排序。文本编码器和两个 VAE 仅在检测到 [Tela 默认文件名](https://github.com/sfumato-ai/tela/blob/v0.5.26/docs/cli.md#L58-L67) 对应的本机权重时提供 `auto`。其他文件请手动选择，所选视频 VAE 同时用于编码和解码。两阶段采样默认共用主分支。Spark 默认为 `off`，选择 `on` 启用稀疏注意力，无需重启引擎。
 3. 点 **启动**，或直接运行项目自动启动。面板显示进程号、版本和可用显存。更换权重或更新引擎前先停止当前进程。清理显存会保留进程。LoRA 在每次渲染时生效，强度为 0 时 会跳过该项，无需重启。
 4. 独立配置 `easy-media` 默认使用 `127.0.0.1:8766`，保存在 `~/.config/tela/profiles.json`（可用 `TELA_PROFILES_FILE` 覆盖）。安装包和临时文件使用所填目录，引擎安装到该目录的版本子目录。安装成功后会记住目录，更新时可修改。更改目录不会移动或删除旧版本。
 
 **分片权重**。将底模放在 `models/diffusion_models/MAGI-2/` 等一级子目录，文本编码器放在 `models/text_encoders/` 的一级子目录。目录中须有 `model.safetensors.index.json`、`diffusion_pytorch_model.safetensors.index.json` 或唯一的 `*.safetensors.index.json`，且 `weight_map` 引用的分片须全部存在。刷新模型列表后手动选择目录名。
 
-**更新 Tela。** 下载中断、文件大小不符或 SHA-256 校验失败时，安装器会清理临时文件并依次尝试其余下载源。点击「停止下载」可取消本次安装。当前版本等于或高于最新正式版时，ComfyUI 会先请求确认。确认后重新下载最新正式版，保留原安装目录并切换到新目录。
+**更新 Tela。** 停止引擎后点「更新」，选择[上游完整版](https://github.com/sfumato-ai/tela/releases)或[非官方 Windows 瘦身包](https://github.com/yolain/tela-slim-ci/releases)。瘦身包按上游正式版本和日期快照标记。自动安装按第一张可见显卡和驱动支持的 CUDA 版本匹配，CUDA 13.0 及以上优先 cu134，12.8 及以上可用 cu128。瘦身包还需要对应架构和运行库。安装器从本机 CUDA Toolkit、已有 Tela 或 Python 环境补齐同主版本的 cudart 和 cuBLASLt DLL，不包含可选 W4A4 插件。校验、解压和 Windows 启动检查成功后切换运行路径，保留旧目录。无法匹配时，可选其他包并点「手动下载」，解压后在「进程路径」指定程序。
 
 **通过 FastUse 加载底模。** 将 `easy telaLoader` 的第一个输出「Tela 服务配置」接到 `fast h3Loader` 的「开始加载」，再将 H3 的模型加载器直连多轨项目或先串接 LoRA。此时由 H3 选择单个底模，Tela Loader 提供文本编码器、双 VAE、Spark 和 Spectral 设置。直接运行多轨项目即可自动启动引擎，无需在面板手动启动。切换底模前请先停止引擎。引擎停止时，面板仍会显示可读取的本机版本。
 
