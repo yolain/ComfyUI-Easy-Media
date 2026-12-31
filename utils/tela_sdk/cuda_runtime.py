@@ -70,6 +70,7 @@ def process_env(executable: Path) -> dict[str, str]:
     """Expose dependencies of manually extracted slim builds to Tela only."""
     env = os.environ.copy()
     env.pop("TELA_API_KEY", None)
+    env.pop("EASY_MEDIA_TELA_GITHUB_TOKEN", None)
     info = executable.parent.parent / "BUILD_INFO.txt"
     if executable.suffix.lower() != ".exe" or not info.is_file():
         return env

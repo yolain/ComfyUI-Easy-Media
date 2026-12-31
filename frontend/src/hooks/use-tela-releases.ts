@@ -4,6 +4,7 @@ import type { ComfyApp } from '@comfyorg/comfyui-frontend-types'
 interface Catalog {
   sm: string
   driver: string
+  stale?: boolean
   releases: {
     tag: string
     stable: boolean
@@ -26,7 +27,7 @@ export function useTelaReleases(app: ComfyApp, source: string) {
       try {
         const response = await app.api.fetchApi('/easy-media/tela/control', {
           method: 'POST', signal, headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'releases', source }),
+          body: JSON.stringify({ action: 'releases', source, refresh: revision > 0 }),
         })
         const data = await response.json()
         if (!response.ok || !Array.isArray(data.releases)) throw new Error(data.error || response.statusText)

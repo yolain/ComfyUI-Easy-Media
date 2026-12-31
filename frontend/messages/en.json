@@ -1,5 +1,6 @@
 {
   "tela": {
+    "cached": "Release sources are unavailable. Showing cached releases.",
     "useMatch": "Use the recommended package",
     "autoInstall": "Download and install automatically",
     "noMatch": "No matching GPU, driver or CUDA runtime. Try upstream or download manually.",

@@ -34,7 +34,8 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const [browsing, setBrowsing] = useState(false)
   const [directoryDraft, setDirectoryDraft] = useState<string>()
   const installDir = directoryDraft ?? status?.install_dir ?? ''
-  const [source, setSource] = useState('upstream')
+  const [selectedSource, setSource] = useState<string>()
+  const source = selectedSource ?? (status?.release_files?.cu128?.endsWith('.zip') ? 'slim' : 'upstream')
   const [mirror, setMirror] = useState('github')
   const running = Boolean(status?.pid)
   const ready = status?.state === 'ready'

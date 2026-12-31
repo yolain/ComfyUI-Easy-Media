@@ -216,3 +216,13 @@ it('clears a timed-out install request when polling finds the download running',
   await screen.findByText('Installing 58%')
   expect(screen.queryByRole('alert')).toBeNull()
 })
+
+it('opens Slim CI first on a Windows host and allows switching to upstream', async () => {
+  mount({ ...stopped, release_files: { cu128: 'tela-windows-x86_64-cu128.zip' } })
+  fireEvent.click(await screen.findByText('Update'))
+  await screen.findByText('Snapshot')
+  expect(screen.getByText('Slim CI (unofficial)').getAttribute('aria-pressed')).toBe('true')
+  fireEvent.click(screen.getByText('Upstream'))
+  await screen.findByText(selection.tag)
+  expect(screen.queryByText('Snapshot')).toBeNull()
+})

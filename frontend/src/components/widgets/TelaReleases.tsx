@@ -33,6 +33,7 @@ export function TelaReleases({ app, source, disabled, install }: Props) {
       </Button>
     </div>
     {error && <span role="alert" className="break-words text-destructive">{error}</span>}
+    {catalog?.stale && <span className="text-muted-foreground">{t('tela.cached')}</span>}
     {catalog && !release && <span>{t('tela.noReleases')}</span>}
     {release && selected && <>
       <div className="grid max-h-48 gap-1 overflow-y-auto rounded-md border border-border p-1">

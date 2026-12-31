@@ -46,6 +46,8 @@ def tela(monkeypatch, tmp_path):
     sdk = import_module("easy_media.utils.tela_sdk")
     monkeypatch.setattr(import_module("easy_media.utils.tela_sdk.profiles"), "_comfy_models_dir", None)
     control = import_module("easy_media.utils.tela_sdk.control")
+    monkeypatch.setattr(control.installer, "_catalogs", {})
+    monkeypatch.setattr(control.installer, "_retry_after", {})
     return nodes, project, sdk, control
 
 
@@ -211,7 +213,7 @@ def test_install_requires_explicit_local_directory_before_downloading(tela, inst
     assert not control.status()["install_dir"]
 
 
-def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path, monkeypatch, install_root):
+def test_installer_verifies_mirror_and_removes_previous_only_after_switch(tela, tmp_path, monkeypatch, install_root):
     nodes, _, sdk, control = tela
     installer = control.installer
     nodes.EasyTelaLoader.execute("h3.safetensors")
@@ -285,7 +287,9 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     assert not urls
     reinstall = control.control("install", {**options, "confirmation": check["confirmation"]})
     assert len(urls) == 1 and reinstall["executable"] != result["executable"]
-    assert Path(result["executable"]).read_bytes() == Path(reinstall["executable"]).read_bytes() == b"fixture"
+    assert not destination.exists()
+    assert Path(reinstall["executable"]).read_bytes() == b"fixture"
+    assert Path(before).exists()  # Unmanaged original executable.
     control.configure(Path(reinstall["executable"]), "v0.5.27")
     higher = control.control("install", {**options, "confirmation": check["confirmation"]})
     assert higher["confirmation"] == dict(current="v0.5.27", latest="v0.5.26", downgrade=True)
@@ -296,12 +300,15 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     with pytest.raises(sdk.TelaError, match="中断"):
         control.control("install", options)
     assert Path(sdk.profile("easy-media")["executable"]).read_bytes() == b"fixture"
+    (destination / ".installing").unlink()
     other = {**options, "install_dir": str(new_root)}
     pending = control.control("install", other)
     changed = control.control("install", {**other, "confirmation": pending["confirmation"]})
     assert Path(changed["executable"]).is_relative_to(new_root)
     assert control.status()["install_dir"] == str(new_root)
-    assert (destination / "bin/tela.exe").read_bytes() == b"fixture"
+    assert not destination.exists()
+    assert Path(reinstall["executable"]).is_file()  # Manually configured without install_dir.
+    assert Path(changed["executable"]).read_bytes() == b"fixture"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mock executable")
@@ -820,7 +827,7 @@ def test_slim_catalog_and_install(tela, tmp_path, monkeypatch, install_root):
             for cuda in ("cu128", "cu134") for sm in ("sm86", "sm89")])
     snapshot = release("2026-12-31", stamp)
     stable = release("v0.6.3", "v0.6.3-" + stamp)
-    monkeypatch.setattr(installer, "_github", lambda source, path: [snapshot, stable] if path.startswith("?") else snapshot)
+    monkeypatch.setattr(installer, "_fetch_catalog", lambda source: [snapshot, stable])
     rows = control.control("releases", {"source": "slim"})["releases"]
     assert [row["stable"] for row in rows] == [False, True]
     assert rows[0]["recommended"] == f"tela-slim-{stamp}-cu128-sm89.tar.xz"
@@ -838,14 +845,12 @@ def test_slim_catalog_and_install(tela, tmp_path, monkeypatch, install_root):
         assert (binary.parent / name).read_bytes() == b"runtime"
     (binary.parent / "cudart64_12.dll").unlink()
     assert runtime.process_env(binary)["PATH"].startswith(str(toolkit / "bin"))
-    monkeypatch.setattr(installer, "_github", lambda source, path: stable)
     monkeypatch.setattr(control.service, "installed_version", lambda exe: "0.6.2")
     monkeypatch.setattr(installer, "urlopen", lambda url, timeout: io.BytesIO(data))
     with pytest.raises(installer.TelaError, match="不一致"):
         control.control("install", dict(options, tag=rows[1]["tag"], filename=rows[1]["recommended"]))
     assert control.status()["executable"] == str(binary)
     assert not (install_root / "slim-v0.6.3-cu128-sm89").exists()
-    monkeypatch.setattr(installer, "_github", lambda source, path: [snapshot] if path.startswith("?") else snapshot)
     monkeypatch.setattr(runtime, "runtime_files", lambda *args: {})
     assert not control.control("releases", {"source": "slim"})["releases"][0]["recommended"]
     with pytest.raises(installer.TelaError, match="GPU"):
@@ -867,3 +872,89 @@ def test_upstream_automatic_package_selection(tela, monkeypatch, sm, driver, exp
     row = installer.releases("upstream", "")["releases"][0]
     assert row["recommended"] == names.get(expected, "")
     assert row["stable"]
+
+
+def test_release_cache_reuses_verified_metadata_during_github_cooldown(tela, monkeypatch, tmp_path):
+    installer = tela[-1].installer
+    monkeypatch.setattr(installer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(installer.cuda_runtime, "hardware", lambda: ("sm89", 12080))
+    monkeypatch.setenv("EASY_MEDIA_TELA_GITHUB_TOKEN", "test-token")
+    name = installer.release_filenames()["cu128"]
+    asset = dict(name=name, size=42, digest="sha256:" + "a" * 64)
+    catalog = [dict(tag_name="v0.6.3", assets=[asset])]
+    denied = installer.HTTPError("https://api.github.com", 403, "denied", {"Retry-After": "120"}, None)
+    fetch = Mock(side_effect=[io.BytesIO(json.dumps(catalog).encode()), denied])
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    assert not installer.releases("upstream", "")["stale"]
+    assert not installer.releases("upstream", "")["stale"]
+    assert fetch.call_count == 1
+    request = fetch.call_args.args[0]
+    assert request.unredirected_hdrs["Authorization"] == "Bearer test-token"
+    assert "EASY_MEDIA_TELA_GITHUB_TOKEN" not in installer.cuda_runtime.process_env(tmp_path / "tela")
+    assert installer.releases("upstream", "", refresh=True)["stale"]
+    assert installer.releases("upstream", "", refresh=True)["stale"]
+    assert installer.selected_asset("upstream", "v0.6.3", name, "")["digest"] == asset["digest"]
+    assert fetch.call_count == 2
+    installer._catalogs.clear()
+    with pytest.raises(installer.TelaError, match="403"):
+        installer.releases("upstream", "")
+    assert fetch.call_count == 2
+
+
+@pytest.mark.parametrize("case", ["normal", "shared", "nested", "incomplete", "manual", "wrong_root", "locked"])
+def test_old_slim_directory_cleanup(tela, install_root, monkeypatch, case, caplog):
+    installer = tela[-1].installer
+    old = install_root / "slim-2026-12-31-123456-cu128-sm89-0123456789ab"
+    exe = old / "bin/tela.exe"
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    destination = (old if case == "nested" else install_root) / "v0.6.4-cu134"
+    destination.mkdir()
+    root = str(install_root)
+    if case == "shared":
+        monkeypatch.setattr(installer, "profiles", lambda: {"other": {"executable": str(exe)}})
+    elif case == "incomplete":
+        (old / ".installing").touch()
+    elif case == "manual":
+        root = ""
+    elif case == "wrong_root":
+        root = str(install_root.parent)
+    elif case == "locked":
+        monkeypatch.setattr(installer.shutil, "rmtree", Mock(side_effect=PermissionError("locked DLL")))
+    installer._remove_previous(str(exe), root, destination)
+    assert destination.is_dir()
+    assert old.exists() == (case != "normal")
+    if case == "locked":
+        assert "locked DLL" in caplog.text
+
+
+@pytest.mark.parametrize("success", [0, 1, 2])
+def test_slim_catalog_fallback_and_cold_install(tela, monkeypatch, success):
+    installer = tela[-1].installer
+    monkeypatch.setenv("EASY_MEDIA_TELA_GITHUB_TOKEN", "api-only")
+    monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(installer, "_compatible", lambda *_: ("sm89", 12080, ["cu128"]))
+    name = "tela-slim-20261231-122241-cu128-sm89.tar.xz"
+    asset = dict(name=name, size=42, digest="sha256:" + "a" * 64, browser_download_url="https://example.invalid")
+    tag = "2026-12-31"
+    payload = json.dumps([dict(tag_name=tag, assets=[asset])]).encode()
+    urls = [*installer._SLIM_CATALOG_URLS, "https://api.github.com/repos/yolain/tela-slim-ci/releases?per_page=30"]
+    calls = []
+
+    def fetch(request, timeout):
+        calls.append(request.full_url)
+        assert request.get_header("Authorization") == ("Bearer api-only" if request.full_url == urls[2] else None)
+        if len(calls) > success:
+            return io.BytesIO(payload)
+        if len(calls) == 1:
+            raise TimeoutError("CDN timeout")
+        return io.BytesIO(b'[{"tag_name":"2026-12-31","assets":[]}]')
+
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    item = installer.selected_asset("slim", tag, name, "")
+    assert item["url"] == f"https://github.com/yolain/tela-slim-ci/releases/download/{tag}/{name}"
+    assert installer.releases("slim", "")["releases"][0]["recommended"] == name
+    assert calls == urls[:success + 1]
+    installer.releases("slim", "", refresh=True)
+    assert calls[-1] == urls[0]
