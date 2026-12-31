@@ -206,3 +206,13 @@ it('distinguishes slim snapshots and stable releases and keeps unmatched package
   fireEvent.click(screen.getByRole('button', { name: 'Select folder' }))
   expect(screen.getByText('v0.6.4').closest('button')?.getAttribute('aria-pressed')).toBe('true')
 })
+
+it('clears a timed-out install request when polling finds the download running', async () => {
+  const api = mount({ ...stopped, install_dir: '/mnt/tela', executable: '/old/tela' })
+  fireEvent.click(await screen.findByText('Update'))
+  api.mockRejectedValueOnce(new Error('fetch timeout'))
+    .mockResolvedValueOnce(Response.json({ ...stopped, executable: '/old/tela', operation: 'install', percent: 58 }))
+  fireEvent.click(await screen.findByText('Download and install automatically'))
+  await screen.findByText('Installing 58%')
+  expect(screen.queryByRole('alert')).toBeNull()
+})
