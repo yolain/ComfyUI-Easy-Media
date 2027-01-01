@@ -410,6 +410,26 @@ HTTPServer(('127.0.0.1', int(listen.split(':')[1])), Handler).serve_forever()
         with pytest.raises(sdk.TelaError, match="变更"):
             control.control("start", {"components": dict(components, video_vae="video.safetensors")})
         assert control.control("free", {})["free"] == 8192
+        initial_endpoint = f"http://127.0.0.1:{port}"
+        profile = sdk.service._owned[initial_endpoint].profile
+        magi = dict(profile, component_paths=dict(profile["component_paths"], turbo_vae="turbo.safetensors"),
+                    vram_budget="12gb")
+        client = sdk.service.Client(magi)
+        with sdk.service.active_job(initial_endpoint):
+            with sdk.service.active_job(initial_endpoint), pytest.raises(sdk.TelaError, match="忙碌"):
+                sdk.service.ensure_ready(client, "h3.safetensors", lambda: None)
+            assert control.status()["pid"] == info["pid"]
+            sdk.service.ensure_ready(client, "h3.safetensors", lambda: None)
+        restarted = control.status()["pid"]
+        assert restarted != info["pid"]
+        with sdk.service.active_job(initial_endpoint):
+            sdk.service.ensure_ready(client, "h3.safetensors", lambda: None)
+        assert control.status()["pid"] == restarted
+        limited = sdk.service.Client(dict(magi, vram_budget="10gb"))
+        with sdk.service.active_job(initial_endpoint):
+            sdk.service.ensure_ready(limited, "h3.safetensors", lambda: None)
+        assert control.status()["pid"] != restarted
+        assert sdk.service._owned[initial_endpoint].profile["vram_budget"] == "10gb"
         assert control.control("stop", {})["state"] == "stopped"
     finally:
         if control.status().get("pid"):

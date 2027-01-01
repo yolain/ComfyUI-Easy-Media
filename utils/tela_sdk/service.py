@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import tempfile
@@ -219,6 +220,10 @@ def _wait_ready(
         with child.stdout as stream:
             for raw in iter(lambda: stream.readline(8192), b""):
                 if ready.is_set():
+                    # Forward only planner metrics, never prompts or arbitrary server output.
+                    match = re.search(rb"auto-windowed total_t=\d+ -> win_t=\d+ windows=\d+ est_single_mb=[0-9.]+", raw)
+                    if match:
+                        log.info("Tela [PID=%s] %s", child.pid, match[0].decode("ascii"))
                     continue
                 line = raw.decode("utf-8", errors="replace").strip()
                 if line:
@@ -387,10 +392,28 @@ def _managed(
             _owned.pop(endpoint).lease.close()
             service = None
         if service:
-            _check_files(service.profile, assets)
-            if service.signature != signature and (p.get("component_paths") or service.profile.get("component_paths")):
-                raise TelaError("Tela 权重或引擎已变更，请先停止进程再启动")
-            return client.check(), service.signature != signature
+            old = service.profile
+            paths, previous = p.get("component_paths", {}), old.get("component_paths", {})
+            changed = service.signature != signature
+            if not changed or not (paths or previous):
+                _check_files(old, assets)
+                return client.check(), changed
+            fields = [k for k in ("executable", "models_dir", "residency", "api_key_env", "vram_budget")
+                      if p.get(k) != old.get(k)]
+            fields.extend(sorted(k for k in paths.keys() | previous.keys() if paths.get(k) != previous.get(k)))
+            detail = ", ".join(fields) or "signature"
+            if "turbo_vae" not in paths or old["id"] != p["id"]:
+                raise TelaError(f"Tela 权重或引擎已变更 ({detail})，请先停止进程再启动")
+            _check_files(p, assets)
+            with _guard:
+                # The current ensure_ready caller already holds one active_job slot.
+                if base.with_suffix(".shared").exists() or _active.get(endpoint, 0) != 1:
+                    raise TelaError(f"Tela 配置已变更 ({detail})，共享或忙碌的进程无法自动重启")
+                _require_idle(Client(old).check())
+                interrupt()
+                log.info("Tela MAGI-2 配置变化 (%s)，重启空闲进程 PID=%s", detail, service.process.pid)
+                _terminate(service.process)
+                _owned.pop(endpoint).lease.close()
         _check_files(p, assets)
         # A held lease identifies a cooperating owner. A stale file or PID alone proves nothing.
         lease = base.with_suffix(".lease").open("a+b")
