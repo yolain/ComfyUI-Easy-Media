@@ -260,14 +260,14 @@ def test_save_project_videos_refreshes_combine_after_publishing_batch(
 def test_project_data_normalizes_clip_frames_to_timeline_fps(
     existing_video_project, monkeypatch,
 ):
-    _, project_video, directory, manifest = existing_video_project
+    _, _, directory, manifest = existing_video_project
     manifest.update(fps=12.5, width=512, height=320, task_segments=[])
     (directory / "project.json").write_text(json.dumps(manifest))
     video = import_module("easy_media.utils.video")
     monkeypatch.setattr(video, "ffprobe_info", lambda _: {
         "width": 512, "height": 320, "frame_count": 126, "fps": 25.0, "duration": 5.04,
     })
-    data = project_video.load_h3_project_data("demo")
+    data = import_module("easy_media.utils.h3_project").load_h3_project_data("demo")
     assert data["frame_rate"] == 12.5
     assert [clip["source_frame_count"] for clip in data["clips"]] == [63, 63]
 
