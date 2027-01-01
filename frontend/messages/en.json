@@ -33,7 +33,7 @@
     "unavailable": "Unavailable",
     "local": "Local engine",
     "freeMemory": "Free VRAM",
-    "start": "Start",
+    "autoStart": "Auto start",
     "stop": "Stop",
     "free": "Free VRAM",
     "download": "Install",

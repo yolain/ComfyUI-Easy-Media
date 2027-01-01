@@ -38,25 +38,29 @@ function mount(initial: object, locale = 'en', confirm = vi.fn(), releases = vi.
 }
 
 describe('TelaEngineWidget', () => {
-  it('starts with the four selected weights, frees VRAM and stops the local process', async () => {
+  it('shows a disabled auto-start control while stopped', async () => {
     const api = mount(stopped)
     expect(screen.queryByRole('status')).toBeNull()
     expect(screen.queryByText('Install')).toBeNull()
-    api.mockResolvedValueOnce(Response.json(ready))
     expect((await screen.findByText('Stopped')).classList.contains('text-muted-foreground')).toBe(true)
-    fireEvent.click(screen.getByText('Start'))
+    expect(screen.getByRole('button', { name: 'Auto start' }).hasAttribute('disabled')).toBe(true)
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
+  it('frees VRAM and stops the running local process', async () => {
+    const api = mount(ready)
     expect((await screen.findByText('Ready')).classList.contains('text-status-ready')).toBe(true)
     expect(await screen.findByText('PID 42')).toBeTruthy()
     expect(screen.getByText('Free VRAM 8.0 / 24.0 GB')).toBeTruthy()
-    expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'start', components })
     api.mockResolvedValueOnce(Response.json(ready))
     fireEvent.click(screen.getByText('Free VRAM'))
     await waitFor(() => expect(screen.getByText('Ready')).toBeTruthy())
-    expect(JSON.parse(api.mock.calls[2][1].body)).toEqual({ action: 'free' })
+    expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'free' })
     api.mockResolvedValueOnce(Response.json(stopped))
     fireEvent.click(screen.getByText('Stop'))
     expect(await screen.findByText('Stopped')).toBeTruthy()
-    expect(JSON.parse(api.mock.calls[3][1].body)).toEqual({ action: 'stop' })
+    expect(JSON.parse(api.mock.calls[2][1].body)).toEqual({ action: 'stop' })
+    expect(screen.getByRole('button', { name: 'Auto start' }).hasAttribute('disabled')).toBe(true)
   })
 
   it('shows the installed version before starting the engine', async () => {
@@ -103,7 +107,7 @@ it('only saves the host executable after confirmation', async () => {
   fireEvent.click(screen.getByText('Save'))
   await screen.findByText('Stopped')
   expect(JSON.parse(api.mock.calls[1][1].body)).toEqual({ action: 'configure', executable: '/opt/tela/bin/tela' })
-  expect(screen.getByRole('button', { name: 'Start' }).hasAttribute('disabled')).toBe(false)
+  expect(screen.getByRole('button', { name: 'Auto start' }).hasAttribute('disabled')).toBe(true)
 })
 
 it('cancels the current download while the install request is still pending', async () => {

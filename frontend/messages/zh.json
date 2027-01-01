@@ -33,7 +33,7 @@
     "unavailable": "无响应",
     "local": "本机引擎",
     "freeMemory": "可用显存",
-    "start": "启动",
+    "autoStart": "自动启动",
     "stop": "停止",
     "free": "清理显存",
     "download": "下载",

@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertCircle, Cpu, Download, FolderCog, FolderOpen, LoaderCircle, MemoryStick, Play, Square } from 'lucide-react'
+import { AlertCircle, Cpu, Download, FolderCog, FolderOpen, LoaderCircle, MemoryStick, Square } from 'lucide-react'
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from '@/components/ui/dialog'
 import { TelaReleases } from '@/components/widgets/TelaReleases'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -23,9 +23,8 @@ const stateColors = {
   unavailable: 'bg-destructive/10 text-destructive',
   missing: 'bg-muted text-muted-foreground',
 }
-const weights = ['diffusion_model', 'text_encoder', 'video_vae', 'audio_vae']
 
-function EnginePanel({ app, node }: ReactWidgetProps<string>) {
+function EnginePanel({ app }: ReactWidgetProps<string>) {
   const t = useT()
   const { status, operation, error, run, cancelInstall } = useTelaEngine(app)
   const [open, setOpen] = useState(false)
@@ -53,11 +52,6 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
   const label = t(`tela.${operation ? operation + 'Pending' : state}`)
   const color = operation ? pendingColor : stateColors[state]
   const installLabel = t(status?.installed ? 'tela.update' : 'tela.download')
-  function start() {
-    const widgets: { name: string, value: unknown }[] = node.widgets ?? []
-    const components = Object.fromEntries(widgets.filter(w => weights.includes(w.name)).map(w => [w.name, w.value]))
-    void run('start', { components })
-  }
 
   return (
     <div className="flex h-full flex-col justify-center gap-2 rounded-lg border border-border bg-card px-4 py-3 text-xs text-card-foreground">
@@ -109,10 +103,10 @@ function EnginePanel({ app, node }: ReactWidgetProps<string>) {
         </div>
       )}
       <div className="grid grid-cols-3 gap-1.5">
-        <Button size="sm" variant={running ? 'secondary' : 'default'} className={actionClass}
-          disabled={locked || (running ? !ready : !status?.installed)}
-          onClick={() => running ? void run('stop') : start()}>
-          {running ? <Square /> : <Play />}{t(running ? 'tela.stop' : 'tela.start')}
+        <Button size="sm" variant="secondary" className={actionClass}
+          disabled={locked || !running || !ready}
+          onClick={() => void run('stop')}>
+          {running ? <Square /> : null}{t(running ? 'tela.stop' : 'tela.autoStart')}
         </Button>
         <Button size="sm" variant="outline" className={actionClass} disabled={locked || !ready}
           onClick={() => void run('free')}><MemoryStick />{t('tela.free')}</Button>
