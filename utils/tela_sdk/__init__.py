@@ -54,7 +54,7 @@ def render(
         from .loader import bind_components
 
         p = bind_components(p, engine["components"])
-        if engine["components"]["diffusion_model"] != payload["model"]:
+        if Path(engine["components"]["diffusion_model"]).name != payload["model"]:
             raise TelaError("Tela 底模配置不一致")
     assets = []
     registered = p.get("loras", {}).get(engine["model_id"], {})

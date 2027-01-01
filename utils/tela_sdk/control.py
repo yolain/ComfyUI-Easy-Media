@@ -120,7 +120,7 @@ def control(action: str, data: dict) -> dict:
             p = local_profile()
             components = resolve_components(p, data.get("components"))
             p = bind_components(p, components)
-            model = components["diffusion_model"]
+            model = Path(components["diffusion_model"]).name
             with service.active_job(p["endpoint"]):
                 service.ensure_ready(Client(p), model, lambda: None)
         elif action == "stop":

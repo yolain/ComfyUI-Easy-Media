@@ -234,7 +234,9 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
 3. 点 **启动**，或直接运行项目自动启动。面板显示进程号、版本和可用显存。更换权重或更新引擎前先停止当前进程。清理显存会保留进程。LoRA 在每次渲染时生效，强度为 0 时 会跳过该项，无需重启。
 4. 独立配置 `easy-media` 默认使用 `127.0.0.1:8766`，保存在 `~/.config/tela/profiles.json`（可用 `TELA_PROFILES_FILE` 覆盖）。安装包和临时文件使用所填目录，引擎安装到该目录的版本子目录。安装成功后会记住目录，更新时可修改。
 
-**分片权重**。将底模放在 `models/diffusion_models/MAGI-2/` 等一级子目录，文本编码器放在 `models/text_encoders/` 的一级子目录。目录中须有 `model.safetensors.index.json`、`diffusion_pytorch_model.safetensors.index.json` 或唯一的 `*.safetensors.index.json`，且 `weight_map` 引用的分片须全部存在。刷新模型列表后手动选择目录名。
+**MAGI-2 配套权重**。支持 [Alissonerdx 的目录布局](https://huggingface.co/Alissonerdx/MAGI-2-ComfyUI/blob/main/SETUP_GUIDE.md) 和 ComfyUI 额外模型目录。可自动匹配或手选 Qwen3.5-27B、Wan2.2 视频 VAE 和 EAR 音频 VAE。PyTorch 2.6+ 会将 .pth 和 .pyt 转为本机临时 safetensors。分词器优先从所选编码器旁查找，也会搜索 tokenizer 和 text_encoders。Turbo VAE 从 vae 子目录查找，音频统计优先使用底模目录或其旁边的 audio_latent_stats.safetensors，再查找 vae 和 diffusion_models。编辑器支持 12.5 fps，现有 Tela H3 项目渲染仍要求 24 fps。
+
+**分片权重**。底模和文本编码器可放在相应模型目录的多级子目录中。目录中须有 `model.safetensors.index.json`、`diffusion_pytorch_model.safetensors.index.json` 或唯一的 `*.safetensors.index.json`，且 `weight_map` 引用的分片须全部存在。刷新模型列表后手动选择目录名。
 
 **更新 Tela。** 停止引擎后点「更新」，选择[上游完整版](https://github.com/sfumato-ai/tela/releases)或[非官方 Windows 瘦身包](https://github.com/yolain/tela-slim-ci/releases)。瘦身包按上游正式版本和日期快照标记。自动安装按第一张可见显卡和驱动支持的 CUDA 版本匹配，CUDA 13.0 及以上优先 cu134，12.8 及以上可用 cu128。瘦身包还需要对应架构和运行库。安装器从本机 CUDA Toolkit、已有 Tela 或 Python 环境补齐同主版本的 cudart 和 cuBLASLt DLL，不包含可选 W4A4 插件。校验、解压和 Windows 启动检查成功后切换运行路径，并删除上一次自动安装的版本目录。手动配置或其他配置仍在使用的目录会保留。请将个人文件放在版本目录之外。无法匹配时，可选其他包并点「手动下载」，解压后在「进程路径」指定程序。
 

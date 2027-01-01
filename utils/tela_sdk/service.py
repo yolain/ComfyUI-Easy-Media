@@ -96,7 +96,10 @@ def _serve_args(p: dict, endpoint: str) -> list[str]:
     paths = p.get("component_paths", {})
     for name, flag in (("diffusion_model", "--checkpoint"), ("text_encoder", "--text-encoder"),
                        ("video_vae", "--video-vae"), ("video_vae", "--video-vae-decode"),
-                       ("audio_vae", "--audio-vae")):
+                       ("audio_vae", "--audio-vae"), ("turbo_vae", "--turbo-vae"),
+                       ("tokenizer", "--tokenizer"), ("audio_latent_stats", "--audio-latent-stats")):
+        if flag == "--video-vae-decode" and "turbo_vae" in paths:
+            continue
         if name in paths:
             args.extend([flag, paths[name]])
     return args

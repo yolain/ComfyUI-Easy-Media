@@ -753,7 +753,7 @@ def test_sharded_components_reach_managed_service(tela, tmp_path, monkeypatch):
     monkeypatch.setattr(folders, "get_filename_list", lambda folder: [
         str(p.relative_to(tmp_path / folder)) for p in (tmp_path / folder).rglob("*.safetensors")
     ])
-    model = tmp_path / "diffusion_models/MAGI-2"
+    model = tmp_path / "diffusion_models/sharded-h3"
     encoder = tmp_path / "text_encoders/Qwen"
     for directory in (model, encoder):
         directory.mkdir()
@@ -958,3 +958,104 @@ def test_slim_catalog_fallback_and_cold_install(tela, monkeypatch, success):
     assert calls == urls[:success + 1]
     installer.releases("slim", "", refresh=True)
     assert calls[-1] == urls[0]
+
+
+@pytest.mark.parametrize("model", ["MAGI2.safetensors", "magi-2-w4a8"])
+def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, model):
+    nodes, _, sdk, control = tela
+    model_path = tmp_path / "diffusion_models" / model
+    if model_path.suffix:
+        model_path.touch()
+    else:
+        model_path.mkdir()
+        (model_path / "part.safetensors").touch()
+        (model_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "part.safetensors"}}))
+    expected = {
+        "--text-encoder": "text_encoders/qwen3.5_27b_w4a8_int.safetensors",
+        "--tokenizer": "tokenizer/qwen3.5_27b/tokenizer.json",
+        "--turbo-vae": "vae/turbo_vae/model.safetensors",
+        "--audio-latent-stats": "vae/audio_latent_stats.safetensors",
+        "--video-vae": "vae/wan2.2_vae.safetensors",
+    }
+    for name in expected.values():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.touch()
+    for name in (tmp_path / "vae").glob("minimax*"):
+        name.unlink()
+    ear = tmp_path / "vae/ear_vae.pyt"
+    ear.touch()
+    shared = torch.ones(2)
+    load = Mock(return_value={"a": shared, "b": shared})
+    monkeypatch.setattr(torch, "load", load)
+    monkeypatch.setattr(torch, "__version__", "2.6.0")
+    monkeypatch.setattr(sdk.service, "_temp_root", lambda: tmp_path / "temp")
+    options = nodes.component_options()
+    assert options["audio_vae"][0] == "auto" and ear.name in options["audio_vae"]
+    assert ear.name not in options["video_vae"]
+    _, base = nodes.EasyTelaLoader.execute(model).values
+    profile = control.bind_components(sdk.profile("easy-media"), base["engine"]["components"])
+    args = sdk.service._serve_args(profile, profile["endpoint"])
+    assert "--video-vae-decode" not in args
+    for flag, name in expected.items():
+        assert args[args.index(flag) + 1] == str(tmp_path / name)
+    converted = Path(args[args.index("--audio-vae") + 1])
+    assert converted.is_file() and converted.suffix == ".safetensors"
+    nodes.EasyTelaLoader.execute(model, audio_vae=ear.name)
+    load.assert_called_once_with(ear, map_location="cpu", weights_only=True)
+    (tmp_path / expected["--tokenizer"]).unlink()
+    with pytest.raises(ValueError, match="tokenizer"):
+        nodes.EasyTelaLoader.execute(model)
+
+
+def test_magi2_external_nested_layout_and_manual_overrides(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, control = tela
+    base = tmp_path / "other_models"
+    folders = sys.modules["folder_paths"]
+    monkeypatch.setattr(folders, "get_folder_paths", lambda folder: [str(base / folder)], raising=False)
+    model = "collection/qtip_2bit_sharded"
+    diffusion = base / "diffusion_models" / model
+    diffusion.mkdir(parents=True)
+    (diffusion / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"foo": "part.safetensors"}}))
+    (diffusion / "part.safetensors").touch()
+    for name in ("diffusion_models/audio_latent_stats.safetensors",
+                 "text_encoders/Qwen3.5-27B/tokenizer.json", "text_encoders/local/qwen3.5_27b_w4a8_int.safetensors",
+                 "vae/sand-ai/MAGI-2-TurboVAED/model.safetensors", "vae/Wan2.2_VAE.pth",
+                 "vae/ear_vae/pretrained_weight/ear_vae_44k.pyt", "vae/custom/video.safetensors",
+                 "vae/custom/audio.safetensors", "text_encoders/manual/encoder.safetensors",
+                 "text_encoders/manual/tokenizer.json"):
+        path = base / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    options = nodes.component_options()
+    assert model in options["diffusion_model"]
+    assert model + "/part.safetensors" not in options["diffusion_model"]
+    assert "Wan2.2_VAE.pth" in options["video_vae"]
+    assert "ear_vae/pretrained_weight/ear_vae_44k.pyt" in options["audio_vae"]
+    assert "manual/encoder.safetensors" in options["text_encoder"]
+    monkeypatch.setattr(import_module("easy_media.utils.tela_sdk.magi2"), "convert_vae", str)
+    for manual in (False, True):
+        selected = ("manual/encoder.safetensors", "custom/video.safetensors", "custom/audio.safetensors") if manual else ()
+        _, result = nodes.EasyTelaLoader.execute(model, *selected).values
+        engine = result["engine"]
+        assert engine["model_id"] == diffusion.name
+        paths = control.bind_components(sdk.profile("easy-media"), engine["components"])["component_paths"]
+        assert paths["diffusion_model"] == str(diffusion)
+        assert paths["audio_latent_stats"] == str(base / "diffusion_models/audio_latent_stats.safetensors")
+        assert paths["turbo_vae"] == str(base / "vae/sand-ai/MAGI-2-TurboVAED/model.safetensors")
+        encoder = "manual/encoder.safetensors" if manual else "local/qwen3.5_27b_w4a8_int.safetensors"
+        assert paths["text_encoder"] == str(base / "text_encoders" / encoder)
+        assert paths["tokenizer"] == str(base / "text_encoders" / ("manual" if manual else "Qwen3.5-27B") / "tokenizer.json")
+        assert paths["video_vae"] == str(base / "vae" / ("custom/video.safetensors" if manual else "Wan2.2_VAE.pth"))
+        assert paths["audio_vae"] == str(base / "vae" / ("custom/audio.safetensors" if manual else "ear_vae/pretrained_weight/ear_vae_44k.pyt"))
+
+
+def test_magi2_auto_detects_only_complete_sharded_encoder(tela, tmp_path):
+    magi2 = import_module("easy_media.utils.tela_sdk.magi2")
+    encoder = tmp_path / "text_encoders/vendor/Qwen3.5-27B"
+    encoder.mkdir(parents=True)
+    shard = encoder / "model-00001-of-00001.safetensors"
+    (encoder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": shard.name}}))
+    assert magi2.find_weight(tmp_path, "text_encoder") is None
+    shard.touch()
+    assert magi2.find_weight(tmp_path, "text_encoder") == encoder
