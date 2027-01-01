@@ -174,6 +174,10 @@ def _magi_request(engine: dict, task: dict, media: bytes | tuple[References, ...
     options = _lora_options(engine["loras"])
     options.extend(attention_options(engine.get("attention"), warnings))
     options.extend(["audio-shift=3.0", "window-rope=global"])
+    if task["audio"] != "forced":
+        # Carry motion through the sequential steps, then jointly denoise
+        # overlapping regions. Leave window sizing to the VRAM planner.
+        options.append("window-blend=warmup:auto:13")
     if "sigmas" in task:
         # Tela applies the video shift to knots. Invert it once so the supplied
         # video sigmas survive and the audio schedule remains coupled.
