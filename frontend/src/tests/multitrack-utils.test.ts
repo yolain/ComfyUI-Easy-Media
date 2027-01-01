@@ -2392,8 +2392,8 @@ it('preserves 12.5 fps across retiming, normalization and integer frame timecode
   }
 })
 
-it('aligns magi custom dimensions to the Tela video grid', () => {
+it('aligns Magi custom dimensions to the Tela video grid', () => {
   expect(parseMultiTrackPreviewResolution({
-    resolution: 'Custom', format: 'magi', width: 897, height: 511,
+    resolution: 'Custom', format: 'Magi', width: 897, height: 511,
   }, null)).toMatchObject({ width: 912, height: 512 })
 })

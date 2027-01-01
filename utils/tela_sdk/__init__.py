@@ -55,7 +55,7 @@ def render(
 
         p = bind_components(p, engine["components"])
         if ("turbo_vae" in p.get("component_paths", {})) != (task.get("family") == "magi"):
-            raise TelaError("请检查模型与多轨 format 是否匹配，MAGI-2 请选择 magi。")
+            raise TelaError("请检查模型与多轨 format 是否匹配，MAGI-2 请选择 Magi。")
         if Path(engine["components"]["diffusion_model"]).name != payload["model"]:
             raise TelaError("Tela 底模配置不一致")
     assets = []

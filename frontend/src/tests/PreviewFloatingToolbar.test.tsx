@@ -113,7 +113,7 @@ describe('PreviewFloatingToolbar', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
     fireEvent.keyDown(screen.getByRole('slider', { name: 'FPS' }), { key: 'Home' })
-    expect(onGlobalSettingsChange).toHaveBeenCalledWith({ frame_rate: 12.5 })
+    expect(onGlobalSettingsChange).toHaveBeenCalledWith({ frame_rate: 16 })
     fireEvent.keyDown(screen.getByRole('slider', { name: 'FPS' }), { key: 'ArrowRight' })
     rerender(
       <PreviewFloatingToolbar
@@ -141,6 +141,28 @@ describe('PreviewFloatingToolbar', () => {
     expect(screen.queryByRole('spinbutton', { name: 'FPS' })).toBeNull()
     expect(screen.getByText('24')).not.toBeNull()
     expect(screen.getByText('30')).not.toBeNull()
+  })
+
+  it('offers 12.5 fps only for Magi timelines', () => {
+    const onGlobalSettingsChange = vi.fn()
+    render(
+      <PreviewFloatingToolbar
+        magi
+        globalMuted={false}
+        globalVolumeDb={0}
+        frameRate={25}
+        selectedMediaVolumeDb={null}
+        selectedMediaMuted={false}
+        selectedMediaDuration={null}
+        onGlobalSettingsChange={onGlobalSettingsChange}
+        onSelectedSegmentContentChange={vi.fn()}
+        onSelectedSegmentDurationChange={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
+    fireEvent.keyDown(screen.getByRole('slider', { name: 'FPS' }), { key: 'Home' })
+    expect(onGlobalSettingsChange).toHaveBeenCalledWith({ frame_rate: 12.5 })
   })
 
   it('commits duration on blur and restores an invalid timecode', () => {

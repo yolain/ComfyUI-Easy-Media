@@ -612,7 +612,7 @@ export function TrackArea({
               onDragPreviewChange={updateDragPlaceholder}
               getDragPreviewStart={snappedMoveStartTime}
               onDragPreviewEnd={() => setDragPlaceholder(null)}
-              audioLockEnabled={format === 'MiniMax' || format === 'magi'}
+              audioLockEnabled={format === 'MiniMax' || format === 'Magi'}
             />
           )
         }
@@ -646,7 +646,7 @@ export function TrackArea({
               onRecognizeSubtitles={onRecognizeSubtitles}
               cutMode={cutMode}
               onCutSegment={onCutSegment}
-              audioLockEnabled={format === 'MiniMax' || format === 'magi'}
+              audioLockEnabled={format === 'MiniMax' || format === 'Magi'}
             />
           )
         }

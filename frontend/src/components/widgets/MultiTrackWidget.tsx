@@ -151,7 +151,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const normalizedData = useMemo(() => ensureTrackData(value), [value])
   const committedData = useMemo(
     () => {
-      if (resolutionInput.format === 'magi' && !MAGI_FRAME_RATES.some(fps => fps === normalizedData.frame_rate)) {
+      if (resolutionInput.format === 'Magi' && !MAGI_FRAME_RATES.some(fps => fps === normalizedData.frame_rate)) {
         return remapTrackDataFrameRate(normalizedData, MAGI_FRAME_RATES[0])
       }
       return reconcileReferenceVideoTiming(normalizedData, resolutionInput.format)

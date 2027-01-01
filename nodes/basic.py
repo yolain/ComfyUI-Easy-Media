@@ -169,8 +169,8 @@ VIDEO_FORMATS = {
     'Hunyuan': {'target_rate': 24, 'dim': (16,0,848,480), 'frames':(4,1)},
     'Cosmos': {'target_rate': 24, 'dim': (16,0,1280,704), 'frames':(8,1)},
     'Wan': {'target_rate': 16, 'dim': (8,0,832,480), 'frames':(4,1)},
-    'magi': {'dim': (16,0,896,512)},
     'MiniMax': {'target_rate': 24, 'dim': (32,0,1344,768), 'frames':(17,5)},
+    'Magi': {'dim': (16,0,896,512)},
 }
 
 resolution_strings = [f"{w} x {h} ({r})" for w, h, r in BASE_RESOLUTIONS]
@@ -497,7 +497,7 @@ def _resolve_configured_dimensions(
     if divisor > 1 and "megapixels" not in normalized_resolution:
         width = max(divisor, ((width + divisor - 1) // divisor) * divisor)
         height = max(divisor, ((height + divisor - 1) // divisor) * divisor)
-    if format_name == "magi":
+    if format_name == "Magi":
         return max(32, width), max(32, height)
     return width, height
 
@@ -842,8 +842,8 @@ def _build_tracks_info_and_media_outputs(
     materialize_audio = "audio" in materialized_types
     materialize_video = "video" in materialized_types
 
-    frame_rate = float(data.get("frame_rate", 12.5 if format_name == "magi" else 24.0))
-    if format_name == "magi" and frame_rate not in (12.5, 25):
+    frame_rate = float(data.get("frame_rate", 12.5 if format_name == "Magi" else 24.0))
+    if format_name == "Magi" and frame_rate not in (12.5, 25):
         raise ValueError("MAGI-2 仅支持 12.5 或 25 fps。")
     tracks = reconcile_multitrack_reference_timing(tracks, frame_rate, format_name)
     total_length_is_final = data.get("_total_length_is_final") is True
@@ -883,7 +883,7 @@ def _build_tracks_info_and_media_outputs(
             frame_rate,
             format_name,
         )
-    elif format_name == "magi":
+    elif format_name == "Magi":
         output_total_length = effective_total_length
     elif task_duration_length > 0 or segment_timeline_end > 0:
         output_total_length = effective_total_length + 1
@@ -3086,7 +3086,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
             end_frame = _multitrack_timeline_end(info)
         duration_frames = end_frame - start_frame
         frame_rate = float(info.get("frame_rate", 24))
-        is_magi = info.get("format") == "magi"
+        is_magi = info.get("format") == "Magi"
         is_minimax = info.get("format") == "MiniMax"
         next_task_start = None
         if (

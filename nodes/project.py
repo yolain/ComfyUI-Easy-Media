@@ -1566,9 +1566,9 @@ def _magi_tela_project(kwargs: dict, hidden: Any, loader: Any, info: dict) -> io
 
 def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: dict, tela_config: Any) -> io.NodeOutput:
     info = parse_tracks_info(kwargs["tracks_info"])
-    if info.get("format") == "magi":
+    if info.get("format") == "Magi":
         if tela_config is not None:
-            raise ValueError("magi 格式请直接连接 easy telaLoader 的模型输出，可串接 Tela LoRA。")
+            raise ValueError("Magi 格式请直接连接 easy telaLoader 的模型输出，可串接 Tela LoRA。")
         return _magi_tela_project(kwargs, hidden, loader, info)
     uid = _first_input(getattr(hidden, "unique_id", None))
     validate_h3_project_outputs(info, prompt, uid)
@@ -2032,8 +2032,8 @@ class EasyMultiTrackProject(io.ComfyNode):
         if not uses_linked_prepare:
             _require_minimax_h3_model(model)
         info = parse_tracks_info(kwargs.get("tracks_info"))
-        if info.get("format") == "magi":
-            raise ValueError("magi 格式请连接 easy telaLoader 的模型输出。")
+        if info.get("format") == "Magi":
+            raise ValueError("Magi 格式请连接 easy telaLoader 的模型输出。")
         hidden_inputs = getattr(cls, "hidden", None)
         validate_h3_project_outputs(
             info,

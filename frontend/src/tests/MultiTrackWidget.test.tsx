@@ -1346,12 +1346,12 @@ describe('MultiTrackWidget', () => {
     expect(updated.tracks[0].segments.every((segment) => segment.content.user_prompt === 'Prompt')).toBe(true)
   })
 
-  it('remaps magi timelines to 12.5 fps while retaining 25 fps', () => {
+  it('remaps Magi timelines to 12.5 fps while retaining 25 fps', () => {
     const data = createDefaultTrackData()
     const onChange = vi.fn()
     const props = {
       ...widgetProps(), onChange,
-      node: { widgets: [{ name: 'format', value: 'magi' }] } as ReactWidgetProps<TrackData>['node'],
+      node: { widgets: [{ name: 'format', value: 'Magi' }] } as ReactWidgetProps<TrackData>['node'],
     }
     const { rerender } = render(<MultiTrackWidget {...props} value={data} />)
     expect(onChange.mock.lastCall?.[0].frame_rate).toBe(12.5)

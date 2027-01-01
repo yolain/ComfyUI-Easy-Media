@@ -8254,7 +8254,7 @@ def test_tela_video_round_trip(monkeypatch, tmp_path, fps, frames, timeline):
     video = import_module("easy_media.utils.video")
     info = dict(_tela_inputs()["tracks_info"][0], width=128, height=96)
     if fps != 24:
-        info.update(format="magi", frame_rate=fps)
+        info.update(format="Magi", frame_rate=fps)
         info["tracks"][0]["segments"][0]["end_frame"] = timeline
     elif timeline:
         _add_tela_lock({"tracks_info": [info]}, 0, timeline)
@@ -9095,7 +9095,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
     project = _load_minimax_node(monkeypatch)._project_module
     inputs = _tela_inputs()
     info = inputs["tracks_info"][0]
-    info.update(format="magi", frame_rate=fps)
+    info.update(format="Magi", frame_rate=fps)
     segment = info["tracks"][0]["segments"][0]
     segment.update(end_frame=duration)
     segment["content"]["task_mode"] = mode
@@ -9131,7 +9131,7 @@ def test_magi_sampling_policy(monkeypatch, plan, base, dmd):
 def test_magi_custom_sigmas_link_and_tela_knots(monkeypatch):
     project = _load_minimax_node(monkeypatch)._project_module
     inputs = _tela_inputs()
-    inputs["tracks_info"][0].update(format="magi", frame_rate=25)
+    inputs["tracks_info"][0].update(format="Magi", frame_rate=25)
     inputs["sampling_plan"] = ["custom"]
     with pytest.raises(ValueError, match="SIGMAS"):
         project.EasyMultiTrackProject.execute(**inputs)

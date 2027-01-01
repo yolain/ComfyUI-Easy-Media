@@ -1366,7 +1366,7 @@ export function PreviewArea({
             mediaTracks={data.tracks.filter((track) => track.type === 'audio' || track.type === 'video')}
             frameRate={data.frame_rate}
             totalFrames={data.total_length}
-            imageIndexOffset={resolutionInput.format === 'MiniMax' || resolutionInput.format === 'magi' ? 1 : 0}
+            imageIndexOffset={resolutionInput.format === 'MiniMax' || resolutionInput.format === 'Magi' ? 1 : 0}
             format={resolutionInput.format}
             onContentChange={onSelectedSegmentContentChange}
             onTrackSegmentsContentChange={onTrackSegmentsContentChange}
@@ -1506,7 +1506,7 @@ export function PreviewArea({
       </div>
       <PreviewAudioPlayback sources={activeAudioSources} isPlaying={isPlaying} playbackNonce={playbackNonce} />
       <PreviewFloatingToolbar
-        magi={resolutionInput.format === 'magi'}
+        magi={resolutionInput.format === 'Magi'}
         globalMuted={data.muted === true}
         globalVolumeDb={data.volume_db ?? 0}
         frameRate={data.frame_rate}
