@@ -8,12 +8,16 @@ from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 
+from . import magi2
 from .client import TelaError, log
-from .profiles import edit_profile, profile, profiles, register_comfy_models_dir
+from .shards import shard_map
+from .profiles import edit_profile, normalize_vram_budget, profile, profiles, register_comfy_models_dir
 from .request import asset, number
 
 PROFILE = "easy-media"
 AUTO = "auto"
+VRAM_LIMIT_MIN = -1
+VRAM_LIMIT_MAX = 256
 COMPONENTS = {"diffusion_model": "diffusion_models", "text_encoder": "text_encoders",
               "video_vae": "vae", "audio_vae": "vae"}
 
@@ -54,7 +58,7 @@ def _default_diffusion(root: Path, names: list[str]) -> str | None:
     nvfp4, int4, others = [], [], []
     for name in sorted(names):
         lower = name.lower()
-        if "minimax" not in lower or "h3" not in lower or not (root / "diffusion_models" / name).is_file():
+        if Path(name).name != name or "minimax" not in lower or "h3" not in lower or not (root / "diffusion_models" / name).is_file():
             continue
         if "int8" in lower:
             return name
@@ -78,12 +82,16 @@ def component_options() -> dict[str, list[str]]:
     except (OSError, ValueError, TypeError) as exc:
         log.warning("Tela 无法检查默认权重 (%s)", exc)
         root = None
-    names = model_names("diffusion_models")
+    names = model_names("diffusion_models", root)
     first = AUTO if root and _default_diffusion(root, names) else "Select…"
     options = {"diffusion_model": [first, *names]}
+    vaes = model_names("vae", root)
     for key in _DEFAULT_WEIGHTS:
-        first = AUTO if root and _has_default(key, root) else "Select…"
-        options[key] = [first, *model_names(COMPONENTS[key])]
+        available = root and (_has_default(key, root) or magi2.find_weight(root, key))
+        choices = vaes if COMPONENTS[key] == "vae" else model_names(COMPONENTS[key], root)
+        if root:
+            choices = sorted(set(choices).union(magi2.extra_files(root, key)))
+        options[key] = [AUTO if available else "Select…", *choices]
     return options
 
 
@@ -155,13 +163,52 @@ def local_profile() -> dict:
     return p
 
 
-def model_names(folder: str) -> list[str]:
+_SHARDED_FOLDERS = {"diffusion_models", "text_encoders"}
+_SHARD = re.compile(r"-\d+-of-\d+\.safetensors$", re.I)
+
+
+def _single_files(folder: str) -> list[str]:
     import folder_paths
 
-    # HTTP model IDs and LoRA options must be bare filenames.
     return [name for name in folder_paths.get_filename_list(folder)
             if name.lower().endswith(".safetensors")
-            and (folder not in ("diffusion_models", "loras") or Path(name).name == name)]
+            and (folder != "loras" or Path(name).name == name)
+            and (folder not in _SHARDED_FOLDERS or not _SHARD.search(name))]
+
+
+def model_names(folder: str, root: Path | None = None) -> list[str]:
+    import folder_paths
+
+    if folder == "loras":
+        return _single_files(folder)
+    files = []
+    directories = set()
+    shards = set()
+    for base in magi2.roots(root or Path(folder_paths.models_dir), folder):
+        indexes = set()
+        for directory, _, filenames in os.walk(base):
+            for filename in filenames:
+                if filename.lower().endswith(".safetensors") and not _SHARD.search(filename):
+                    files.append(str((Path(directory) / filename).relative_to(base)))
+                elif folder in _SHARDED_FOLDERS and filename.lower().endswith(".safetensors.index.json"):
+                    indexes.add(Path(directory))
+        for path in indexes:
+            if path == base or path.name in (AUTO, "Select…"):
+                continue
+            try:
+                asset(path.name)
+            except ValueError:
+                continue
+            weights = shard_map(path)
+            if weights:
+                relative = path.relative_to(base)
+                directories.add(str(relative))
+                shards.update(str(relative / name) for name in set(weights.values()))
+    if folder == "vae":
+        files = [name for name in files if not re.search(r"turbo[-_ ]?vae", name, re.I)]
+    if folder in ("diffusion_models", "vae"):
+        files = [name for name in files if Path(name).name.lower() != "audio_latent_stats.safetensors"]
+    return sorted(directories | (set(files) - shards))
 
 
 def resolve_components(p: dict, components: dict) -> dict:
@@ -169,35 +216,70 @@ def resolve_components(p: dict, components: dict) -> dict:
         raise TelaError("Tela 本机模型配置无效")
     if components.get("diffusion_model") != AUTO:
         return components
-    name = _default_diffusion(Path(p["models_dir"]), model_names("diffusion_models"))
+    name = _default_diffusion(Path(p["models_dir"]), _single_files("diffusion_models"))
     if not name:
         raise ValueError("Tela 未找到 diffusion_model 默认权重，请手动选择文件")
     return dict(components, diffusion_model=name)
 
 
-def bind_components(p: dict, components: dict) -> dict:
-    import folder_paths
+def _selected_path(root: Path, key: str, name: str) -> Path:
+    folder = COMPONENTS[key]
+    if not name or Path(name).anchor or ".." in Path(name).parts or name in (AUTO, "Select…") or ":" in name:
+        raise ValueError(f"Tela 请重新选择 {key}")
+    if key == "diffusion_model":
+        asset(Path(name).name)
+    if name.lower().endswith((".pyt", ".pth", ".gguf")):
+        path = magi2.extra_files(root, key).get(name)
+        if path:
+            return path
+    for base in magi2.roots(root, folder):
+        path = base / name
+        if folder in _SHARDED_FOLDERS and path.is_dir():
+            if not shard_map(path):
+                raise ValueError(f"Tela {key} 分片索引无效或分片缺失，请重新选择")
+            return path
+        if (name.lower().endswith(".safetensors") and path.is_file()
+                and not (folder in _SHARDED_FOLDERS and _SHARD.search(name))):
+            return path
+    raise ValueError(f"Tela 请重新选择 {key}")
 
+
+def bind_components(p: dict, components: dict) -> dict:
     if p["id"] != PROFILE or p["mode"] != "managed" or not isinstance(components, dict):
         raise TelaError("Tela 本机模型配置无效")
     paths = {}
-    for key, folder in COMPONENTS.items():
+    root = Path(p["models_dir"])
+    magi = False
+    for key in COMPONENTS:
         name = components.get(key)
+        if not isinstance(name, str):
+            raise ValueError(f"Tela 请重新选择 {key}")
         if key != "diffusion_model" and name == AUTO:
-            if not _has_default(key, Path(p["models_dir"])):
+            if magi:
+                paths[key] = magi2.require_weight(root, key, paths)
+            elif not _has_default(key, root):
                 raise ValueError(f"Tela 未找到 {key} 默认权重，请手动选择文件")
             continue
-        if not isinstance(name, str) or name not in model_names(folder):
-            raise ValueError(f"Tela 请重新选择 {key}")
-        path = Path(folder_paths.get_full_path_or_raise(folder, name)).resolve()
+        path = _selected_path(root, key, name)
         if key == "diffusion_model":
-            if path != (Path(p["models_dir"]) / folder / asset(name)).resolve():
-                raise ValueError("Tela 底模须位于 models/diffusion_models 根目录")
+            magi = magi2.is_magi2(name) or magi2.has_signature(path, shard_map(path) if path.is_dir() else None)
+        elif not magi and path.suffix.lower() in (".pyt", ".pth", ".gguf"):
+            raise ValueError(f"Tela {key} 仅 MAGI-2 支持此格式")
         paths[key] = str(path)
+    if magi:
+        for key in ("turbo_vae", "tokenizer", "audio_latent_stats"):
+            paths[key] = magi2.require_weight(root, key, paths)
+        for key in ("video_vae", "audio_vae"):
+            paths[key] = magi2.convert_vae(Path(paths[key]))
     return dict(p, component_paths=paths)
 
 
-def describe(components: dict, spark: str, spectral: str, *, service_only: bool) -> tuple[dict, dict | None]:
+def describe(
+    components: dict, spark: str, spectral: str, vram_limit: int = -1, *, service_only: bool
+) -> tuple[dict, dict | None]:
+    if type(vram_limit) is not int or not VRAM_LIMIT_MIN <= vram_limit <= VRAM_LIMIT_MAX:
+        raise ValueError(f"Tela vram_limit 必须为 {VRAM_LIMIT_MIN} 到 {VRAM_LIMIT_MAX} 之间的整数")
+    vram_budget = "auto" if vram_limit == -1 else "0" if vram_limit == 0 else f"{vram_limit}gb"
     if spark not in ("off", "on") or spectral not in ("off", "on", "speed"):
         raise ValueError("Tela Spark 或 Spectral 模式无效")
     p = service_profile() if service_only else local_profile()
@@ -207,15 +289,19 @@ def describe(components: dict, spark: str, spectral: str, *, service_only: bool)
     # so the render node also receives the service settings via a direct link.
     config = dict(type="FAST_TELA_CONFIG", version=1, enabled=True, mode=p["mode"], profile=p["id"],
                   model_override="", two_stage_policy="tela_shared", spectral=spectral,
+                  vram_budget=vram_budget,
                   components={k: v for k, v in components.items() if k != "diffusion_model"})
     if spark == "on":
         config["attention"] = dict(method="spark-attn", keep_percent=20.0, start_percent=0.2, end_percent=1.0)
     if service_only:
         return config, None
     components = resolve_components(p, components)
-    bind_components(p, components)
-    engine = dict(kind="tela", version=1, profile=PROFILE, model_id=components["diffusion_model"],
-                  components=components, two_stage_policy="tela_shared", spectral=spectral, loras=[], warnings=[])
+    bound = bind_components(p, components)
+    engine = dict(kind="tela", version=1, profile=PROFILE, model_id=Path(components["diffusion_model"]).name,
+                  components=components, two_stage_policy="tela_shared", spectral=spectral,
+                  vram_budget=vram_budget, loras=[], warnings=[])
+    if "turbo_vae" in bound.get("component_paths", {}):
+        engine["family"] = "magi"
     if "attention" in config:
         engine["attention"] = config["attention"].copy()
     return config, {"engine": engine}
@@ -225,6 +311,8 @@ def apply_service_config(engine: dict, config: dict) -> dict:
     if engine["profile"] != PROFILE or config.get("profile") != PROFILE:
         raise TelaError("Tela 服务配置与 H3 模型加载器不匹配")
     result = dict(engine, components=dict(config["components"], diffusion_model=engine["model_id"]))
+    if "vram_budget" in config:
+        result["vram_budget"] = normalize_vram_budget(config["vram_budget"])
     if "attention" in config:
         result.setdefault("attention", config["attention"])
     return result
@@ -233,6 +321,11 @@ def apply_service_config(engine: dict, config: dict) -> dict:
 def _keys(path: Path) -> list[str]:
     from safetensors import SafetensorError, safe_open
 
+    if path.is_dir():
+        weights = shard_map(path)
+        if not weights:
+            raise ValueError(f"Tela {path.name} 分片索引无效或分片缺失")
+        return list(weights)
     try:
         with safe_open(str(path), framework="pt", device="cpu") as weights:
             return weights.keys()
@@ -240,7 +333,7 @@ def _keys(path: Path) -> list[str]:
         raise ValueError(f"Tela 无法读取权重 {path.name}") from exc
 
 
-def _register_lora(p: dict, model: str, name: str) -> dict:
+def _register_lora(p: dict, model: str, name: str, *, magi: bool = False) -> dict:
     import folder_paths
 
     root = Path(p.get("models_dir") or folder_paths.models_dir)
@@ -248,10 +341,14 @@ def _register_lora(p: dict, model: str, name: str) -> dict:
     if not name.lower().endswith(".safetensors") or not path.is_file():
         raise ValueError("Tela LoRA 须位于 models/loras 根目录")
     keys = _keys(path)
-    if not keys or not all(_H3_MODULE.match(key) for key in keys):
+    if magi:
+        pattern = re.compile(r"^(?:block\.)?layers\.\d+\..+\.(?:lora_(?:A|B|up|down)(?:\.weight)?|alpha)$")
+        if not keys or not all(pattern.fullmatch(key) for key in keys):
+            raise ValueError("Tela 请使用 MAGI-2 模型 LoRA。")
+    elif not keys or not all(_H3_MODULE.match(key) for key in keys):
         raise ValueError("Tela 仅支持 H3 模型 LoRA，检测到文本编码器或无法识别的权重")
     checkpoint = root / "diffusion_models" / asset(model)
-    quantized = re.search(r"int4|w4a[48]|fp4|4bit", model, re.I) or any(
+    quantized = magi or re.search(r"int4|w4a[48]|fp4|4bit", model, re.I) or any(
         k.endswith((".attn.qkv_proj.q_weight", ".attn.qkv_proj.weight_scale_2"))
         for k in _keys(checkpoint)
     )
@@ -276,7 +373,7 @@ def with_lora(loader: dict, name: str, strength: float) -> dict:
     model = engine["model_id"]
     entry = p.get("loras", {}).get(model, {}).get(name)
     if p["mode"] == "managed" and (not entry or entry.get("auto") is True):
-        entry = _register_lora(p, model, name)
+        entry = _register_lora(p, model, name, magi=engine.get("family") == "magi")
     if not entry or entry.get("model_only") is not True or entry.get("mode") not in ("branch", "fold"):
         raise ValueError(f"Tela 请先登记 {name} 的模型 LoRA 映射")
     remote = asset(entry["name"])

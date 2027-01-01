@@ -4,7 +4,9 @@ from typing import Any
 
 from comfy_api.latest import io
 
-from ..utils.tela_sdk.loader import AUTO, component_options, describe, model_names, with_lora
+from ..utils.tela_sdk.loader import (
+    AUTO, VRAM_LIMIT_MAX, VRAM_LIMIT_MIN, component_options, describe, model_names, with_lora,
+)
 
 _CONFIG = io.Custom(io_type="FAST_TELA_CONFIG")
 _LOADER = io.Custom(io_type="FAST_MODEL_LOADER")
@@ -29,6 +31,13 @@ class EasyTelaLoader(io.ComfyNode):
                 io.Combo.Input("audio_vae", options=options["audio_vae"]),
                 io.Combo.Input("spark", options=["off", "on"], default="off"),
                 io.Combo.Input("spectral", options=["off", "on", "speed"]),
+                io.Int.Input(
+                    "vram_limit", default=-1, min=VRAM_LIMIT_MIN, max=VRAM_LIMIT_MAX, step=1,
+                    tooltip=(
+                        "Tela --vram-budget in GiB: -1 = auto, 0 = no resident weights, 1..256 = limit. "
+                        "Restart the engine after changing it."
+                    ),
+                ),
             ],
             outputs=[
                 _CONFIG.Output(
@@ -48,7 +57,7 @@ class EasyTelaLoader(io.ComfyNode):
     @classmethod
     def execute(cls, diffusion_model: str, text_encoder: str = AUTO, video_vae: str = AUTO,
                 audio_vae: str = AUTO, spark: str = "off", spectral: str = "off",
-                engine: str = "") -> io.NodeOutput:
+                vram_limit: int = -1, engine: str = "") -> io.NodeOutput:
         components = dict(diffusion_model=diffusion_model, text_encoder=text_encoder,
                           video_vae=video_vae, audio_vae=audio_vae)
         hidden = getattr(cls, "hidden", None)
@@ -61,7 +70,7 @@ class EasyTelaLoader(io.ComfyNode):
             if isinstance(value, (list, tuple)) and len(value) == 2
             and isinstance(value[1], int) and str(value[0]) == uid
         }
-        return io.NodeOutput(*describe(components, spark, spectral, service_only=used == {0}))
+        return io.NodeOutput(*describe(components, spark, spectral, vram_limit, service_only=used == {0}))
 
 
 class EasyTelaLoraLoader(io.ComfyNode):

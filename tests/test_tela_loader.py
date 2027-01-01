@@ -46,6 +46,8 @@ def tela(monkeypatch, tmp_path):
     sdk = import_module("easy_media.utils.tela_sdk")
     monkeypatch.setattr(import_module("easy_media.utils.tela_sdk.profiles"), "_comfy_models_dir", None)
     control = import_module("easy_media.utils.tela_sdk.control")
+    monkeypatch.setattr(control.installer, "_catalogs", {})
+    monkeypatch.setattr(control.installer, "_retry_after", {})
     return nodes, project, sdk, control
 
 
@@ -152,6 +154,52 @@ def test_native_loader_chain_and_render_request(tela, tmp_path, monkeypatch, mod
     assert sdk.service._signature(client.profile) != sdk.service._signature(sdk.profile("easy-media"))
 
 
+def test_tela_vram_limit_reaches_managed_service(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, _ = tela
+    schema = nodes.EasyTelaLoader.define_schema()
+    vram = next(port for port in schema.inputs if port.name == "vram_limit")
+    assert vram.kwargs["default"] == -1 and vram.kwargs["min"] == -1 and vram.kwargs["max"] == 256
+    with pytest.raises(ValueError, match="vram_limit"):
+        nodes.EasyTelaLoader.execute(
+            "h3.safetensors", "clip.safetensors", "video.safetensors", "audio.safetensors",
+            vram_limit=257,
+        )
+    _, base = nodes.EasyTelaLoader.execute(
+        "h3.safetensors", "clip.safetensors", "video.safetensors", "audio.safetensors",
+        vram_limit=24,
+    ).values
+    base = nodes.EasyTelaLoraLoader.execute(base, "style.safetensors", 0.75).values[0]
+    assert base["engine"]["vram_budget"] == "24gb"
+    task = {
+        "version": 1, "project_node_id": "1", "segment_index": 0, "prompt": "one",
+        "ref_image_size": "match", "audio": "generate", "seed": 1, "frames": 24, "fps": 24,
+        "sampling_mode": "single", "input_size": [64, 64], "output_size": [64, 64],
+        "sampler": "euler", "sigmas": [1.0, 0.0], "upscale": None,
+    }
+    ready = Mock(side_effect=sdk.TelaError("end of test"))
+    monkeypatch.setattr(sdk, "ensure_ready", ready)
+    logged: list[str] = []
+    with pytest.raises(sdk.TelaError, match="end of test"):
+        sdk.render(
+            base["engine"], task, b"png", tmp_path, lambda: None, lambda _: None,
+            log_message=logged.append,
+        )
+    messages = "\n".join(logged)
+    for key, filename in (
+        ("diffusion_model", "diffusion_models/h3.safetensors"),
+        ("text_encoder", "text_encoders/clip.safetensors"),
+        ("video_vae", "vae/video.safetensors"),
+        ("audio_vae", "vae/audio.safetensors"),
+        ("lora[1]", "loras/style.safetensors"),
+    ):
+        assert f"{key}={str((tmp_path / filename).resolve())}" in messages
+    client = ready.call_args.args[0]
+    assert client.profile["vram_budget"] == "24gb"
+    args = sdk.service._serve_args(client.profile, client.endpoint)
+    assert args[args.index("--vram-budget") + 1] == "24gb"
+    assert sdk.service._signature(client.profile) != sdk.service._signature(sdk.profile("easy-media"))
+
+
 def test_native_controls_and_busy_guards(tela, monkeypatch):
     nodes, _, sdk, control = tela
     components = nodes.EasyTelaLoader.execute("h3.safetensors").values[1]["engine"]["components"]
@@ -211,7 +259,7 @@ def test_install_requires_explicit_local_directory_before_downloading(tela, inst
     assert not control.status()["install_dir"]
 
 
-def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path, monkeypatch, install_root):
+def test_installer_verifies_mirror_and_removes_previous_only_after_switch(tela, tmp_path, monkeypatch, install_root):
     nodes, _, sdk, control = tela
     installer = control.installer
     nodes.EasyTelaLoader.execute("h3.safetensors")
@@ -285,7 +333,9 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     assert not urls
     reinstall = control.control("install", {**options, "confirmation": check["confirmation"]})
     assert len(urls) == 1 and reinstall["executable"] != result["executable"]
-    assert Path(result["executable"]).read_bytes() == Path(reinstall["executable"]).read_bytes() == b"fixture"
+    assert not destination.exists()
+    assert Path(reinstall["executable"]).read_bytes() == b"fixture"
+    assert Path(before).exists()  # Unmanaged original executable.
     control.configure(Path(reinstall["executable"]), "v0.5.27")
     higher = control.control("install", {**options, "confirmation": check["confirmation"]})
     assert higher["confirmation"] == dict(current="v0.5.27", latest="v0.5.26", downgrade=True)
@@ -296,12 +346,15 @@ def test_installer_verifies_mirror_and_preserves_previous_install(tela, tmp_path
     with pytest.raises(sdk.TelaError, match="中断"):
         control.control("install", options)
     assert Path(sdk.profile("easy-media")["executable"]).read_bytes() == b"fixture"
+    (destination / ".installing").unlink()
     other = {**options, "install_dir": str(new_root)}
     pending = control.control("install", other)
     changed = control.control("install", {**other, "confirmation": pending["confirmation"]})
     assert Path(changed["executable"]).is_relative_to(new_root)
     assert control.status()["install_dir"] == str(new_root)
-    assert (destination / "bin/tela.exe").read_bytes() == b"fixture"
+    assert not destination.exists()
+    assert Path(reinstall["executable"]).is_file()  # Manually configured without install_dir.
+    assert Path(changed["executable"]).read_bytes() == b"fixture"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mock executable")
@@ -357,6 +410,26 @@ HTTPServer(('127.0.0.1', int(listen.split(':')[1])), Handler).serve_forever()
         with pytest.raises(sdk.TelaError, match="变更"):
             control.control("start", {"components": dict(components, video_vae="video.safetensors")})
         assert control.control("free", {})["free"] == 8192
+        initial_endpoint = f"http://127.0.0.1:{port}"
+        profile = sdk.service._owned[initial_endpoint].profile
+        magi = dict(profile, component_paths=dict(profile["component_paths"], turbo_vae="turbo.safetensors"),
+                    vram_budget="12gb")
+        client = sdk.service.Client(magi)
+        with sdk.service.active_job(initial_endpoint):
+            with sdk.service.active_job(initial_endpoint), pytest.raises(sdk.TelaError, match="忙碌"):
+                sdk.service.ensure_ready(client, "h3.safetensors", lambda: None)
+            assert control.status()["pid"] == info["pid"]
+            sdk.service.ensure_ready(client, "h3.safetensors", lambda: None)
+        restarted = control.status()["pid"]
+        assert restarted != info["pid"]
+        with sdk.service.active_job(initial_endpoint):
+            sdk.service.ensure_ready(client, "h3.safetensors", lambda: None)
+        assert control.status()["pid"] == restarted
+        limited = sdk.service.Client(dict(magi, vram_budget="10gb"))
+        with sdk.service.active_job(initial_endpoint):
+            sdk.service.ensure_ready(limited, "h3.safetensors", lambda: None)
+        assert control.status()["pid"] != restarted
+        assert sdk.service._owned[initial_endpoint].profile["vram_budget"] == "10gb"
         assert control.control("stop", {})["state"] == "stopped"
     finally:
         if control.status().get("pid"):
@@ -475,11 +548,12 @@ def test_fastuse_service_config_reaches_project_render(tela, monkeypatch, tmp_pa
     ready = Mock(side_effect=sdk.TelaError("startup reached"))
     monkeypatch.setattr(sdk, "ensure_ready", ready)
     config, direct = nodes.EasyTelaLoader.execute("Select…", "clip.safetensors", "video.safetensors",
-                                                   "audio.safetensors", "on", "speed").values
+                                                   "audio.safetensors", "on", "speed", 16).values
     assert direct is None
     assert config["type"] == "FAST_TELA_CONFIG" and config["version"] == 1 and config["enabled"] is True
     assert config["profile"] == "easy-media" and config["mode"] == "managed"
     assert config["model_override"] == "" and config["spectral"] == "speed"
+    assert config["vram_budget"] == "16gb"
     inputs = _tela_inputs()
     inputs.update(model_loader=[["12", 0]], sampling_mode=["single"])
     graph = project.EasyMultiTrackProject.execute(**inputs).expand
@@ -500,8 +574,11 @@ def test_fastuse_service_config_reaches_project_render(tela, monkeypatch, tmp_pa
         project.EasyTelaRender.execute(loader, task, refs, config)
     client, model = ready.call_args.args[:2]
     assert model == "h3-int4.safetensors"
+    assert client.profile["vram_budget"] == "16gb"
     assert client.profile["component_paths"]["diffusion_model"] == str(tmp_path / "diffusion_models" / model)
     assert client.profile["component_paths"]["video_vae"] == str(tmp_path / "vae/video.safetensors")
+    args = sdk.service._serve_args(client.profile, client.endpoint)
+    assert args[args.index("--vram-budget") + 1] == "16gb"
     assert "components" not in loader["engine"]
     prompt["11"]["inputs"]["开始加载"] = ["10", 1]
     with pytest.raises(ValueError, match="服务配置"):
@@ -738,3 +815,321 @@ def test_install_resumes_after_all_sources_fail(tela, install_root, monkeypatch)
     assert fetch.call_args.args[0].get_header("Range") == "bytes=32-"
     assert not partial.exists()
     assert (install_root / "v0.5.27-cu128/bin/tela.exe").read_bytes() == b"fixture"
+
+
+def test_sharded_components_reach_managed_service(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, control = tela
+    folders = sys.modules["folder_paths"]
+    monkeypatch.setattr(folders, "get_filename_list", lambda folder: [
+        str(p.relative_to(tmp_path / folder)) for p in (tmp_path / folder).rglob("*.safetensors")
+    ])
+    model = tmp_path / "diffusion_models/sharded-h3"
+    encoder = tmp_path / "text_encoders/Qwen"
+    for directory in (model, encoder):
+        directory.mkdir()
+        weights = {f"layer.{i}": f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)}
+        for key, filename in weights.items():
+            save_file({key: torch.zeros(1)}, directory / filename)
+        (directory / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weights}))
+    (model.parent / "model-00001-of-00041.safetensors").touch()
+    options = nodes.component_options()
+    assert model.name in options["diffusion_model"] and encoder.name in options["text_encoder"]
+    assert not any("-of-" in name for names in options.values() for name in names)
+    _, base = nodes.EasyTelaLoader.execute(model.name, encoder.name).values
+    engine = base["engine"]
+    assert engine["model_id"] == model.name
+    ready = Mock()
+    monkeypatch.setattr(sdk.service, "ensure_ready", ready)
+    control.control("start", {"components": engine["components"]})
+    client, model_id, _ = ready.call_args.args
+    assert model_id == model.name
+    args = sdk.service._serve_args(client.profile, client.endpoint)
+    assert args[args.index("--checkpoint") + 1] == str(model)
+    assert args[args.index("--text-encoder") + 1] == str(encoder)
+    (model / weights["layer.2"]).unlink()
+    assert model.name not in nodes.component_options()["diffusion_model"]
+    with pytest.raises(ValueError, match="diffusion_model"):
+        nodes.EasyTelaLoader.execute(model.name, encoder.name)
+
+
+@pytest.mark.parametrize("index", [None, "{", "{}", '{"weight_map": {}}',
+                                   '{"weight_map": {"w": "../h3.safetensors"}}',
+                                   '{"weight_map": {"w": ["part.safetensors"]}}'])
+def test_unusable_shard_directory_is_not_selectable(tela, tmp_path, index):
+    nodes = tela[0]
+    directory = tmp_path / "diffusion_models/incomplete"
+    directory.mkdir()
+    (directory / "part.safetensors").touch()
+    if index is not None:
+        (directory / "model.safetensors.index.json").write_text(index)
+    assert directory.name not in nodes.component_options()["diffusion_model"]
+    with pytest.raises(ValueError, match="diffusion_model"):
+        nodes.EasyTelaLoader.execute(directory.name)
+
+
+def test_slim_catalog_and_install(tela, tmp_path, monkeypatch, install_root):
+    import tarfile
+
+    control = tela[-1]
+    installer = control.installer
+    runtime = installer.cuda_runtime
+    monkeypatch.setattr(control.service, "installed_version", lambda exe: "0.6.3")
+    monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(runtime, "hardware", lambda: ("sm89", 13040))
+    toolkit = tmp_path / "CUDA"
+    monkeypatch.setenv("CUDA_PATH", str(toolkit))
+    (toolkit / "bin").mkdir(parents=True)
+    for name in ("cudart64_12.dll", "cublasLt64_12.dll"):
+        (toolkit / "bin" / name).write_bytes(b"runtime")
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:xz") as archive:
+        for name, data in [("bin/tela.exe", b"test"), ("BUILD_INFO.txt", b"CUDA=cu128")]:
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    data = raw.getvalue()
+    stamp = "20261231-122241"
+    def release(tag, label):
+        return dict(tag_name=tag, assets=[
+            dict(name=f"tela-slim-{label}-{cuda}-{sm}.tar.xz", size=len(data),
+                 digest="sha256:" + hashlib.sha256(data).hexdigest())
+            for cuda in ("cu128", "cu134") for sm in ("sm86", "sm89")])
+    snapshot = release("2026-12-31", stamp)
+    stable = release("v0.6.3", "v0.6.3-" + stamp)
+    monkeypatch.setattr(installer, "_fetch_catalog", lambda source: [snapshot, stable])
+    rows = control.control("releases", {"source": "slim"})["releases"]
+    assert [row["stable"] for row in rows] == [False, True]
+    assert rows[0]["recommended"] == f"tela-slim-{stamp}-cu128-sm89.tar.xz"
+    options = dict(source="slim", tag=rows[0]["tag"], filename=rows[0]["recommended"], install_dir=str(install_root))
+    with pytest.raises(installer.TelaError, match="GPU"):
+        control.control("install", dict(options, filename=options["filename"].replace("sm89", "sm86")))
+    def download(url, timeout):
+        assert url == "https://github.com/yolain/tela-slim-ci/releases/download/2026-12-31/" + options["filename"]
+        return io.BytesIO(data)
+    monkeypatch.setattr(installer, "urlopen", download)
+    result = control.control("install", options)
+    binary = Path(result["executable"])
+    assert binary.read_bytes() == b"test"
+    for name in ("cudart64_12.dll", "cublasLt64_12.dll"):
+        assert (binary.parent / name).read_bytes() == b"runtime"
+    (binary.parent / "cudart64_12.dll").unlink()
+    assert runtime.process_env(binary)["PATH"].startswith(str(toolkit / "bin"))
+    monkeypatch.setattr(control.service, "installed_version", lambda exe: "0.6.2")
+    monkeypatch.setattr(installer, "urlopen", lambda url, timeout: io.BytesIO(data))
+    with pytest.raises(installer.TelaError, match="不一致"):
+        control.control("install", dict(options, tag=rows[1]["tag"], filename=rows[1]["recommended"]))
+    assert control.status()["executable"] == str(binary)
+    assert not (install_root / "slim-v0.6.3-cu128-sm89").exists()
+    monkeypatch.setattr(runtime, "runtime_files", lambda *args: {})
+    assert not control.control("releases", {"source": "slim"})["releases"][0]["recommended"]
+    with pytest.raises(installer.TelaError, match="GPU"):
+        control.control("install", options)
+    assert control.status()["executable"] == str(binary)
+
+
+@pytest.mark.parametrize("sm,driver,expected", [
+    ("sm89", 12070, ""), ("sm86", 12080, "cu128"), ("sm120", 13000, "cu134"), ("sm75", 13040, ""),
+])
+def test_upstream_automatic_package_selection(tela, monkeypatch, sm, driver, expected):
+    installer = tela[-1].installer
+    monkeypatch.setattr(installer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(installer.cuda_runtime, "hardware", lambda: (sm, driver))
+    names = installer.release_filenames()
+    assets = [dict(name=name, size=42, digest="sha256:" + "a" * 64) for name in names.values()]
+    monkeypatch.setattr(installer, "_github", lambda source, endpoint: [dict(tag_name="v0.6.3", assets=assets)])
+    row = installer.releases("upstream", "")["releases"][0]
+    assert row["recommended"] == names.get(expected, "")
+    assert row["stable"]
+
+
+def test_release_cache_reuses_verified_metadata_during_github_cooldown(tela, monkeypatch, tmp_path):
+    installer = tela[-1].installer
+    monkeypatch.setattr(installer.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(installer.cuda_runtime, "hardware", lambda: ("sm89", 12080))
+    monkeypatch.setenv("EASY_MEDIA_TELA_GITHUB_TOKEN", "test-token")
+    name = installer.release_filenames()["cu128"]
+    asset = dict(name=name, size=42, digest="sha256:" + "a" * 64)
+    catalog = [dict(tag_name="v0.6.3", assets=[asset])]
+    denied = installer.HTTPError("https://api.github.com", 403, "denied", {"Retry-After": "120"}, None)
+    fetch = Mock(side_effect=[io.BytesIO(json.dumps(catalog).encode()), denied])
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    assert not installer.releases("upstream", "")["stale"]
+    assert not installer.releases("upstream", "")["stale"]
+    assert fetch.call_count == 1
+    request = fetch.call_args.args[0]
+    assert request.unredirected_hdrs["Authorization"] == "Bearer test-token"
+    assert "EASY_MEDIA_TELA_GITHUB_TOKEN" not in installer.cuda_runtime.process_env(tmp_path / "tela")
+    assert installer.releases("upstream", "", refresh=True)["stale"]
+    assert installer.releases("upstream", "", refresh=True)["stale"]
+    assert installer.selected_asset("upstream", "v0.6.3", name, "")["digest"] == asset["digest"]
+    assert fetch.call_count == 2
+    installer._catalogs.clear()
+    with pytest.raises(installer.TelaError, match="403"):
+        installer.releases("upstream", "")
+    assert fetch.call_count == 2
+
+
+@pytest.mark.parametrize("case", ["normal", "shared", "nested", "incomplete", "manual", "wrong_root", "locked"])
+def test_old_slim_directory_cleanup(tela, install_root, monkeypatch, case, caplog):
+    installer = tela[-1].installer
+    old = install_root / "slim-2026-12-31-123456-cu128-sm89-0123456789ab"
+    exe = old / "bin/tela.exe"
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    destination = (old if case == "nested" else install_root) / "v0.6.4-cu134"
+    destination.mkdir()
+    root = str(install_root)
+    if case == "shared":
+        monkeypatch.setattr(installer, "profiles", lambda: {"other": {"executable": str(exe)}})
+    elif case == "incomplete":
+        (old / ".installing").touch()
+    elif case == "manual":
+        root = ""
+    elif case == "wrong_root":
+        root = str(install_root.parent)
+    elif case == "locked":
+        monkeypatch.setattr(installer.shutil, "rmtree", Mock(side_effect=PermissionError("locked DLL")))
+    installer._remove_previous(str(exe), root, destination)
+    assert destination.is_dir()
+    assert old.exists() == (case != "normal")
+    if case == "locked":
+        assert "locked DLL" in caplog.text
+
+
+@pytest.mark.parametrize("success", [0, 1, 2])
+def test_slim_catalog_fallback_and_cold_install(tela, monkeypatch, success):
+    installer = tela[-1].installer
+    monkeypatch.setenv("EASY_MEDIA_TELA_GITHUB_TOKEN", "api-only")
+    monkeypatch.setattr(installer.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(installer, "_compatible", lambda *_: ("sm89", 12080, ["cu128"]))
+    name = "tela-slim-20261231-122241-cu128-sm89.tar.xz"
+    asset = dict(name=name, size=42, digest="sha256:" + "a" * 64, browser_download_url="https://example.invalid")
+    tag = "2026-12-31"
+    payload = json.dumps([dict(tag_name=tag, assets=[asset])]).encode()
+    urls = [*installer._SLIM_CATALOG_URLS, "https://api.github.com/repos/yolain/tela-slim-ci/releases?per_page=30"]
+    calls = []
+
+    def fetch(request, timeout):
+        calls.append(request.full_url)
+        assert request.get_header("Authorization") == ("Bearer api-only" if request.full_url == urls[2] else None)
+        if len(calls) > success:
+            return io.BytesIO(payload)
+        if len(calls) == 1:
+            raise TimeoutError("CDN timeout")
+        return io.BytesIO(b'[{"tag_name":"2026-12-31","assets":[]}]')
+
+    monkeypatch.setattr(installer, "urlopen", fetch)
+    item = installer.selected_asset("slim", tag, name, "")
+    assert item["url"] == f"https://github.com/yolain/tela-slim-ci/releases/download/{tag}/{name}"
+    assert installer.releases("slim", "")["releases"][0]["recommended"] == name
+    assert calls == urls[:success + 1]
+    installer.releases("slim", "", refresh=True)
+    assert calls[-1] == urls[0]
+
+
+@pytest.mark.parametrize("model", ["MAGI2.safetensors", "magi-2-w4a8"])
+def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, model):
+    nodes, _, sdk, control = tela
+    model_path = tmp_path / "diffusion_models" / model
+    if model_path.suffix:
+        model_path.touch()
+    else:
+        model_path.mkdir()
+        (model_path / "part.safetensors").touch()
+        (model_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": "part.safetensors"}}))
+    expected = {
+        "--text-encoder": "text_encoders/qwen3.5_27b_w4a8_int.safetensors",
+        "--tokenizer": "tokenizer/qwen3.5_27b/tokenizer.json",
+        "--turbo-vae": "vae/turbo_vae/model.safetensors",
+        "--audio-latent-stats": "vae/audio_latent_stats.safetensors",
+        "--video-vae": "vae/wan2.2_vae.safetensors",
+    }
+    for name in expected.values():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.touch()
+    for name in (tmp_path / "vae").glob("minimax*"):
+        name.unlink()
+    ear = tmp_path / "vae/ear_vae.pyt"
+    ear.touch()
+    shared = torch.ones(2)
+    load = Mock(return_value={"a": shared, "b": shared})
+    monkeypatch.setattr(torch, "load", load)
+    monkeypatch.setattr(torch, "__version__", "2.6.0")
+    monkeypatch.setattr(sdk.service, "_temp_root", lambda: tmp_path / "temp")
+    options = nodes.component_options()
+    assert options["audio_vae"][0] == "auto" and ear.name in options["audio_vae"]
+    assert ear.name not in options["video_vae"]
+    _, base = nodes.EasyTelaLoader.execute(model).values
+    profile = control.bind_components(sdk.profile("easy-media"), base["engine"]["components"])
+    args = sdk.service._serve_args(profile, profile["endpoint"])
+    assert "--video-vae-decode" not in args
+    save_file({f"block.layers.0.attn.qkv.lora_{side}": torch.zeros(1) for side in "AB"},
+              tmp_path / "loras/magi2_dmd2.safetensors")
+    adapted, = nodes.EasyTelaLoraLoader.execute(base, "magi2_dmd2.safetensors").values
+    assert adapted["engine"]["loras"][0]["mode"] == "branch"
+    for flag, name in expected.items():
+        assert args[args.index(flag) + 1] == str(tmp_path / name)
+    converted = Path(args[args.index("--audio-vae") + 1])
+    assert converted.is_file() and converted.suffix == ".safetensors"
+    nodes.EasyTelaLoader.execute(model, audio_vae=ear.name)
+    load.assert_called_once_with(ear, map_location="cpu", weights_only=True)
+    (tmp_path / expected["--tokenizer"]).unlink()
+    with pytest.raises(ValueError, match="tokenizer"):
+        nodes.EasyTelaLoader.execute(model)
+
+
+def test_magi2_external_nested_layout_and_manual_overrides(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, control = tela
+    base = tmp_path / "other_models"
+    folders = sys.modules["folder_paths"]
+    monkeypatch.setattr(folders, "get_folder_paths", lambda folder: [str(base / folder)], raising=False)
+    model = "collection/qtip_2bit_sharded"
+    diffusion = base / "diffusion_models" / model
+    diffusion.mkdir(parents=True)
+    (diffusion / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"foo": "part.safetensors"}}))
+    (diffusion / "part.safetensors").touch()
+    for name in ("diffusion_models/audio_latent_stats.safetensors",
+                 "text_encoders/Qwen3.5-27B/tokenizer.json", "text_encoders/local/qwen3.5_27b_w4a8_int.safetensors",
+                 "vae/sand-ai/MAGI-2-TurboVAED/model.safetensors", "vae/Wan2.2_VAE.pth",
+                 "vae/ear_vae/pretrained_weight/ear_vae_44k.pyt", "vae/custom/video.safetensors",
+                 "vae/custom/audio.safetensors", "text_encoders/manual/encoder.safetensors",
+                 "text_encoders/manual/tokenizer.json"):
+        path = base / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    options = nodes.component_options()
+    assert model in options["diffusion_model"]
+    assert model + "/part.safetensors" not in options["diffusion_model"]
+    assert "Wan2.2_VAE.pth" in options["video_vae"]
+    assert "ear_vae/pretrained_weight/ear_vae_44k.pyt" in options["audio_vae"]
+    assert "manual/encoder.safetensors" in options["text_encoder"]
+    monkeypatch.setattr(import_module("easy_media.utils.tela_sdk.magi2"), "convert_vae", str)
+    for manual in (False, True):
+        selected = ("manual/encoder.safetensors", "custom/video.safetensors", "custom/audio.safetensors") if manual else ()
+        _, result = nodes.EasyTelaLoader.execute(model, *selected).values
+        engine = result["engine"]
+        assert engine["model_id"] == diffusion.name
+        paths = control.bind_components(sdk.profile("easy-media"), engine["components"])["component_paths"]
+        assert paths["diffusion_model"] == str(diffusion)
+        assert paths["audio_latent_stats"] == str(base / "diffusion_models/audio_latent_stats.safetensors")
+        assert paths["turbo_vae"] == str(base / "vae/sand-ai/MAGI-2-TurboVAED/model.safetensors")
+        encoder = "manual/encoder.safetensors" if manual else "local/qwen3.5_27b_w4a8_int.safetensors"
+        assert paths["text_encoder"] == str(base / "text_encoders" / encoder)
+        assert paths["tokenizer"] == str(base / "text_encoders" / ("manual" if manual else "Qwen3.5-27B") / "tokenizer.json")
+        assert paths["video_vae"] == str(base / "vae" / ("custom/video.safetensors" if manual else "Wan2.2_VAE.pth"))
+        assert paths["audio_vae"] == str(base / "vae" / ("custom/audio.safetensors" if manual else "ear_vae/pretrained_weight/ear_vae_44k.pyt"))
+
+
+def test_magi2_auto_detects_only_complete_sharded_encoder(tela, tmp_path):
+    magi2 = import_module("easy_media.utils.tela_sdk.magi2")
+    encoder = tmp_path / "text_encoders/vendor/Qwen3.5-27B"
+    encoder.mkdir(parents=True)
+    shard = encoder / "model-00001-of-00001.safetensors"
+    (encoder / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"w": shard.name}}))
+    assert magi2.find_weight(tmp_path, "text_encoder") is None
+    shard.touch()
+    assert magi2.find_weight(tmp_path, "text_encoder") == encoder

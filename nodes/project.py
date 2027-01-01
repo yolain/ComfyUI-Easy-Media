@@ -1331,6 +1331,7 @@ class EasyTelaTask(io.ComfyNode):
                 io.Custom(io_type="EASY_TELA_TASK").Input("prior_task", optional=True),
                 io.Custom(io_type="EASY_TELA_REFS").Input("prior_refs", optional=True),
                 io.Audio.Input("locked_audio", optional=True),
+                io.Sigmas.Input("sigmas", optional=True),
             ],
             outputs=[
                 io.Custom(io_type="EASY_TELA_TASK").Output("task"),
@@ -1357,6 +1358,7 @@ class EasyTelaTask(io.ComfyNode):
         audios: list[Any] | None = None,
         videos: list[Any] | None = None,
         locked_audio: list[dict] | None = None,
+        sigmas: list[Any] | None = None,
     ) -> io.NodeOutput:
         # Task Output returns a list. Never let ComfyUI fan it out into multiple renders.
         if any(len(items) != 1 for items in (model_loader, plan, text, frames)) or (
@@ -1364,6 +1366,41 @@ class EasyTelaTask(io.ComfyNode):
         ):
             raise ValueError("Tela 每次仅处理一个镜头的采样计划。")
         options = plan[0]
+        if options.get("family") == "magi":
+            from ..utils.magi_sampling import magi_sampling_steps, magi_video_sigmas
+            from ..utils.tela_sdk.request import magi_frame_count
+
+            duration = options.get("total_frames", frames[0])
+            task = dict(options, prompt=text[0], frames=magi_frame_count(duration, options["fps"]))
+            task.pop("total_frames", None)
+            loras = tela_engine(model_loader[0])["loras"]
+            preset = task.pop("preset")
+            if preset == "custom":
+                if not sigmas or len(sigmas) != 1 or sigmas[0] is None:
+                    raise ValueError("MAGI-2 custom 需要一组 SIGMAS。")
+                task["sigmas"] = magi_video_sigmas(sigmas[0].detach().cpu().flatten().tolist())
+                task["steps"] = len(task["sigmas"]) - 1
+            else:
+                task["steps"] = magi_sampling_steps(
+                    preset, (item["name"] for item in loras if item["strength"] != 0),
+                )
+            if _first_input(locked_audio) is not None:
+                if flatten_media_inputs(audios):
+                    raise ValueError("MAGI-2 锁定音频时不能同时使用独立参考音频。")
+                task["audio"] = "forced"
+                audios = locked_audio
+            refs = encode_tela_references(images, videos, audios, task["ref_image_size"])
+            if "window" in task:
+                if task["audio"] == "forced":
+                    raise ValueError("MAGI-2 上下文（窗口）暂不支持锁定音频。")
+                if not text[0].strip() or "||" in text[0] or " | " in text[0]:
+                    raise ValueError("窗口提示词不能为空或包含 Tela 窗口分隔符。")
+                if prior_task:
+                    if not prior_refs:
+                        raise ValueError("MAGI-2 缺少前一窗口的参考素材。")
+                    task["prompt"] = prior_task[0]["prompt"] + " || " + text[0]
+                    return io.NodeOutput(task, prior_refs[0] + (refs,))
+            return io.NodeOutput(task, (refs,))
         task = tela_task(options, model_loader[0], _first_input(second), text[0], frames[0])
         if "extend_project" in options:
             tela_extend_task(task, options["extend_project"], options["duration"], options["context_length"])
@@ -1449,6 +1486,7 @@ class EasyTelaRender(io.ComfyNode):
             throw_exception_if_processing_interrupted,
             progress.update_absolute,
             preview=create_tela_preview_callback(task["project_node_id"], task["segment_index"]),
+            log_message=lambda message: log_node_info("Tela", message),
         )
         for warning in result["warnings"]:
             log_node_info("Tela", warning)
@@ -1481,8 +1519,86 @@ class EasyTelaRelease(io.ComfyNode):
         return io.NodeOutput(project_name)
 
 
+def _magi_tela_project(kwargs: dict, hidden: Any, loader: Any, info: dict) -> io.NodeOutput:
+    def option(name: str, default: Any = None) -> Any:
+        return _first_input(kwargs.get(name), default)
+
+    fps = info["frame_rate"]
+    size = [info["width"], info["height"]]
+    if fps not in (12.5, 25) or any(n < 32 or n % 16 for n in size):
+        raise ValueError("MAGI-2 需要 12.5 或 25 fps，宽高至少为 32 且为 16 的倍数。")
+    mode, _ = _h3_sampling_mode_config(kwargs.get("sampling_mode"))
+    if mode != "single" or _raw_project_input(kwargs.get("sampler")) is not None:
+        raise ValueError("MAGI-2 请使用 Single 和 Tela 内置采样器，断开 sampler。")
+    sigmas = _raw_project_input(kwargs.get("sigmas"))
+    preset = "custom" if sigmas is not None else option("sampling_plan", "light")
+    if preset == "custom" and sigmas is None:
+        raise ValueError("MAGI-2 custom 请连接 SIGMAS。")
+    project = safe_h3_project_name(option("project_name"))
+    save_mode = option("project_save", "new")
+    start = int(option("segment_start_number", 1)) - 1
+    count = int(option("segment_count", -1))
+    groups = h3_context_window_groups(info)
+    selected = select_h3_task_entries([group[0][1] for group in groups], start, count)
+    if not selected or start < 0 or save_mode not in ("new", "override"):
+        raise ValueError("请检查 MAGI-2 起始片段、片段数量和保存方式。")
+    graph = GraphBuilder()
+    previous = {}
+    for index, entry in selected:
+        group = groups[index]
+        continuity = _h3_continuity_mode(entry)
+        if continuity != "shot":
+            raise ValueError("MAGI-2 首段请选择分镜，后续仅支持分镜或上下文（窗口）。")
+        duration = group[-1][1]["end_frame"] - entry["start_frame"]
+        mode = entry["task"]["content"].get("task_mode", "default")
+        if len(group) > 1:
+            length = entry["end_frame"] - entry["start_frame"]
+            if any(member["start_frame"] != entry["start_frame"] + i * length
+                   or member["end_frame"] - member["start_frame"] != length
+                   for i, (_, member) in enumerate(group)):
+                raise ValueError("MAGI-2 上下文窗口需要等长且相邻的片段。")
+        prior = {}
+        for source_index, member in group:
+            content = member["task"]["content"]
+            if (member["end_frame"] <= member["start_frame"] or mode not in ("default", "ref")
+                    or content.get("task_mode", "default") != mode or member.get("marker_mode")
+                    or task_refmod_names(info, member)):
+                raise ValueError("MAGI-2 请选择非空的默认或参考任务，窗口组内模式需一致，关闭标记和 RefMod。")
+            output = graph.node(
+                "easy multiTrackTaskOutput", tracks_info=_hidden_project_input_link(hidden, "tracks_info") or info,
+                task_index=source_index, prompt_format="default", **previous,
+            )
+            plan = dict(
+                family="magi", version=1, project_node_id=str(_first_input(getattr(hidden, "unique_id", None)) or "project"),
+                segment_index=index, seed=int(option("seed", 42)), fps=fps, output_size=size,
+                sampling_mode="single", preset=preset, task_mode=mode,
+                ref_image_size=content.get("ref_image_size", "match"), audio="generate", upscale=None,
+            )
+            if len(group) > 1:
+                plan.update(window={"count": len(group)}, total_frames=duration)
+            task = graph.node(
+                "easy telaTask", model_loader=loader, plan=plan, text=output.out(1), frames=output.out(3),
+                images=output.out(4), audios=output.out(5), videos=output.out(6), locked_audio=output.out(8),
+                **prior, **({"sigmas": sigmas} if sigmas is not None else {}),
+            )
+            prior = {"prior_task": task.out(0), "prior_refs": task.out(1)}
+        result = graph.node("easy telaRender", model_loader=loader, task=task.out(0), refs=task.out(1))
+        saved = graph.node(
+            "easy telaArtifact", project_name=project, tracks_info=info, task=task.out(0), result=result.out(0),
+            project_save=save_mode, reset_versions=save_mode == "override" and count == -1,
+            last_segment=index == selected[-1][0], timeline_frames=duration,
+        )
+        done = graph.node("easy telaRelease", result=result.out(0), project_name=saved.out(0))
+        previous = {"previous": done.out(0)}
+    return io.NodeOutput(done.out(0), None, start + 1, len(selected), expand=graph.finalize())
+
+
 def _tela_project(kwargs: dict, hidden: Any, loader: Any, policy: str, prompt: dict, tela_config: Any) -> io.NodeOutput:
     info = parse_tracks_info(kwargs["tracks_info"])
+    if info.get("format") == "Magi":
+        if tela_config is not None:
+            raise ValueError("Magi 格式请直接连接 easy telaLoader 的模型输出，可串接 Tela LoRA。")
+        return _magi_tela_project(kwargs, hidden, loader, info)
     uid = _first_input(getattr(hidden, "unique_id", None))
     validate_h3_project_outputs(info, prompt, uid)
     mode, config = _h3_sampling_mode_config(kwargs.get("sampling_mode"))
@@ -1709,7 +1825,7 @@ class EasyMultiTrackProject(io.ComfyNode):
             display_name="MultiTrack Project",
             category="EasyUse/MultiTrackEditor",
             description=(
-                "Build and execute a multi-track MiniMax H3 project with optional "
+                "Render a Tela MAGI-2 project in Single mode or a MiniMax H3 project with optional "
                 "first-pass and second-pass sampling."
             ),
             is_input_list=True,
@@ -1945,6 +2061,8 @@ class EasyMultiTrackProject(io.ComfyNode):
         if not uses_linked_prepare:
             _require_minimax_h3_model(model)
         info = parse_tracks_info(kwargs.get("tracks_info"))
+        if info.get("format") == "Magi":
+            raise ValueError("Magi 格式请连接 easy telaLoader 的模型输出。")
         hidden_inputs = getattr(cls, "hidden", None)
         validate_h3_project_outputs(
             info,

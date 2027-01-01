@@ -77,6 +77,8 @@ def _browse_install_dir(value: object) -> dict:
 
 def control(action: str, data: dict) -> dict:
     global _operation, _install_id, _percent, _install_snapshot
+    if action == "releases":
+        return installer.releases(data.get("source", "upstream"), status()["executable"], refresh=data.get("refresh") is True)
     if action == "browse":
         return _browse_install_dir(data.get("path", ""))
     if action == "cancel":
@@ -110,12 +112,15 @@ def control(action: str, data: dict) -> dict:
             confirmation = installer.install(
                 data.get("cuda", "cu128"), data.get("mirror", "github"), _progress,
                 current["installed_version"], data.get("install_dir"), data.get("confirmation"),
+                source=data.get("source", "upstream"), tag=data.get("tag", ""),
+                filename=data.get("filename", ""), previous=current["executable"],
+                previous_root=current["install_dir"],
             )
         elif action == "start":
             p = local_profile()
             components = resolve_components(p, data.get("components"))
             p = bind_components(p, components)
-            model = components["diffusion_model"]
+            model = Path(components["diffusion_model"]).name
             with service.active_job(p["endpoint"]):
                 service.ensure_ready(Client(p), model, lambda: None)
         elif action == "stop":

@@ -257,6 +257,21 @@ def test_save_project_videos_refreshes_combine_after_publishing_batch(
     )]
 
 
+def test_project_data_normalizes_clip_frames_to_timeline_fps(
+    existing_video_project, monkeypatch,
+):
+    _, _, directory, manifest = existing_video_project
+    manifest.update(fps=12.5, width=512, height=320, task_segments=[])
+    (directory / "project.json").write_text(json.dumps(manifest))
+    video = import_module("easy_media.utils.video")
+    monkeypatch.setattr(video, "ffprobe_info", lambda _: {
+        "width": 512, "height": 320, "frame_count": 126, "fps": 25.0, "duration": 5.04,
+    })
+    data = import_module("easy_media.utils.h3_project").load_h3_project_data("demo")
+    assert data["frame_rate"] == 12.5
+    assert [clip["source_frame_count"] for clip in data["clips"]] == [63, 63]
+
+
 @pytest.mark.parametrize("project_save", ["new", "override"])
 def test_save_project_videos_restores_media_if_manifest_update_fails(
     existing_video_project, monkeypatch, project_save,
@@ -8242,8 +8257,8 @@ def test_tela_artifact_preserves_active_version_on_failure(monkeypatch, tmp_path
     assert not staged.exists() and manifest.read_bytes() == before
 
 
-@pytest.mark.parametrize("frames,timeline", [(24, 0), (141, 125)])
-def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
+@pytest.mark.parametrize("fps,frames,timeline", [(24, 24, 0), (24, 141, 125), (12.5, 65, 63), (25, 126, 125)])
+def test_tela_video_round_trip(monkeypatch, tmp_path, fps, frames, timeline):
     import shutil
     import subprocess
 
@@ -8253,20 +8268,23 @@ def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
     monkeypatch.delitem(sys.modules, "easy_media.utils.video", raising=False)
     video = import_module("easy_media.utils.video")
     info = dict(_tela_inputs()["tracks_info"][0], width=128, height=96)
-    if timeline:
+    if fps != 24:
+        info.update(format="Magi", frame_rate=fps)
+        info["tracks"][0]["segments"][0]["end_frame"] = timeline
+    elif timeline:
         _add_tela_lock({"tracks_info": [info]}, 0, timeline)
     staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
     staged.parent.mkdir(parents=True)
-    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=128x96:rate=24",
-                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", str(frames / 24), "-c:v", "mpeg4",
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=size=128x96:rate={fps}",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", str(frames / fps), "-c:v", "mpeg4",
                     "-c:a", "aac", str(staged)], check=True)
-    task = dict(output_size=[128, 96], segment_index=0, sampling_mode="single", frames=frames, seed=33)
+    task = dict(fps=fps, output_size=[128, 96], segment_index=0, sampling_mode="single", frames=frames, seed=33)
     result = dict(version=1, job_id="test-job", staged_path=str(staged.relative_to(tmp_path)))
     module.EasyTelaArtifact.execute("roundtrip", info, task, result, timeline_frames=timeline)
     composed = module._project_module.compose_h3_project_video("roundtrip")
     try:
         probe = video.ffprobe_info(str(composed))
-        assert probe["has_audio"] and probe["frame_count"] == (timeline or frames)
+        assert probe["fps"] == fps and probe["has_audio"] and probe["frame_count"] == (timeline or frames)
     finally:
         composed.unlink(missing_ok=True)
 
@@ -8687,6 +8705,7 @@ def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
     for key in ("TELA_WORK_DIR", "TEMP", "TMP", "TMPDIR"):
         assert launch.call_args.kwargs["env"][key] == str(directory)
     assert os.environ["TELA_WORK_DIR"] == str(tmp_path)
+    assert launch.call_args.kwargs["cwd"] is None
     assert str(directory) in caplog.text
     with pytest.raises(service.TelaError, match="exit=1") as exc:
         service._wait_ready(client, child, deadline, lambda: None)
@@ -8701,10 +8720,58 @@ def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
         launch.assert_not_called()
 
 
+def test_tela_magi2_launch_resolves_bare_lora_names(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    _load_minimax_node(monkeypatch)
+    service = import_module("easy_media.utils.tela_sdk.service")
+    monkeypatch.setattr(service.platform, "system", lambda: "Linux")
+    root = tmp_path / "temp"
+    monkeypatch.setattr(sys.modules["folder_paths"], "get_temp_directory", lambda: str(root))
+    loras = tmp_path / "models" / "loras"
+    loras.mkdir(parents=True)
+    profile = dict(
+        id="local",
+        executable=sys.executable,
+        models_dir=str(tmp_path / "models"),
+        residency="park",
+        component_paths={"turbo_vae": str(tmp_path / "models/vae/turbo_vae.safetensors")},
+    )
+    client = types.SimpleNamespace(profile=profile, endpoint="http://127.0.0.1:8765", key="")
+    monkeypatch.setattr(service.subprocess, "run", Mock(return_value=types.SimpleNamespace(
+        returncode=0, stdout=b"sfumato tela 0.6.0 (abi v1)")))
+    launch = Mock(return_value=Mock(pid=123, stdout=BytesIO(b"")))
+    monkeypatch.setattr(service.subprocess, "Popen", launch)
+    service._launch(client, service.time.monotonic() + 5)
+    assert launch.call_args.kwargs["cwd"] == loras
+
+
+def test_tela_vram_budget_profile_and_launch_args(monkeypatch, tmp_path):
+    _load_minimax_node(monkeypatch)
+    profiles = import_module("easy_media.utils.tela_sdk.profiles")
+    service = import_module("easy_media.utils.tela_sdk.service")
+    config = tmp_path / "profiles.json"
+    config.write_text(json.dumps({"profiles": [{
+        "id": "local", "mode": "managed", "endpoint": "http://127.0.0.1:8765",
+        "executable": sys.executable, "models_dir": str(tmp_path), "vram_budget": "32gb",
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("TELA_PROFILES_FILE", str(config))
+    profile = profiles.profile("local")
+    assert profile["vram_budget"] == "32gb"
+    with pytest.raises(ValueError, match="vram_budget"):
+        profiles.normalize_vram_budget("32")
+    args = service._serve_args(profile, profile["endpoint"])
+    assert args[args.index("--vram-budget") + 1] == "32gb"
+    assert service._signature(profile) != service._signature(dict(profile, vram_budget="24gb"))
+    assert service._signature(dict(profile, vram_budget="auto")) == service._signature(
+        {key: value for key, value in profile.items() if key != "vram_budget"}
+    )
+
+
 @pytest.mark.parametrize("case", [
-    "timeout", "exited", "denied", "timeout_busy",
-    "idle", "legacy", "changed_profile", "changed_busy", "busy", "queued", "unknown", "shared", "live_parent",
-    "other_exe", "other_args", "other_temp", "other_config", "no_state", "no_pid",
+    "timeout", "exited", "denied", "idle", "legacy", "changed_profile", "changed_busy",
+    "busy", "queued", "unknown", "shared", "live_parent", "other_args", "other_temp",
+    "other_config", "no_state", "other_exe", "no_pid",
 ])
 def test_tela_restart_recovery(monkeypatch, tmp_path, case):
     from unittest.mock import Mock
@@ -8744,29 +8811,32 @@ def test_tela_restart_recovery(monkeypatch, tmp_path, case):
     if case in {"changed_profile", "changed_busy"}:
         client.profile = dict(profile, executable=str(tmp_path / "new-tela.exe"),
                               models_dir=str(tmp_path), residency="server")
-    if case in {"timeout", "timeout_busy"}:
-        proc.wait.side_effect = [service.psutil.TimeoutExpired(5), None]
-        monkeypatch.setattr(service, "_available", lambda url: False)
-        client.get.side_effect = [health, dict(health, jobs_queued=int(case == "timeout_busy"))]
-        if case == "timeout_busy":
-            with pytest.raises(service.TelaError, match="正忙"):
-                service._recover_orphan(client, base)
-            proc.kill.assert_not_called()
-        else:
-            service._recover_orphan(client, base)
-            proc.kill.assert_called_once()
-            assert proc.wait.call_count == 2
-        return
-    if case == "denied":
-        proc.cmdline.side_effect = service.psutil.AccessDenied(proc.pid)
-        monkeypatch.setattr(service, "_available", lambda url: False)
-        with pytest.raises(service.TelaError, match="读取启动参数失败.*AccessDenied.*321"):
+    if case == "other_exe":
+        with pytest.raises(service.TelaError, match="非 Tela 进程"):
             service._recover_orphan(client, base)
         proc.terminate.assert_not_called()
         return
+    if case == "no_pid":
+        with pytest.raises(service.TelaError, match="无法定位监听进程"):
+            service._recover_orphan(client, base)
+        proc.terminate.assert_not_called()
+        return
+    if case == "timeout":
+        proc.wait.side_effect = [service.psutil.TimeoutExpired(5), None]
+        service._recover_orphan(client, base)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        assert proc.wait.call_count == 2
+        return
+    if case == "denied":
+        proc.cmdline.side_effect = service.psutil.AccessDenied(proc.pid)
+        service._recover_orphan(client, base)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+        return
     if case == "exited":
         proc.wait.side_effect = service.psutil.NoSuchProcess(proc.pid)
-    if case in {"idle", "legacy", "changed_profile", "exited"}:
+    if case in {"idle", "legacy", "changed_profile", "exited", "shared"}:
         from contextlib import nullcontext
 
         monkeypatch.setattr(service, "_startup_lock", lambda *args: nullcontext(base))
@@ -8777,14 +8847,17 @@ def test_tela_restart_recovery(monkeypatch, tmp_path, case):
         monkeypatch.setattr(service, "_wait_ready", Mock(return_value=health))
         assert service._managed(client, lambda: None, []) == (health, False)
         service._owned.pop(endpoint).lease.close()
-        client.get.assert_called_once_with("/health")
+        client.get.assert_not_called()
         proc.terminate.assert_called_once()
         proc.wait.assert_called_once_with(timeout=5)
         launch.assert_called_once()
+        if case == "shared":
+            assert not base.with_suffix(".shared").exists()
     else:
-        with pytest.raises(service.TelaError):
-            service._recover_orphan(client, base)
-        proc.terminate.assert_not_called()
+        service._recover_orphan(client, base)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+
 
 @pytest.mark.parametrize("version, supported", [
     ("0.5.22", False), ("0.5.23rc1", False), ("0.5.23", True), ("0.5.100", True),
@@ -9084,3 +9157,95 @@ def test_tela_context_chain_and_restart(monkeypatch, tmp_path):
     ).values
     assert short["extend"]["frames"] == 39
     assert short["frames"] == project.minimax_frame_count(125 + 39, round_up=True)
+
+
+@pytest.mark.parametrize("fps,duration,frames", [(12.5, 63, 65), (25, 125, 126)])
+@pytest.mark.parametrize("mode,image_count", [("default", 0), ("default", 1), ("ref", 2)])
+def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, image_count):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _tela_inputs()
+    info = inputs["tracks_info"][0]
+    info.update(format="Magi", frame_rate=fps)
+    segment = info["tracks"][0]["segments"][0]
+    segment.update(end_frame=duration)
+    segment["content"]["task_mode"] = mode
+    loader = inputs["model_loader"][0]
+    loader["engine"]["model_id"] = "magi-2-w4a8"
+    loader["engine"]["loras"] = [dict(name="magi2_dmd2_v4_4-6step_WIP_g0120.safetensors", strength=1, mode="branch")]
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    nodes = {node["class_type"]: node["inputs"] for node in graph.values()}
+    assert nodes["easy telaArtifact"]["timeline_frames"] == duration
+    plan = nodes["easy telaTask"]["plan"]
+    images = [torch.zeros(1, 16, 16, 3)] * image_count
+    task, refs = project.EasyTelaTask.execute([loader], [plan], ["@图片1 <Picture 2>" if mode == "ref" else "scene"], [duration], images).values
+    request = import_module("easy_media.utils.tela_sdk.request")
+    payload, _ = request.build_request(loader["engine"], task, refs)
+    assert payload["prompt"] == ("figure_1 figure_2" if mode == "ref" else "scene")
+    assert payload["fps"] == fps and payload["frames"] == frames and payload["steps"] == 8
+    assert payload["size"] == "1376x768" and payload["audio"] == "generate"
+    assert len(payload.get("refs", [])) == (2 if mode == "ref" else 0)
+    assert any(o.startswith("first-frame=data:image/png;base64,") for o in payload["options"]) == (image_count == 1)
+    assert "window-rope=global" in payload["options"]
+    assert f"window-frames={frames}" in payload["options"]
+    assert not any(o.startswith("window-blend=") for o in payload["options"])
+    assert not any(o.startswith(("sampler=", "knots=", "latent-upscaler=")) for o in payload["options"])
+
+
+@pytest.mark.parametrize("plan,base,dmd", [
+    ("ultra_light", 8, 6), ("light", 12, 8), ("medium", 16, 10), ("high", 24, 12),
+])
+def test_magi_sampling_policy(monkeypatch, plan, base, dmd):
+    _load_minimax_node(monkeypatch)
+    steps = import_module("easy_media.utils.magi_sampling").magi_sampling_steps
+    assert steps(plan, ["style.safetensors"]) == base
+    assert steps(plan, ["style.safetensors", "MAGI2-DMD2-v4.safetensors"]) == dmd
+
+
+def test_magi_custom_sigmas_link_and_tela_knots(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _tela_inputs()
+    inputs["tracks_info"][0].update(format="Magi", frame_rate=25)
+    inputs["sampling_plan"] = ["custom"]
+    with pytest.raises(ValueError, match="SIGMAS"):
+        project.EasyMultiTrackProject.execute(**inputs)
+    graph = project.EasyMultiTrackProject.execute(**inputs, sigmas=[["77", 0]]).expand
+    node = next(n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    assert node["sigmas"] == ["77", 0]
+    loader = inputs["model_loader"][0]
+    execute = project.EasyTelaTask.execute
+    args = ([loader], [node["plan"]], ["scene"], [125], [])
+    with pytest.raises(ValueError, match="SIGMAS"):
+        execute(*args, sigmas=[torch.tensor([1., 1., 0.])])
+    task, refs = execute(*args, sigmas=[torch.tensor([1., .875, 0.])]).values
+    request = import_module("easy_media.utils.tela_sdk.request")
+    payload, _ = request.build_request(loader["engine"], task, refs)
+    assert payload["steps"] == 2
+    assert "knots=1.0,0.5,0.0" in payload["options"]
+
+
+@pytest.mark.parametrize("fps", [12.5, 25])
+def test_magi_explicit_windows_then_single_shot(monkeypatch, fps):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _with_context_windows(_tela_inputs(), [63] * 3, ["shot", "context_window", "shot"])
+    inputs["tracks_info"][0].update(format="Magi", frame_rate=fps)
+    inputs["segment_count"] = [-1]
+    loader = inputs["model_loader"][0]
+    loader["engine"]["model_id"] = "magi-2"
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    tasks = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert [n["plan"]["segment_index"] for n in tasks] == [0, 0, 1]
+    assert [n["inputs"]["timeline_frames"] for n in graph.values()
+            if n["class_type"] == "easy telaArtifact"] == [126, 63]
+    execute = project.EasyTelaTask.execute
+    first, refs = execute([loader], [tasks[0]["plan"]], ["walk"], [63], []).values
+    second, groups = execute([loader], [tasks[1]["plan"]], ["run"], [63], [],
+                             prior_task=[first], prior_refs=[refs]).values
+    request = import_module("easy_media.utils.tela_sdk.request")
+    payload, _ = request.build_request(loader["engine"], second, groups)
+    assert payload["prompt"] == "walk || run"
+    width, overlap = (73, 20) if fps == 12.5 else (69, 16)
+    assert f"window-frames={width}" in payload["options"] and f"window-overlap={overlap}" in payload["options"]
+    assert "window-blend=warmup:auto:13" in payload["options"]
+    third, refs = execute([loader], [tasks[2]["plan"]], ["jump"], [63], []).values
+    payload, _ = request.build_request(loader["engine"], third, refs)
+    assert f"window-frames={third['frames']}" in payload["options"]

@@ -59,7 +59,9 @@ describe('multitrack utilities', () => {
     expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '1-2', '1-3', '2'])
     expect(getContextWindowTasks(data)[2].canJoin).toBe(true)
 
+    expect(getContextWindowTasks(data, undefined, true)[2].canJoin).toBe(true)
     taskTrack.segments[1].end_frame = 230
+    expect(getContextWindowTasks(data, undefined, true)[1].canJoin).toBe(false)
     expect(getContextWindowTasks(data)[2].canJoin).toBe(false)
     taskTrack.segments[1].content.continuity_mode = 'shot'
     expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '2', '2-2', '3'])
@@ -2379,4 +2381,21 @@ describe('multitrack utilities', () => {
     expect(cloned?.content.context_overlap_frames).toBe(56)
     expect(cloned?.content.joint_decode).toBe(true)
   })
+})
+
+it('preserves 12.5 fps across retiming, normalization and integer frame timecodes', () => {
+  const data = remapTrackDataFrameRate(createDefaultTrackData(), 12.5)
+  expect(normalizeTrackData(data).frame_rate).toBe(12.5)
+  expect(Number.isInteger(data.total_length)).toBe(true)
+  for (let frame = 1; frame <= 760; frame++) {
+    const label = formatMultiTrackDurationTimecode(frame / 12.5, 12.5)
+    expect(formatMultiTrackTime(frame, { frameRate: 12.5, showFrames: true })).toBe(label)
+    expect(parseMultiTrackDurationTimecode(label, 12.5)).toBe(frame / 12.5)
+  }
+})
+
+it('aligns Magi custom dimensions to the Tela video grid', () => {
+  expect(parseMultiTrackPreviewResolution({
+    resolution: 'Custom', format: 'Magi', width: 897, height: 511,
+  }, null)).toMatchObject({ width: 912, height: 512 })
 })

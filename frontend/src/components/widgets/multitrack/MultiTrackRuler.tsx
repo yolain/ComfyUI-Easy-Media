@@ -61,8 +61,9 @@ export function buildTicks(totalLength: number, frameRate: number, timelineWidth
 
   const minStepSeconds = MIN_LABEL_SPACING_PX / Math.max(pixelsPerFrame * safeFrameRate, 1)
   const stepSeconds = SECOND_STEPS.find((candidate) => candidate >= minStepSeconds) ?? SECOND_STEPS[SECOND_STEPS.length - 1]
-  const stepFrames = Math.max(1, Math.round(stepSeconds * safeFrameRate))
-  for (let frame = 0; frame <= totalLength; frame += stepFrames) {
+  const stepFrames = Math.max(1, stepSeconds * safeFrameRate)
+  for (let index = 0; index * stepFrames <= totalLength; index++) {
+    const frame = Math.ceil(index * stepFrames)
     pushTick(frame, formatMultiTrackTime(frame, { frameRate: safeFrameRate, showFrames: true }), true)
   }
   if (ticks.at(-1)?.time !== totalLength && hasLabelSpacing(totalLength)) {

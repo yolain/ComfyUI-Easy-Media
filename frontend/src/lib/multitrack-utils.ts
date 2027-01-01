@@ -17,9 +17,19 @@ import { synchronizeSharedTaskMods, taskMods } from './task-mod-utils'
 export const MULTITRACK_DEFAULT_FRAME_RATE = 24
 export const MULTITRACK_DEFAULT_TOTAL_LENGTH = 120
 export const MULTITRACK_MIN_DURATION_SECONDS = 5
+export function multiTrackTaskModes(format?: string) {
+  return MULTITRACK_TASK_MODES.filter(mode => format === 'Magi'
+    ? mode === 'default' || mode === 'ref'
+    : mode !== 'passthrough' || format === 'MiniMax')
+}
+
 export const MULTITRACK_TASK_MODES = ['default', 'ref', 'edit', 'l2v', 'passthrough'] as const
 export const MULTITRACK_DEFAULT_TASK_MODE: MultiTrackTaskMode = 'default'
 export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift', 'context_window'] as const
+export function multiTrackContinuityModes(format?: string) {
+  return MULTITRACK_CONTINUITY_MODES.filter(mode => format !== 'Magi' || mode === 'shot' || mode === 'context_window')
+}
+
 export const MULTITRACK_DEFAULT_CONTINUITY_MODE: MultiTrackContinuityMode = 'shot'
 export const MULTITRACK_CONTEXT_OVERLAP_OPTIONS = [5, 22, 39, 56, 73, 90] as const
 export type MultiTrackContextOverlapFrames = (typeof MULTITRACK_CONTEXT_OVERLAP_OPTIONS)[number]
@@ -30,6 +40,7 @@ export const MULTITRACK_DEFAULT_VOLUME_DB = 0
 export const MULTITRACK_MIN_VOLUME_DB = -20
 export const MULTITRACK_MAX_VOLUME_DB = 6
 export const MULTITRACK_MEDIA_TRACK_LIMIT = 3
+export const MAGI_FRAME_RATES = [12.5, 25] as const
 export const MULTITRACK_FRAME_RATE_OPTIONS = [16, 20, 24, 25, 30, 50, 60] as const
 
 export function getMultiTrackTrackHeight(type: string, taskOverview = false): number {
@@ -213,21 +224,23 @@ export function formatMultiTrackDurationTimecode(duration: number, frameRate: nu
   const totalSeconds = Math.floor(totalFrames / safeFrameRate)
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
-  const frames = totalFrames % safeFrameRate
+  const frames = totalFrames - Math.ceil(totalSeconds * safeFrameRate)
   return [minutes, seconds, frames].map((value) => value.toString().padStart(2, '0')).join(':')
 }
 
 export function parseMultiTrackDurationTimecode(value: string, frameRate: number): number | null {
-  if (!Number.isInteger(frameRate) || frameRate <= 0) return null
+  if (!Number.isFinite(frameRate) || frameRate <= 0) return null
   const match = /^(\d{2,}):([0-5]\d):(\d{2})$/.exec(value.trim())
   if (!match) return null
 
   const minutes = Number.parseInt(match[1], 10)
   const seconds = Number.parseInt(match[2], 10)
   const frames = Number.parseInt(match[3], 10)
-  if (frames >= frameRate) return null
-
-  const duration = (minutes * 60) + seconds + (frames / frameRate)
+  // At 12.5 fps consecutive seconds contain 13 and 12 frame starts.
+  const second = minutes * 60 + seconds
+  const frame = Math.ceil(second * frameRate) + frames
+  if (frame >= Math.ceil((second + 1) * frameRate)) return null
+  const duration = frame / frameRate
   return duration > 0 ? duration : null
 }
 
@@ -250,7 +263,7 @@ export function formatMultiTrackTime(
   const secondsLabel = wholeSeconds.toString().padStart(2, '0')
 
   if (options.showFrames && frameRate > 0) {
-    const frameLabel = (totalFrames % frameRate).toString().padStart(2, '0')
+    const frameLabel = (totalFrames - Math.ceil(totalSeconds * frameRate)).toString().padStart(2, '0')
     if (options.showHours !== false && hours > 0) {
       return `${hours.toString().padStart(2, '0')}:${minutesLabel}:${secondsLabel}:${frameLabel}`
     }
@@ -376,8 +389,8 @@ export function calculateTotalLength(
   tracks: MultiTrack[],
   frameRate: number = MULTITRACK_DEFAULT_FRAME_RATE,
 ): number {
-  const safeFrameRate = Math.max(1, Math.round(frameRate))
-  const minimumLength = MULTITRACK_MIN_DURATION_SECONDS * safeFrameRate
+  const safeFrameRate = Math.max(1, frameRate)
+  const minimumLength = Math.round(MULTITRACK_MIN_DURATION_SECONDS * safeFrameRate)
   const maxEnd = calculateMaxSegmentEnd(tracks)
   return maxEnd > 0 ? maxEnd : minimumLength
 }
@@ -412,6 +425,7 @@ function normalizeContinuityMode(value: unknown): MultiTrackContinuityMode {
 export function getContextWindowTasks(
   data: TrackData,
   continuityModes?: ReadonlyMap<string, MultiTrackContinuityMode>,
+  magi = false,
 ) {
   const tasks = data.tracks.filter((track) => track.type === 'task').flatMap((track) => track.segments)
     .sort((a, b) => a.start_frame - b.start_frame)
@@ -446,7 +460,12 @@ export function getContextWindowTasks(
     const root = previousChild ? windowStart : previous
     const windowLength = root ? 5 + Math.max(0, Math.round((duration(root) - 5) / 17)) * 17 : 0
     const rootMode = root && continuityMode(root)
-    const canJoin = root != null && previous != null && windowLength >= 22
+    const canJoin = magi
+      ? root != null && previous != null && (rootMode ?? 'shot') === 'shot'
+        && (entry.task.content.task_mode ?? 'default') === (root.task.content.task_mode ?? 'default')
+        && entry.start === previous.end && duration(entry) === duration(root)
+        && duration(root) * 2 > (data.frame_rate === 25 ? 34 : 33)
+      : root != null && previous != null && windowLength >= 22
       && entry.end - root.start > windowLength
       && entry.task.content.task_mode !== 'passthrough' && previous.task.content.task_mode !== 'passthrough'
       && (root === entries[0] || (rootMode !== 'context_drift' && rootMode !== 'context_swap'))
@@ -465,7 +484,7 @@ export function getContextWindowTasks(
   })
 }
 
-export function getContextWindowSelectionUpdates(data: TrackData, selected: MultiTrackSegment[]) {
+export function getContextWindowSelectionUpdates(data: TrackData, selected: MultiTrackSegment[], magi = false) {
   if (selected.length < 2) return undefined
 
   const selectedById = new Map(selected.map((task) => [task.id, task]))
@@ -486,7 +505,7 @@ export function getContextWindowSelectionUpdates(data: TrackData, selected: Mult
     if (task.id !== rootId) modes.set(task.id, 'context_window')
   }
 
-  const planned = getContextWindowTasks(data, modes)
+  const planned = getContextWindowTasks(data, modes, magi)
   const group = planned[start].segmentNumber
   if (selectedTasks.some((_, index) => planned[start + index].segmentNumber !== group)
     || planned.some((task) => task.segmentNumber === group && task.isChild && !task.canJoin)) return undefined
@@ -1508,7 +1527,7 @@ export function updateMultiTrackSegmentDuration(
 }
 
 export function remapTrackDataFrameRate(data: TrackData, nextFrameRate: number): TrackData {
-  const safeNextFrameRate = Math.max(1, Math.round(nextFrameRate))
+  const safeNextFrameRate = Math.max(1, nextFrameRate)
   if (safeNextFrameRate === data.frame_rate) return data
 
   const tracks = data.tracks.map((track) => ({
@@ -1724,6 +1743,16 @@ export function parseMultiTrackPreviewResolution(
   resolution: unknown,
   firstVideoMetadata: MultiTrackVideoMetadata | null,
 ): MultiTrackPreviewResolution {
+  const parsed = previewResolution(resolution, firstVideoMetadata)
+  if (!resolution || typeof resolution !== 'object' || !('format' in resolution) || resolution.format !== 'Magi') return parsed
+  const align = (size: number) => Math.max(32, Math.ceil(size / 16) * 16)
+  return { ...parsed, width: align(parsed.width), height: align(parsed.height) }
+}
+
+function previewResolution(
+  resolution: unknown,
+  firstVideoMetadata: MultiTrackVideoMetadata | null,
+): MultiTrackPreviewResolution {
   const values = typeof resolution === 'string'
     ? { resolution }
     : resolution && typeof resolution === 'object'
@@ -1749,6 +1778,7 @@ export function parseMultiTrackPreviewResolution(
       Cosmos: 16,
       Wan: 8,
       MiniMax: 32,
+      Magi: 16,
     }
     const multiple = typeof values.format === 'string' ? formatMultiples[values.format] ?? 1 : 1
     const scale = Math.sqrt(megapixels * 1024 * 1024 / (widthRatio * heightRatio))
@@ -1973,7 +2003,7 @@ export function createDefaultTrackData(): TrackData {
 }
 
 export function normalizeTrackData(raw: LegacyTrackData): TrackData {
-  const frameRate = Math.max(1, Math.round(raw.frame_rate ?? MULTITRACK_DEFAULT_FRAME_RATE))
+  const frameRate = Math.max(1, raw.frame_rate ?? MULTITRACK_DEFAULT_FRAME_RATE)
   const tracks = raw.tracks.map((track) => {
     const normalizedTrack = omitLegacyVolume(track)
     const legacyAudioLocked = (track.type === 'audio' || track.type === 'video') && track.segments.some((segment) => (

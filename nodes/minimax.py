@@ -3135,7 +3135,7 @@ class EasyTelaArtifact(io.ComfyNode):
                 or not probe.get("has_audio")
                 or [probe.get("width"), probe.get("height")] != task["output_size"]
                 or probe.get("frame_count") != task["frames"]
-                or probe.get("fps") != 24
+                or probe.get("fps") != task.get("fps", 24)
             ):
                 raise ValueError("请检查 ffprobe、视频尺寸、帧数、帧率和音轨。")
             prefix = task.get("extend", {}).get("frames", 0)
@@ -3146,7 +3146,7 @@ class EasyTelaArtifact(io.ComfyNode):
             if 0 < timeline_frames < task["frames"]:
                 from ..utils.h3_tela import trim_tela_video
 
-                trim_tela_video(source, timeline_frames, task["output_size"], prefix)
+                trim_tela_video(source, timeline_frames, task["output_size"], prefix, task.get("fps", 24))
             info = parse_tracks_info(tracks_info)
             name = safe_h3_project_name(project_name)
             directory = root / "easy_media" / "projects" / name

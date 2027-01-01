@@ -13,6 +13,25 @@ from typing import Iterator
 from urllib.parse import urlsplit
 
 
+_VRAM_BUDGET_UNIT = re.compile(r"^(\d+(?:\.\d+)?)(gib|gb|mib|mb)$", re.IGNORECASE)
+
+
+def normalize_vram_budget(value: object) -> str:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return "auto"
+    if not isinstance(value, str):
+        raise ValueError("Tela vram_budget 必须为字符串")
+    text = value.strip().lower()
+    if text in ("auto", "off", "none"):
+        return "auto"
+    if text == "0":
+        return "0"
+    match = _VRAM_BUDGET_UNIT.fullmatch(text)
+    if not match or float(match.group(1)) <= 0:
+        raise ValueError("Tela vram_budget 仅支持 auto、0 或带 mb/gb 单位的正数")
+    return text
+
+
 def endpoint_url(value: object, managed: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError("请填写 Tela 服务地址")
@@ -181,6 +200,12 @@ def profiles() -> dict[str, dict]:
             raise ValueError(f"Tela {name} 的模型和 LoRA 映射应为字典")
         if not isinstance(p.get("latent_upscalers", []), list):
             raise ValueError(f"Tela {name} 的 latent_upscalers 应为文件名列表")
+        if "vram_budget" in p:
+            budget = normalize_vram_budget(p["vram_budget"])
+            if budget == "auto":
+                p.pop("vram_budget", None)
+            else:
+                p["vram_budget"] = budget
         if p["mode"] == "managed":
             p["executable"] = _managed_executable(p.get("executable"))
             if _comfy_models_dir and not p.get("models_dir"):

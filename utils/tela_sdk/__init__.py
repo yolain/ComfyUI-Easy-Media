@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from .client import MIN_VERSION, Client, PreviewCallback, TelaError, log
-from .profiles import profile, register_comfy_models_dir, register_upscaler
+from .profiles import normalize_vram_budget, profile, register_comfy_models_dir, register_upscaler
 from .references import References
 from .request import asset, build_request, request_loras
 from .service import active_job, ensure_ready, stop
@@ -31,6 +31,55 @@ __all__ = [
 __version__ = "1.0.0"
 _staging = Path("easy_media/.tela-staging")
 _signing_key = secrets.token_bytes(32)
+_COMPONENT_PATH_KEYS = (
+    "diffusion_model",
+    "text_encoder",
+    "video_vae",
+    "audio_vae",
+    "turbo_vae",
+    "tokenizer",
+    "audio_latent_stats",
+)
+
+
+def _model_log_entries(p: dict, engine: dict, task: dict) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    paths = p.get("component_paths") or {}
+    components = engine.get("components") or {}
+    for key in _COMPONENT_PATH_KEYS:
+        value = paths.get(key)
+        if not value:
+            component = components.get(key)
+            if component == "auto":
+                value = "auto"
+            elif component and component != "Select…":
+                value = component
+        if value:
+            entries.append((key, str(value)))
+    models_dir = Path(p.get("models_dir") or "")
+    for index, item in enumerate(request_loras(engine, task), 1):
+        name = item["name"]
+        candidate = models_dir / "loras" / name if models_dir else None
+        entries.append((f"lora[{index}]", str(candidate) if candidate and candidate.is_file() else name))
+    if task.get("upscale"):
+        name = task["upscale"]["model"]
+        candidate = models_dir / "latent_upscale_models" / name if models_dir else None
+        entries.append(("latent_upscaler", str(candidate) if candidate and candidate.is_file() else name))
+    return entries
+
+
+def _log_model_paths(
+    p: dict,
+    engine: dict,
+    task: dict,
+    log_message: Callable[[str], None] | None,
+) -> None:
+    for label, value in _model_log_entries(p, engine, task):
+        message = f"模型路径 | {label}={value}"
+        if log_message is not None:
+            log_message(message)
+        else:
+            log.info("Tela %s", message)
 
 
 def _filename(p: dict, job_id: str, nonce: str) -> str:
@@ -47,6 +96,7 @@ def render(
     interrupt: Callable[[], None],
     progress: Callable[[int], None],
     preview: PreviewCallback | None = None,
+    log_message: Callable[[str], None] | None = None,
 ) -> dict:
     payload, warnings = build_request(engine, task, png)
     p = profile(engine["profile"])
@@ -54,8 +104,14 @@ def render(
         from .loader import bind_components
 
         p = bind_components(p, engine["components"])
-        if engine["components"]["diffusion_model"] != payload["model"]:
+        vram_budget = normalize_vram_budget(engine.get("vram_budget"))
+        if vram_budget != "auto":
+            p = dict(p, vram_budget=vram_budget)
+        if ("turbo_vae" in p.get("component_paths", {})) != (task.get("family") == "magi"):
+            raise TelaError("请检查模型与多轨 format 是否匹配，MAGI-2 请选择 Magi。")
+        if Path(engine["components"]["diffusion_model"]).name != payload["model"]:
             raise TelaError("Tela 底模配置不一致")
+    _log_model_paths(p, engine, task, log_message)
     assets = []
     registered = p.get("loras", {}).get(engine["model_id"], {})
     for item in request_loras(engine, task):
@@ -84,9 +140,13 @@ def render(
         if preview is not None:
             payload["preview"] = True
         interrupt()
+        if task.get("family") == "magi":
+            log.info("Tela MAGI-2 size=%s frames=%s fps=%s vram_budget=%s %s",
+                     payload["size"], task["frames"], task["fps"], p.get("vram_budget", "auto"),
+                     " ".join(o for o in payload["options"] if o.startswith("window-")))
         job_id = client.submit(payload)
         log.info("Tela Project %s segment %s job %s", task["project_node_id"], task["segment_index"], job_id)
-        if "window" in task:
+        if "window" in task and task.get("family") != "magi":
             log.info(
                 "Tela %s frames=%s audio=%s sampler=%s steps=%s groups=%s %s",
                 job_id, task["frames"], payload["audio"], task["sampler"], len(task["sigmas"]) - 1,

@@ -36,11 +36,13 @@ export function useTelaEngine(app: ComfyApp) {
   const [status, setStatus] = useState<EngineStatus>()
   const [pending, setPending] = useState<Action>()
   const [error, setError] = useState('')
+  const [installError, setInstallError] = useState('')
   const [offline, setOffline] = useState('')
   const action = useRef<AbortController | null>(null)
   const revision = useRef(0)
   const cancelling = useRef<AbortController | null>(null)
   const [cancelPending, setCancelPending] = useState(false)
+  const beforeInstall = useRef<string | undefined>(undefined)
   const installing = pending === 'install'
 
   useEffect(() => () => {
@@ -51,15 +53,21 @@ export function useTelaEngine(app: ComfyApp) {
   useEffect(() => {
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    let activeDownload = false
     let failures = 0
     async function poll() {
       const id = revision.current
       try {
         const next = await request(app, controller.signal)
         if (id === revision.current && !controller.signal.aborted) {
+          activeDownload = next.operation === 'install'
           failures = 0
           setStatus(next)
           setOffline('')
+          // The long-running POST can time out while the host continues downloading.
+          if (next.operation === 'install' || (next.executable && next.executable !== beforeInstall.current)) {
+            setInstallError('')
+          }
         }
       } catch (cause) {
         if (id !== revision.current || controller.signal.aborted) return
@@ -67,7 +75,7 @@ export function useTelaEngine(app: ComfyApp) {
         failures++
         if (!installing || !(cause instanceof TypeError) || failures >= 3) setOffline(String(cause))
       } finally {
-        if (!controller.signal.aborted) timer = setTimeout(poll, action.current ? 1000 : 5000)
+        if (!controller.signal.aborted) timer = setTimeout(poll, action.current || activeDownload ? 1000 : 5000)
       }
     }
     // Get the server-issued install ID promptly, then refresh once cleanup ends.
@@ -104,8 +112,11 @@ export function useTelaEngine(app: ComfyApp) {
     if (action.current) return
     const controller = new AbortController()
     action.current = controller
+    if (name === 'install') beforeInstall.current = status?.executable
     setPending(name)
     setError('')
+    setInstallError('')
+    setOffline('')
     try {
       const body = { ...data, action: name }
       let result = await request(app, controller.signal, body)
@@ -126,14 +137,18 @@ export function useTelaEngine(app: ComfyApp) {
         return true
       }
     } catch (cause) {
-      if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause))
+      if (!controller.signal.aborted) {
+        const message = cause instanceof Error ? cause.message : String(cause)
+        if (name === 'install') setInstallError(message)
+        else setError(message)
+      }
     } finally {
       revision.current++
       action.current = null
       if (!controller.signal.aborted) setPending(undefined)
     }
-  }, [app, t])
+  }, [app, t, status?.executable])
 
   const operation = cancelPending || status?.operation === 'cancel' ? 'cancel' : pending || status?.operation
-  return { status, operation, error: error || offline, run, cancelInstall }
+  return { status, operation, error: error || installError || offline, run, cancelInstall }
 }
