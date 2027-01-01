@@ -27,6 +27,7 @@ else:
 
 from .cuda_runtime import process_env
 from .client import MIN_VERSION, Client, HTTPError, TelaError, log, supports_version
+from .profiles import normalize_vram_budget
 
 
 @dataclass
@@ -93,6 +94,9 @@ def _serve_args(p: dict, endpoint: str) -> list[str]:
     args = [str(Path(p["executable"])), "serve", "--offline", "--listen", listen, "--models", str(Path(p["models_dir"]))]
     if p["residency"] != "server":
         args += ["--residency", p["residency"]]
+    vram_budget = normalize_vram_budget(p.get("vram_budget"))
+    if vram_budget != "auto":
+        args += ["--vram-budget", vram_budget]
     paths = p.get("component_paths", {})
     for name, flag in (("diffusion_model", "--checkpoint"), ("text_encoder", "--text-encoder"),
                        ("video_vae", "--video-vae"), ("video_vae", "--video-vae-decode"),
@@ -261,6 +265,9 @@ def _signature(p: dict, *, legacy: bool = False) -> str:
     values = [p.get(k) for k in keys]
     if p.get("component_paths"):
         values.append(sorted(p["component_paths"].items()))
+    vram_budget = normalize_vram_budget(p.get("vram_budget"))
+    if vram_budget != "auto":
+        values.append(vram_budget)
     if legacy:
         # Previous managed servers launched with an explicit empty LoRA stack.
         values.extend([None, ["none"]])
@@ -315,6 +322,11 @@ def _recover_orphan(client: Client, base: Path) -> None:
         if residency not in ("server", "keep", "park"):
             raise TelaError(conflict)
         previous = dict(p, executable=argv[0], models_dir=argv[6], residency=residency)
+        if "--vram-budget" in argv:
+            index = argv.index("--vram-budget")
+            previous["vram_budget"] = argv[index + 1] if index + 1 < len(argv) else ""
+        else:
+            previous.pop("vram_budget", None)
         legacy = argv[-4:-2] == ["--lora", "none"]
         if saved == _signature(p, legacy=legacy):
             previous = p

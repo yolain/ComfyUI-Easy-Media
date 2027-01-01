@@ -11,11 +11,13 @@ from pathlib import Path
 from . import magi2
 from .client import TelaError, log
 from .shards import shard_map
-from .profiles import edit_profile, profile, profiles, register_comfy_models_dir
+from .profiles import edit_profile, normalize_vram_budget, profile, profiles, register_comfy_models_dir
 from .request import asset, number
 
 PROFILE = "easy-media"
 AUTO = "auto"
+VRAM_LIMIT_MIN = -1
+VRAM_LIMIT_MAX = 256
 COMPONENTS = {"diffusion_model": "diffusion_models", "text_encoder": "text_encoders",
               "video_vae": "vae", "audio_vae": "vae"}
 
@@ -272,7 +274,12 @@ def bind_components(p: dict, components: dict) -> dict:
     return dict(p, component_paths=paths)
 
 
-def describe(components: dict, spark: str, spectral: str, *, service_only: bool) -> tuple[dict, dict | None]:
+def describe(
+    components: dict, spark: str, spectral: str, vram_limit: int = -1, *, service_only: bool
+) -> tuple[dict, dict | None]:
+    if type(vram_limit) is not int or not VRAM_LIMIT_MIN <= vram_limit <= VRAM_LIMIT_MAX:
+        raise ValueError(f"Tela vram_limit 必须为 {VRAM_LIMIT_MIN} 到 {VRAM_LIMIT_MAX} 之间的整数")
+    vram_budget = "auto" if vram_limit == -1 else "0" if vram_limit == 0 else f"{vram_limit}gb"
     if spark not in ("off", "on") or spectral not in ("off", "on", "speed"):
         raise ValueError("Tela Spark 或 Spectral 模式无效")
     p = service_profile() if service_only else local_profile()
@@ -282,6 +289,7 @@ def describe(components: dict, spark: str, spectral: str, *, service_only: bool)
     # so the render node also receives the service settings via a direct link.
     config = dict(type="FAST_TELA_CONFIG", version=1, enabled=True, mode=p["mode"], profile=p["id"],
                   model_override="", two_stage_policy="tela_shared", spectral=spectral,
+                  vram_budget=vram_budget,
                   components={k: v for k, v in components.items() if k != "diffusion_model"})
     if spark == "on":
         config["attention"] = dict(method="spark-attn", keep_percent=20.0, start_percent=0.2, end_percent=1.0)
@@ -290,7 +298,8 @@ def describe(components: dict, spark: str, spectral: str, *, service_only: bool)
     components = resolve_components(p, components)
     bound = bind_components(p, components)
     engine = dict(kind="tela", version=1, profile=PROFILE, model_id=Path(components["diffusion_model"]).name,
-                  components=components, two_stage_policy="tela_shared", spectral=spectral, loras=[], warnings=[])
+                  components=components, two_stage_policy="tela_shared", spectral=spectral,
+                  vram_budget=vram_budget, loras=[], warnings=[])
     if "turbo_vae" in bound.get("component_paths", {}):
         engine["family"] = "magi"
     if "attention" in config:
@@ -302,6 +311,8 @@ def apply_service_config(engine: dict, config: dict) -> dict:
     if engine["profile"] != PROFILE or config.get("profile") != PROFILE:
         raise TelaError("Tela 服务配置与 H3 模型加载器不匹配")
     result = dict(engine, components=dict(config["components"], diffusion_model=engine["model_id"]))
+    if "vram_budget" in config:
+        result["vram_budget"] = normalize_vram_budget(config["vram_budget"])
     if "attention" in config:
         result.setdefault("attention", config["attention"])
     return result

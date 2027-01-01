@@ -1474,6 +1474,7 @@ class EasyTelaRender(io.ComfyNode):
             throw_exception_if_processing_interrupted,
             progress.update_absolute,
             preview=create_tela_preview_callback(task["project_node_id"], task["segment_index"]),
+            log_message=lambda message: log_node_info("Tela", message),
         )
         for warning in result["warnings"]:
             log_node_info("Tela", warning)

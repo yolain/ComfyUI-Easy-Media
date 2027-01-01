@@ -154,6 +154,52 @@ def test_native_loader_chain_and_render_request(tela, tmp_path, monkeypatch, mod
     assert sdk.service._signature(client.profile) != sdk.service._signature(sdk.profile("easy-media"))
 
 
+def test_tela_vram_limit_reaches_managed_service(tela, tmp_path, monkeypatch):
+    nodes, _, sdk, _ = tela
+    schema = nodes.EasyTelaLoader.define_schema()
+    vram = next(port for port in schema.inputs if port.name == "vram_limit")
+    assert vram.kwargs["default"] == -1 and vram.kwargs["min"] == -1 and vram.kwargs["max"] == 256
+    with pytest.raises(ValueError, match="vram_limit"):
+        nodes.EasyTelaLoader.execute(
+            "h3.safetensors", "clip.safetensors", "video.safetensors", "audio.safetensors",
+            vram_limit=257,
+        )
+    _, base = nodes.EasyTelaLoader.execute(
+        "h3.safetensors", "clip.safetensors", "video.safetensors", "audio.safetensors",
+        vram_limit=24,
+    ).values
+    base = nodes.EasyTelaLoraLoader.execute(base, "style.safetensors", 0.75).values[0]
+    assert base["engine"]["vram_budget"] == "24gb"
+    task = {
+        "version": 1, "project_node_id": "1", "segment_index": 0, "prompt": "one",
+        "ref_image_size": "match", "audio": "generate", "seed": 1, "frames": 24, "fps": 24,
+        "sampling_mode": "single", "input_size": [64, 64], "output_size": [64, 64],
+        "sampler": "euler", "sigmas": [1.0, 0.0], "upscale": None,
+    }
+    ready = Mock(side_effect=sdk.TelaError("end of test"))
+    monkeypatch.setattr(sdk, "ensure_ready", ready)
+    logged: list[str] = []
+    with pytest.raises(sdk.TelaError, match="end of test"):
+        sdk.render(
+            base["engine"], task, b"png", tmp_path, lambda: None, lambda _: None,
+            log_message=logged.append,
+        )
+    messages = "\n".join(logged)
+    for key, filename in (
+        ("diffusion_model", "diffusion_models/h3.safetensors"),
+        ("text_encoder", "text_encoders/clip.safetensors"),
+        ("video_vae", "vae/video.safetensors"),
+        ("audio_vae", "vae/audio.safetensors"),
+        ("lora[1]", "loras/style.safetensors"),
+    ):
+        assert f"{key}={str((tmp_path / filename).resolve())}" in messages
+    client = ready.call_args.args[0]
+    assert client.profile["vram_budget"] == "24gb"
+    args = sdk.service._serve_args(client.profile, client.endpoint)
+    assert args[args.index("--vram-budget") + 1] == "24gb"
+    assert sdk.service._signature(client.profile) != sdk.service._signature(sdk.profile("easy-media"))
+
+
 def test_native_controls_and_busy_guards(tela, monkeypatch):
     nodes, _, sdk, control = tela
     components = nodes.EasyTelaLoader.execute("h3.safetensors").values[1]["engine"]["components"]
@@ -482,11 +528,12 @@ def test_fastuse_service_config_reaches_project_render(tela, monkeypatch, tmp_pa
     ready = Mock(side_effect=sdk.TelaError("startup reached"))
     monkeypatch.setattr(sdk, "ensure_ready", ready)
     config, direct = nodes.EasyTelaLoader.execute("Select…", "clip.safetensors", "video.safetensors",
-                                                   "audio.safetensors", "on", "speed").values
+                                                   "audio.safetensors", "on", "speed", 16).values
     assert direct is None
     assert config["type"] == "FAST_TELA_CONFIG" and config["version"] == 1 and config["enabled"] is True
     assert config["profile"] == "easy-media" and config["mode"] == "managed"
     assert config["model_override"] == "" and config["spectral"] == "speed"
+    assert config["vram_budget"] == "16gb"
     inputs = _tela_inputs()
     inputs.update(model_loader=[["12", 0]], sampling_mode=["single"])
     graph = project.EasyMultiTrackProject.execute(**inputs).expand
@@ -507,8 +554,11 @@ def test_fastuse_service_config_reaches_project_render(tela, monkeypatch, tmp_pa
         project.EasyTelaRender.execute(loader, task, refs, config)
     client, model = ready.call_args.args[:2]
     assert model == "h3-int4.safetensors"
+    assert client.profile["vram_budget"] == "16gb"
     assert client.profile["component_paths"]["diffusion_model"] == str(tmp_path / "diffusion_models" / model)
     assert client.profile["component_paths"]["video_vae"] == str(tmp_path / "vae/video.safetensors")
+    args = sdk.service._serve_args(client.profile, client.endpoint)
+    assert args[args.index("--vram-budget") + 1] == "16gb"
     assert "components" not in loader["engine"]
     prompt["11"]["inputs"]["开始加载"] = ["10", 1]
     with pytest.raises(ValueError, match="服务配置"):

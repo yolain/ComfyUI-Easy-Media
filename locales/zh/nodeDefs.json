@@ -471,7 +471,11 @@
       "video_vae": { "name": "视频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
       "audio_vae": { "name": "音频 VAE", "options": { "Select…": "请选择…", "auto": "自动" } },
       "spark": { "name": "Spark" },
-      "spectral": { "name": "Spectral" }
+      "spectral": { "name": "Spectral" },
+      "vram_limit": {
+        "name": "显存上限 (GB)",
+        "tooltip": "-1 为自动，0 为不常驻权重，1–256 为 GiB 上限；传给 Tela 的 --vram-budget。修改后需重启引擎。"
+      }
     },
     "outputs": {
       "0": {

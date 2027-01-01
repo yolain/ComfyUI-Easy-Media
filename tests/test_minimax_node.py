@@ -8731,6 +8731,28 @@ def test_tela_magi2_launch_resolves_bare_lora_names(monkeypatch, tmp_path):
     assert launch.call_args.kwargs["cwd"] == loras
 
 
+def test_tela_vram_budget_profile_and_launch_args(monkeypatch, tmp_path):
+    _load_minimax_node(monkeypatch)
+    profiles = import_module("easy_media.utils.tela_sdk.profiles")
+    service = import_module("easy_media.utils.tela_sdk.service")
+    config = tmp_path / "profiles.json"
+    config.write_text(json.dumps({"profiles": [{
+        "id": "local", "mode": "managed", "endpoint": "http://127.0.0.1:8765",
+        "executable": sys.executable, "models_dir": str(tmp_path), "vram_budget": "32gb",
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("TELA_PROFILES_FILE", str(config))
+    profile = profiles.profile("local")
+    assert profile["vram_budget"] == "32gb"
+    with pytest.raises(ValueError, match="vram_budget"):
+        profiles.normalize_vram_budget("32")
+    args = service._serve_args(profile, profile["endpoint"])
+    assert args[args.index("--vram-budget") + 1] == "32gb"
+    assert service._signature(profile) != service._signature(dict(profile, vram_budget="24gb"))
+    assert service._signature(dict(profile, vram_budget="auto")) == service._signature(
+        {key: value for key, value in profile.items() if key != "vram_budget"}
+    )
+
+
 @pytest.mark.parametrize("case", [
     "timeout", "exited", "denied", "timeout_busy",
     "idle", "legacy", "changed_profile", "changed_busy", "busy", "queued", "unknown", "shared", "live_parent",
