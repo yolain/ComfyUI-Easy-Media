@@ -19,7 +19,7 @@ import {
   getMultiTrackTaskModeLabel,
   getSelectedTaskUserPrompt,
   getSelectedTaskUserPromptPatch,
-  MULTITRACK_CONTINUITY_MODES,
+  multiTrackContinuityModes,
   MULTITRACK_DEFAULT_CONTINUITY_MODE,
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
   MULTITRACK_REF_IMAGE_SIZES,
@@ -1125,7 +1125,7 @@ export function PreviewArea({
           </div>
         )}
         <span className="shrink-0 px-1 text-[9px] leading-4 text-secondary">|</span>
-        {resolutionInput.format === 'MiniMax' && activeTaskPrompt.taskMode !== 'passthrough' && activeTaskPrompt.index > 0 && (
+        {(resolutionInput.format === 'MiniMax' || resolutionInput.format === 'Magi') && activeTaskPrompt.taskMode !== 'passthrough' && activeTaskPrompt.index > 0 && (
           <>
             <Select
               value={activeTaskPrompt.content.continuity_mode ?? MULTITRACK_DEFAULT_CONTINUITY_MODE}
@@ -1150,12 +1150,12 @@ export function PreviewArea({
                     </SelectTrigger>
                   </TooltipTrigger>
                   <TooltipContent side="top" className="max-w-80 whitespace-pre-line">
-                    {t('multitrack.continuityModeTooltip')}
+                    {t(resolutionInput.format === 'Magi' ? 'multitrack.magiContinuityTooltip' : 'multitrack.continuityModeTooltip')}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
               <SelectContent>
-                {MULTITRACK_CONTINUITY_MODES.map((continuityMode) => (
+                {multiTrackContinuityModes(resolutionInput.format).map((continuityMode) => (
                   <SelectItem key={continuityMode} value={continuityMode} disabled={continuityMode === 'context_window'
                     && (!windowTasks.some((task) => task.id === activeTaskPrompt.segmentId)
                       || windowTasks.some((task) => task.id === activeTaskPrompt.segmentId && !task.canJoin))}>
@@ -1361,7 +1361,7 @@ export function PreviewArea({
             app={app}
             trackSegments={taskSegments}
             selectedSegments={selectedTaskSegments}
-            windowSelectionUpdates={selectedTaskSegments && getContextWindowSelectionUpdates(data, selectedTaskSegments)}
+            windowSelectionUpdates={selectedTaskSegments && getContextWindowSelectionUpdates(data, selectedTaskSegments, resolutionInput.format === 'Magi')}
             videoSegments={videoSegments}
             mediaTracks={data.tracks.filter((track) => track.type === 'audio' || track.type === 'video')}
             frameRate={data.frame_rate}

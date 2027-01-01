@@ -140,9 +140,13 @@ def render(
         if preview is not None:
             payload["preview"] = True
         interrupt()
+        if task.get("family") == "magi":
+            log.info("Tela MAGI-2 size=%s frames=%s fps=%s vram_budget=%s %s",
+                     payload["size"], task["frames"], task["fps"], p.get("vram_budget", "auto"),
+                     " ".join(o for o in payload["options"] if o.startswith("window-")))
         job_id = client.submit(payload)
         log.info("Tela Project %s segment %s job %s", task["project_node_id"], task["segment_index"], job_id)
-        if "window" in task:
+        if "window" in task and task.get("family") != "magi":
             log.info(
                 "Tela %s frames=%s audio=%s sampler=%s steps=%s groups=%s %s",
                 job_id, task["frames"], payload["audio"], task["sampler"], len(task["sigmas"]) - 1,

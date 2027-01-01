@@ -9186,8 +9186,8 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
     assert len(payload.get("refs", [])) == (2 if mode == "ref" else 0)
     assert any(o.startswith("first-frame=data:image/png;base64,") for o in payload["options"]) == (image_count == 1)
     assert "window-rope=global" in payload["options"]
-    assert "window-blend=warmup:auto:13" in payload["options"]
-    assert not any(o.startswith("window-frames=") for o in payload["options"])
+    assert f"window-frames={frames}" in payload["options"]
+    assert not any(o.startswith("window-blend=") for o in payload["options"])
     assert not any(o.startswith(("sampler=", "knots=", "latent-upscaler=")) for o in payload["options"])
 
 
@@ -9221,3 +9221,31 @@ def test_magi_custom_sigmas_link_and_tela_knots(monkeypatch):
     payload, _ = request.build_request(loader["engine"], task, refs)
     assert payload["steps"] == 2
     assert "knots=1.0,0.5,0.0" in payload["options"]
+
+
+@pytest.mark.parametrize("fps", [12.5, 25])
+def test_magi_explicit_windows_then_single_shot(monkeypatch, fps):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _with_context_windows(_tela_inputs(), [63] * 3, ["shot", "context_window", "shot"])
+    inputs["tracks_info"][0].update(format="Magi", frame_rate=fps)
+    inputs["segment_count"] = [-1]
+    loader = inputs["model_loader"][0]
+    loader["engine"]["model_id"] = "magi-2"
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    tasks = [n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask"]
+    assert [n["plan"]["segment_index"] for n in tasks] == [0, 0, 1]
+    assert [n["inputs"]["timeline_frames"] for n in graph.values()
+            if n["class_type"] == "easy telaArtifact"] == [126, 63]
+    execute = project.EasyTelaTask.execute
+    first, refs = execute([loader], [tasks[0]["plan"]], ["walk"], [63], []).values
+    second, groups = execute([loader], [tasks[1]["plan"]], ["run"], [63], [],
+                             prior_task=[first], prior_refs=[refs]).values
+    request = import_module("easy_media.utils.tela_sdk.request")
+    payload, _ = request.build_request(loader["engine"], second, groups)
+    assert payload["prompt"] == "walk || run"
+    width, overlap = (73, 20) if fps == 12.5 else (69, 16)
+    assert f"window-frames={width}" in payload["options"] and f"window-overlap={overlap}" in payload["options"]
+    assert "window-blend=warmup:auto:13" in payload["options"]
+    third, refs = execute([loader], [tasks[2]["plan"]], ["jump"], [63], []).values
+    payload, _ = request.build_request(loader["engine"], third, refs)
+    assert f"window-frames={third['frames']}" in payload["options"]

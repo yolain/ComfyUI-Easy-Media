@@ -125,6 +125,20 @@ describe('TaskSegmentEditor', () => {
     expect(onContentChange).toHaveBeenCalledWith({ user_prompt: 'New prompt' })
   })
 
+  it('offers only shot and context window for Magi', () => {
+    const first = taskSegment()
+    const second = secondTaskSegment()
+    const onContentChange = vi.fn()
+    render(<TaskSegmentEditor segment={second} trackSegments={[first, second]} format="Magi"
+      windowTasks={[{ id: second.id, end: second.end_frame, segmentNumber: 2, isChild: false, canJoin: true, label: '2' }]}
+      onContentChange={onContentChange} />)
+    fireEvent.click(screen.getByRole('combobox', { name: 'Continuity mode' }))
+    expect(screen.queryByRole('option', { name: 'Drift Control Context' })).toBeNull()
+    expect(screen.queryByRole('option', { name: 'Context' })).toBeNull()
+    fireEvent.click(screen.getByRole('option', { name: 'Context Window' }))
+    expect(onContentChange).toHaveBeenCalledWith({ continuity_mode: 'context_window' })
+  })
+
   it('shows and stores MiniMax continuity mode from the second task onward', () => {
     const onContentChange = vi.fn()
     const first = taskSegment()

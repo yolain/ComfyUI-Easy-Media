@@ -14,12 +14,12 @@ class References:
     size: str = "match"
 
 
-def reference_fields(groups: tuple[References, ...]) -> dict[str, list[dict[str, str]]]:
+def reference_fields(groups: tuple[References, ...], *, allow_empty: bool = False) -> dict[str, list[dict[str, str]]]:
     if not groups:
         raise ValueError("Tela 需要参考素材。")
     first = groups[0]
     for group in groups:
-        if not (group.images or group.videos or group.audios):
+        if not allow_empty and not (group.images or group.videos or group.audios):
             raise ValueError("Tela 参考模式需要至少一张图片、一段视频或音频。")
         if group.size not in ("match", "max"):
             raise ValueError("Tela 参考图尺寸仅支持 match 或 max。")

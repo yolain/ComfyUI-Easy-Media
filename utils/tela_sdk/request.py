@@ -165,19 +165,29 @@ def _magi_request(engine: dict, task: dict, media: bytes | tuple[References, ...
         raise ValueError("MAGI-2 仅支持 Single 默认或参考任务。")
     if isinstance(media, bytes):
         media = (References(images=(media,)),)
-    if len(media) != 1:
-        raise ValueError("MAGI-2 每次只处理一个镜头。")
+    count = task.get("window", {}).get("count", 1)
+    if not 1 <= count <= 64 or len(media) != count:
+        raise ValueError("MAGI-2 窗口与素材组数量不一致或超过 64 个窗口。")
     group = media[0]
     if task["audio"] == "forced" and len(group.audios) != 1:
         raise ValueError("MAGI-2 锁定音频需要一条独立音轨。")
     warnings = list(engine["warnings"])
-    options = _lora_options(engine["loras"])
+    options = _lora_options(request_loras(engine, task))
     options.extend(attention_options(engine.get("attention"), warnings))
     options.extend(["audio-shift=3.0", "window-rope=global"])
-    if task["audio"] != "forced":
-        # Carry motion through the sequential steps, then jointly denoise
-        # overlapping regions. Leave window sizing to the VRAM planner.
+    if count > 1:
+        # Tela starts windows at equal token strides and pins the last to the end.
+        # Solve T = W + (count - 1) * stride with at least four shared tokens.
+        total = 1 + (task["frames"] - 1) // 4
+        stride = min((total - 4) // count, (total - 9) // (count - 1))
+        if stride < 1:
+            raise ValueError("MAGI-2 窗口组太短，请增加片段时长或减少窗口数。")
+        width = total - (count - 1) * stride
+        options.extend([f"window-frames={1 + 4 * (width - 1)}", f"window-overlap={4 * (width - stride)}"])
         options.append("window-blend=warmup:auto:13")
+    else:
+        # A positive full-length window bypasses Tela's automatic VRAM splitting.
+        options.append(f"window-frames={task['frames']}")
     if "sigmas" in task:
         # Tela applies the video shift to knots. Invert it once so the supplied
         # video sigmas survive and the audio schedule remains coupled.
@@ -188,12 +198,13 @@ def _magi_request(engine: dict, task: dict, media: bytes | tuple[References, ...
             raise ValueError("MAGI-2 视频 SIGMAS 无效。")
         knots = [s / (7.0 - 6.0 * s) for s in sigmas]
         options.extend(["shift=7.0", "knots=" + ",".join(map(str, knots))])
-    if task["task_mode"] == "default" and group.images:
-        if len(group.images) != 1:
-            raise ValueError("MAGI-2 首帧模式仅支持一张图片，多图请使用参考模式。")
-        options.append("first-frame=data:image/png;base64," + b64encode(group.images[0]).decode("ascii"))
-        group = References(videos=group.videos, audios=group.audios)
-    fields = reference_fields((group,)) if group.images or group.audios or group.videos else {}
+    if task["task_mode"] == "default":
+        if any(item.images for item in media[1:]) or len(group.images) > 1:
+            raise ValueError("MAGI-2 默认模式仅支持窗口组首段的一张首帧图，多图请使用参考模式。")
+        if group.images:
+            options.append("first-frame=data:image/png;base64," + b64encode(group.images[0]).decode("ascii"))
+            media = (References(videos=group.videos, audios=group.audios), *media[1:])
+    fields = reference_fields(media, allow_empty=True) if any(g.images or g.audios or g.videos for g in media) else {}
     prompt = task["prompt"]
     for tag, alias in (("图片|图像|Picture|Image", "figure"), ("视频|Video", "video"), ("音频|Audio", "audio")):
         prompt = re.sub(rf"(?:@(?:{tag})\s*([1-9]\d*)|<(?:{tag})\s*([1-9]\d*)>)",
@@ -233,7 +244,7 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         required.update(("family", "task_mode", "steps"))
         if "sigmas" in task:
             required.add("sigmas")
-    if not magi and "window" in task:
+    if "window" in task:
         required.add("window")
     if not magi and "extend" in task:
         required.add("extend")

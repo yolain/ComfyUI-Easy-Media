@@ -194,7 +194,8 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const scaledTimelineWidth = timelineWidth * zoom
   const canvasScale = useCanvasScale(app)
   const windowTasks = useMemo(
-    () => resolutionInput.format === 'MiniMax' ? getContextWindowTasks(data) : [],
+    () => resolutionInput.format === 'MiniMax' || resolutionInput.format === 'Magi'
+      ? getContextWindowTasks(data, undefined, resolutionInput.format === 'Magi') : [],
     [data, resolutionInput.format],
   )
   const hasWindowTasks = windowTasks.some((task) => task.isChild)
@@ -1247,7 +1248,7 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
     }))
     const nextData = { ...data, tracks: updatedTracks }
     if (updates.some(({ patch }) => patch.continuity_mode === 'context_window')) {
-      const invalid = getContextWindowTasks(nextData).some((task) => (
+      const invalid = getContextWindowTasks(nextData, undefined, resolutionInput.format === 'Magi').some((task) => (
         updateMap.get(task.id)?.continuity_mode === 'context_window' && !task.canJoin
       ))
       if (invalid) {

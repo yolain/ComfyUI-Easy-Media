@@ -59,7 +59,9 @@ describe('multitrack utilities', () => {
     expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '1-2', '1-3', '2'])
     expect(getContextWindowTasks(data)[2].canJoin).toBe(true)
 
+    expect(getContextWindowTasks(data, undefined, true)[2].canJoin).toBe(true)
     taskTrack.segments[1].end_frame = 230
+    expect(getContextWindowTasks(data, undefined, true)[1].canJoin).toBe(false)
     expect(getContextWindowTasks(data)[2].canJoin).toBe(false)
     taskTrack.segments[1].content.continuity_mode = 'shot'
     expect(getContextWindowTasks(data).map(({ label }) => label)).toEqual(['1', '2', '2-2', '3'])

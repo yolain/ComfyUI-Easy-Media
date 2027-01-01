@@ -38,7 +38,7 @@ import {
   isContextOverlapContinuityMode,
   isJointTask,
   MULTITRACK_CONTEXT_OVERLAP_OPTIONS,
-  MULTITRACK_CONTINUITY_MODES,
+  multiTrackContinuityModes,
   type getContextWindowTasks,
   MULTITRACK_DEFAULT_CONTINUITY_MODE,
   MULTITRACK_DEFAULT_FRAME_RATE,
@@ -1291,7 +1291,7 @@ export function TaskSegmentEditor({
               </div>
             </div>
           )}
-          {windowRoot && (windowRoot.id === segment.id || onTrackSegmentsContentChange) && (
+          {format !== 'Magi' && windowRoot && (windowRoot.id === segment.id || onTrackSegmentsContentChange) && (
             <div className="flex shrink-0 flex-nowrap items-center gap-4 overflow-x-auto border-t border-border px-3 py-2">
               {([
                 {
@@ -1389,7 +1389,7 @@ export function TaskSegmentEditor({
         </div>
 
         <div className="flex items-center gap-2">
-          {format === 'MiniMax' && mode !== 'passthrough' && (taskIndex > 0 || hasSelectedContinuityTargets) && (
+          {(format === 'MiniMax' || format === 'Magi') && mode !== 'passthrough' && (taskIndex > 0 || hasSelectedContinuityTargets) && (
             <Select
               value={hasMixedContinuity || (isBulkEdit && continuityMode === 'context_window') ? '' : continuityMode}
               onValueChange={(value) => handleDropdownContentChange({
@@ -1404,12 +1404,12 @@ export function TaskSegmentEditor({
                     </SelectTrigger>
                   </TooltipTrigger>
                   <TooltipContent side="bottom" className="max-w-80 whitespace-pre-line">
-                    {t('multitrack.continuityModeTooltip')}
+                    {t(format === 'Magi' ? 'multitrack.magiContinuityTooltip' : 'multitrack.continuityModeTooltip')}
                   </TooltipContent>
                 </Tooltip>
               </TooltipProvider>
               <SelectContent>
-                {MULTITRACK_CONTINUITY_MODES.map((continuityOption) => (
+                {multiTrackContinuityModes(format).map((continuityOption) => (
                   <SelectItem key={continuityOption} value={continuityOption}
                     disabled={continuityOption === 'context_window' && !canJoinWindow}>
                     <span className="text-[10px]">{t(`multitrackContinuityModes.${continuityOption}`)}</span>

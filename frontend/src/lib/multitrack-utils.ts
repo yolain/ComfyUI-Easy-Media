@@ -26,6 +26,10 @@ export function multiTrackTaskModes(format?: string) {
 export const MULTITRACK_TASK_MODES = ['default', 'ref', 'edit', 'l2v', 'passthrough'] as const
 export const MULTITRACK_DEFAULT_TASK_MODE: MultiTrackTaskMode = 'default'
 export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift', 'context_window'] as const
+export function multiTrackContinuityModes(format?: string) {
+  return MULTITRACK_CONTINUITY_MODES.filter(mode => format !== 'Magi' || mode === 'shot' || mode === 'context_window')
+}
+
 export const MULTITRACK_DEFAULT_CONTINUITY_MODE: MultiTrackContinuityMode = 'shot'
 export const MULTITRACK_CONTEXT_OVERLAP_OPTIONS = [5, 22, 39, 56, 73, 90] as const
 export type MultiTrackContextOverlapFrames = (typeof MULTITRACK_CONTEXT_OVERLAP_OPTIONS)[number]
@@ -421,6 +425,7 @@ function normalizeContinuityMode(value: unknown): MultiTrackContinuityMode {
 export function getContextWindowTasks(
   data: TrackData,
   continuityModes?: ReadonlyMap<string, MultiTrackContinuityMode>,
+  magi = false,
 ) {
   const tasks = data.tracks.filter((track) => track.type === 'task').flatMap((track) => track.segments)
     .sort((a, b) => a.start_frame - b.start_frame)
@@ -455,7 +460,12 @@ export function getContextWindowTasks(
     const root = previousChild ? windowStart : previous
     const windowLength = root ? 5 + Math.max(0, Math.round((duration(root) - 5) / 17)) * 17 : 0
     const rootMode = root && continuityMode(root)
-    const canJoin = root != null && previous != null && windowLength >= 22
+    const canJoin = magi
+      ? root != null && previous != null && (rootMode ?? 'shot') === 'shot'
+        && (entry.task.content.task_mode ?? 'default') === (root.task.content.task_mode ?? 'default')
+        && entry.start === previous.end && duration(entry) === duration(root)
+        && duration(root) * 2 > (data.frame_rate === 25 ? 34 : 33)
+      : root != null && previous != null && windowLength >= 22
       && entry.end - root.start > windowLength
       && entry.task.content.task_mode !== 'passthrough' && previous.task.content.task_mode !== 'passthrough'
       && (root === entries[0] || (rootMode !== 'context_drift' && rootMode !== 'context_swap'))
@@ -474,7 +484,7 @@ export function getContextWindowTasks(
   })
 }
 
-export function getContextWindowSelectionUpdates(data: TrackData, selected: MultiTrackSegment[]) {
+export function getContextWindowSelectionUpdates(data: TrackData, selected: MultiTrackSegment[], magi = false) {
   if (selected.length < 2) return undefined
 
   const selectedById = new Map(selected.map((task) => [task.id, task]))
@@ -495,7 +505,7 @@ export function getContextWindowSelectionUpdates(data: TrackData, selected: Mult
     if (task.id !== rootId) modes.set(task.id, 'context_window')
   }
 
-  const planned = getContextWindowTasks(data, modes)
+  const planned = getContextWindowTasks(data, modes, magi)
   const group = planned[start].segmentNumber
   if (selectedTasks.some((_, index) => planned[start + index].segmentNumber !== group)
     || planned.some((task) => task.segmentNumber === group && task.isChild && !task.canJoin)) return undefined
