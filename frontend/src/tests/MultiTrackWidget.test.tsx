@@ -1346,6 +1346,20 @@ describe('MultiTrackWidget', () => {
     expect(updated.tracks[0].segments.every((segment) => segment.content.user_prompt === 'Prompt')).toBe(true)
   })
 
+  it('remaps magi timelines to 12.5 fps while retaining 25 fps', () => {
+    const data = createDefaultTrackData()
+    const onChange = vi.fn()
+    const props = {
+      ...widgetProps(), onChange,
+      node: { widgets: [{ name: 'format', value: 'magi' }] } as ReactWidgetProps<TrackData>['node'],
+    }
+    const { rerender } = render(<MultiTrackWidget {...props} value={data} />)
+    expect(onChange.mock.lastCall?.[0].frame_rate).toBe(12.5)
+    onChange.mockClear()
+    rerender(<MultiTrackWidget {...props} value={{ ...data, frame_rate: 25 }} />)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
   it('updates the active task user prompt from the unselected preview area', () => {
     const data = createDefaultTrackData()
     data.frame_rate = 24

@@ -23,7 +23,7 @@ import {
   MULTITRACK_DEFAULT_CONTINUITY_MODE,
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
   MULTITRACK_REF_IMAGE_SIZES,
-  MULTITRACK_TASK_MODES,
+  multiTrackTaskModes,
   segmentDuration,
   type SelectedMultiTrackSegment,
 } from '@/lib/multitrack-utils'
@@ -1232,7 +1232,7 @@ export function PreviewArea({
             </Tooltip>
           </TooltipProvider>
           <SelectContent>
-            {MULTITRACK_TASK_MODES.filter((taskMode) => taskMode !== 'passthrough' || resolutionInput.format === 'MiniMax').map((taskMode) => (
+            {multiTrackTaskModes(resolutionInput.format).map((taskMode) => (
               <SelectItem key={taskMode} value={taskMode}>
                 <span className="text-[10px]">
                   {getMultiTrackTaskModeLabel(taskMode, t)}
@@ -1366,7 +1366,7 @@ export function PreviewArea({
             mediaTracks={data.tracks.filter((track) => track.type === 'audio' || track.type === 'video')}
             frameRate={data.frame_rate}
             totalFrames={data.total_length}
-            imageIndexOffset={resolutionInput.format === 'MiniMax' ? 1 : 0}
+            imageIndexOffset={resolutionInput.format === 'MiniMax' || resolutionInput.format === 'magi' ? 1 : 0}
             format={resolutionInput.format}
             onContentChange={onSelectedSegmentContentChange}
             onTrackSegmentsContentChange={onTrackSegmentsContentChange}
@@ -1506,6 +1506,7 @@ export function PreviewArea({
       </div>
       <PreviewAudioPlayback sources={activeAudioSources} isPlaying={isPlaying} playbackNonce={playbackNonce} />
       <PreviewFloatingToolbar
+        magi={resolutionInput.format === 'magi'}
         globalMuted={data.muted === true}
         globalVolumeDb={data.volume_db ?? 0}
         frameRate={data.frame_rate}

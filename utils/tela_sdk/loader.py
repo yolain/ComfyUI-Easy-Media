@@ -288,9 +288,11 @@ def describe(components: dict, spark: str, spectral: str, *, service_only: bool)
     if service_only:
         return config, None
     components = resolve_components(p, components)
-    bind_components(p, components)
+    bound = bind_components(p, components)
     engine = dict(kind="tela", version=1, profile=PROFILE, model_id=Path(components["diffusion_model"]).name,
                   components=components, two_stage_policy="tela_shared", spectral=spectral, loras=[], warnings=[])
+    if "turbo_vae" in bound.get("component_paths", {}):
+        engine["family"] = "magi"
     if "attention" in config:
         engine["attention"] = config["attention"].copy()
     return config, {"engine": engine}
@@ -320,7 +322,7 @@ def _keys(path: Path) -> list[str]:
         raise ValueError(f"Tela 无法读取权重 {path.name}") from exc
 
 
-def _register_lora(p: dict, model: str, name: str) -> dict:
+def _register_lora(p: dict, model: str, name: str, *, magi: bool = False) -> dict:
     import folder_paths
 
     root = Path(p.get("models_dir") or folder_paths.models_dir)
@@ -328,10 +330,14 @@ def _register_lora(p: dict, model: str, name: str) -> dict:
     if not name.lower().endswith(".safetensors") or not path.is_file():
         raise ValueError("Tela LoRA 须位于 models/loras 根目录")
     keys = _keys(path)
-    if not keys or not all(_H3_MODULE.match(key) for key in keys):
+    if magi:
+        pattern = re.compile(r"^(?:block\.)?layers\.\d+\..+\.(?:lora_(?:A|B|up|down)(?:\.weight)?|alpha)$")
+        if not keys or not all(pattern.fullmatch(key) for key in keys):
+            raise ValueError("Tela 请使用 MAGI-2 模型 LoRA。")
+    elif not keys or not all(_H3_MODULE.match(key) for key in keys):
         raise ValueError("Tela 仅支持 H3 模型 LoRA，检测到文本编码器或无法识别的权重")
     checkpoint = root / "diffusion_models" / asset(model)
-    quantized = re.search(r"int4|w4a[48]|fp4|4bit", model, re.I) or any(
+    quantized = magi or re.search(r"int4|w4a[48]|fp4|4bit", model, re.I) or any(
         k.endswith((".attn.qkv_proj.q_weight", ".attn.qkv_proj.weight_scale_2"))
         for k in _keys(checkpoint)
     )
@@ -356,7 +362,7 @@ def with_lora(loader: dict, name: str, strength: float) -> dict:
     model = engine["model_id"]
     entry = p.get("loras", {}).get(model, {}).get(name)
     if p["mode"] == "managed" and (not entry or entry.get("auto") is True):
-        entry = _register_lora(p, model, name)
+        entry = _register_lora(p, model, name, magi=engine.get("family") == "magi")
     if not entry or entry.get("model_only") is not True or entry.get("mode") not in ("branch", "fold"):
         raise ValueError(f"Tela 请先登记 {name} 的模型 LoRA 映射")
     remote = asset(entry["name"])

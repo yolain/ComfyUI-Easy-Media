@@ -8242,8 +8242,8 @@ def test_tela_artifact_preserves_active_version_on_failure(monkeypatch, tmp_path
     assert not staged.exists() and manifest.read_bytes() == before
 
 
-@pytest.mark.parametrize("frames,timeline", [(24, 0), (141, 125)])
-def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
+@pytest.mark.parametrize("fps,frames,timeline", [(24, 24, 0), (24, 141, 125), (12.5, 65, 63), (25, 126, 125)])
+def test_tela_video_round_trip(monkeypatch, tmp_path, fps, frames, timeline):
     import shutil
     import subprocess
 
@@ -8253,20 +8253,23 @@ def test_tela_video_round_trip(monkeypatch, tmp_path, frames, timeline):
     monkeypatch.delitem(sys.modules, "easy_media.utils.video", raising=False)
     video = import_module("easy_media.utils.video")
     info = dict(_tela_inputs()["tracks_info"][0], width=128, height=96)
-    if timeline:
+    if fps != 24:
+        info.update(format="magi", frame_rate=fps)
+        info["tracks"][0]["segments"][0]["end_frame"] = timeline
+    elif timeline:
         _add_tela_lock({"tracks_info": [info]}, 0, timeline)
     staged = tmp_path / "easy_media" / ".tela-staging" / ("a" * 32 + "-" + "b" * 64 + ".mp4")
     staged.parent.mkdir(parents=True)
-    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=128x96:rate=24",
-                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", str(frames / 24), "-c:v", "mpeg4",
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=size=128x96:rate={fps}",
+                    "-f", "lavfi", "-i", "sine=frequency=440", "-t", str(frames / fps), "-c:v", "mpeg4",
                     "-c:a", "aac", str(staged)], check=True)
-    task = dict(output_size=[128, 96], segment_index=0, sampling_mode="single", frames=frames, seed=33)
+    task = dict(fps=fps, output_size=[128, 96], segment_index=0, sampling_mode="single", frames=frames, seed=33)
     result = dict(version=1, job_id="test-job", staged_path=str(staged.relative_to(tmp_path)))
     module.EasyTelaArtifact.execute("roundtrip", info, task, result, timeline_frames=timeline)
     composed = module._project_module.compose_h3_project_video("roundtrip")
     try:
         probe = video.ffprobe_info(str(composed))
-        assert probe["has_audio"] and probe["frame_count"] == (timeline or frames)
+        assert probe["fps"] == fps and probe["has_audio"] and probe["frame_count"] == (timeline or frames)
     finally:
         composed.unlink(missing_ok=True)
 
@@ -9084,3 +9087,64 @@ def test_tela_context_chain_and_restart(monkeypatch, tmp_path):
     ).values
     assert short["extend"]["frames"] == 39
     assert short["frames"] == project.minimax_frame_count(125 + 39, round_up=True)
+
+
+@pytest.mark.parametrize("fps,duration,frames", [(12.5, 63, 65), (25, 125, 126)])
+@pytest.mark.parametrize("mode,image_count", [("default", 0), ("default", 1), ("ref", 2)])
+def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, image_count):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _tela_inputs()
+    info = inputs["tracks_info"][0]
+    info.update(format="magi", frame_rate=fps)
+    segment = info["tracks"][0]["segments"][0]
+    segment.update(end_frame=duration)
+    segment["content"]["task_mode"] = mode
+    loader = inputs["model_loader"][0]
+    loader["engine"]["model_id"] = "magi-2-w4a8"
+    loader["engine"]["loras"] = [dict(name="magi2_dmd2_v4_4-6step_WIP_g0120.safetensors", strength=1, mode="branch")]
+    graph = project.EasyMultiTrackProject.execute(**inputs).expand
+    nodes = {node["class_type"]: node["inputs"] for node in graph.values()}
+    assert nodes["easy telaArtifact"]["timeline_frames"] == duration
+    plan = nodes["easy telaTask"]["plan"]
+    images = [torch.zeros(1, 16, 16, 3)] * image_count
+    task, refs = project.EasyTelaTask.execute([loader], [plan], ["@图片1 <Picture 2>" if mode == "ref" else "scene"], [duration], images).values
+    request = import_module("easy_media.utils.tela_sdk.request")
+    payload, _ = request.build_request(loader["engine"], task, refs)
+    assert payload["prompt"] == ("figure_1 figure_2" if mode == "ref" else "scene")
+    assert payload["fps"] == fps and payload["frames"] == frames and payload["steps"] == 8
+    assert payload["size"] == "1376x768" and payload["audio"] == "generate"
+    assert len(payload.get("refs", [])) == (2 if mode == "ref" else 0)
+    assert any(o.startswith("first-frame=data:image/png;base64,") for o in payload["options"]) == (image_count == 1)
+    assert not any(o.startswith(("sampler=", "knots=", "latent-upscaler=")) for o in payload["options"])
+
+
+@pytest.mark.parametrize("plan,base,dmd", [
+    ("ultra_light", 8, 6), ("light", 12, 8), ("medium", 16, 10), ("high", 24, 12),
+])
+def test_magi_sampling_policy(monkeypatch, plan, base, dmd):
+    _load_minimax_node(monkeypatch)
+    steps = import_module("easy_media.utils.magi_sampling").magi_sampling_steps
+    assert steps(plan, ["style.safetensors"]) == base
+    assert steps(plan, ["style.safetensors", "MAGI2-DMD2-v4.safetensors"]) == dmd
+
+
+def test_magi_custom_sigmas_link_and_tela_knots(monkeypatch):
+    project = _load_minimax_node(monkeypatch)._project_module
+    inputs = _tela_inputs()
+    inputs["tracks_info"][0].update(format="magi", frame_rate=25)
+    inputs["sampling_plan"] = ["custom"]
+    with pytest.raises(ValueError, match="SIGMAS"):
+        project.EasyMultiTrackProject.execute(**inputs)
+    graph = project.EasyMultiTrackProject.execute(**inputs, sigmas=[["77", 0]]).expand
+    node = next(n["inputs"] for n in graph.values() if n["class_type"] == "easy telaTask")
+    assert node["sigmas"] == ["77", 0]
+    loader = inputs["model_loader"][0]
+    execute = project.EasyTelaTask.execute
+    args = ([loader], [node["plan"]], ["scene"], [125], [])
+    with pytest.raises(ValueError, match="SIGMAS"):
+        execute(*args, sigmas=[torch.tensor([1., 1., 0.])])
+    task, refs = execute(*args, sigmas=[torch.tensor([1., .875, 0.])]).values
+    request = import_module("easy_media.utils.tela_sdk.request")
+    payload, _ = request.build_request(loader["engine"], task, refs)
+    assert payload["steps"] == 2
+    assert "knots=1.0,0.5,0.0" in payload["options"]

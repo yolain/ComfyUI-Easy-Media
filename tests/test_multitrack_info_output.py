@@ -7051,3 +7051,16 @@ def test_multi_images_loader_rejects_more_than_25_images():
             max_limit=-1,
             image_data={"images": [{"source_type": "input", "file_path": "x.png"}] * 26},
         )
+
+
+def test_magi_editor_preserves_exclusive_duration_and_prompt():
+    module = _load_basic_module()
+    data = {"frame_rate": 12.5, "tracks": [{"type": "task", "segments": [{
+        "start_frame": 0, "end_frame": 63, "content": {"task_mode": "ref", "user_prompt": "@Image1 turns"},
+    }]}]}
+    info = module.MultiTrackEditor.execute("897 x 511", "magi", data).values[0]
+    assert (info["width"], info["height"], info["total_length"]) == (912, 512, 63)
+    task = module.MultiTrackTaskOutput.execute(info, task_index=0, prompt_format="default")
+    assert task.values[1] == "@Image1 turns" and task.values[3] == 63
+    with pytest.raises(ValueError, match="12.5"):
+        module.MultiTrackEditor.execute("897 x 511", "magi", dict(data, frame_rate=24))

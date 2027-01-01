@@ -169,6 +169,7 @@ VIDEO_FORMATS = {
     'Hunyuan': {'target_rate': 24, 'dim': (16,0,848,480), 'frames':(4,1)},
     'Cosmos': {'target_rate': 24, 'dim': (16,0,1280,704), 'frames':(8,1)},
     'Wan': {'target_rate': 16, 'dim': (8,0,832,480), 'frames':(4,1)},
+    'magi': {'dim': (16,0,896,512)},
     'MiniMax': {'target_rate': 24, 'dim': (32,0,1344,768), 'frames':(17,5)},
 }
 
@@ -496,6 +497,8 @@ def _resolve_configured_dimensions(
     if divisor > 1 and "megapixels" not in normalized_resolution:
         width = max(divisor, ((width + divisor - 1) // divisor) * divisor)
         height = max(divisor, ((height + divisor - 1) // divisor) * divisor)
+    if format_name == "magi":
+        return max(32, width), max(32, height)
     return width, height
 
 
@@ -839,7 +842,9 @@ def _build_tracks_info_and_media_outputs(
     materialize_audio = "audio" in materialized_types
     materialize_video = "video" in materialized_types
 
-    frame_rate = float(data.get("frame_rate", 24.0))
+    frame_rate = float(data.get("frame_rate", 12.5 if format_name == "magi" else 24.0))
+    if format_name == "magi" and frame_rate not in (12.5, 25):
+        raise ValueError("MAGI-2 仅支持 12.5 或 25 fps。")
     tracks = reconcile_multitrack_reference_timing(tracks, frame_rate, format_name)
     total_length_is_final = data.get("_total_length_is_final") is True
     total_length = int(data.get("total_length", 0))
@@ -878,6 +883,8 @@ def _build_tracks_info_and_media_outputs(
             frame_rate,
             format_name,
         )
+    elif format_name == "magi":
+        output_total_length = effective_total_length
     elif task_duration_length > 0 or segment_timeline_end > 0:
         output_total_length = effective_total_length + 1
     else:
@@ -3079,6 +3086,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
             end_frame = _multitrack_timeline_end(info)
         duration_frames = end_frame - start_frame
         frame_rate = float(info.get("frame_rate", 24))
+        is_magi = info.get("format") == "magi"
         is_minimax = info.get("format") == "MiniMax"
         next_task_start = None
         if (
@@ -3094,7 +3102,9 @@ class MultiTrackTaskOutput(io.ComfyNode):
             duration_frames if aligned_task_range is not None or info.get("_h3_window_member") is True
             else next_task_start - start_frame if next_task_start is not None else None
         )
-        if output_full_timeline:
+        if is_magi:
+            length = duration_frames
+        elif output_full_timeline:
             length = (
                 _video_frame_count_from_duration(duration_frames, frame_rate, "MiniMax")
                 if is_minimax
@@ -3444,7 +3454,8 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             resolved_audio = _resolve_multitrack_audio(local_content, None)
                             if resolved_audio is not None:
                                 resolved_audio_segments.append((local_segment, resolved_audio))
-                        if not is_minimax or resolved_audio_segments:
+                        # MAGI-2 sends a locked track only once, through LOCKED_AUDIO.
+                        if (not is_minimax and not is_magi or resolved_audio_segments) and not (is_magi and locked_audio_track):
                             selected_audio.append(_merge_audio_track(
                                 resolved_audio_segments,
                                 local_duration,
@@ -3475,7 +3486,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             continue
                         resolved_video_segments.append((local_segment, resolved_video))
                     has_video = has_video or bool(local_segments)
-                    if not is_minimax or resolved_video_segments:
+                    if (not is_minimax and not is_magi) or resolved_video_segments:
                         log_node_info(
                             "MultiTrack Task Output",
                             f"segment={requested_index} | 开始合成视频轨 "
@@ -3522,7 +3533,8 @@ class MultiTrackTaskOutput(io.ComfyNode):
                             track_media_duration_frames if is_minimax else duration_frames,
                             frame_rate,
                         )
-                        selected_audio.append(task_audio)
+                        if not is_magi or not locked_audio_track:
+                            selected_audio.append(task_audio)
                         if locked_audio_track and locked_audio_priority < 2:
                             locked_audio = task_audio
                             locked_audio_priority = 2
@@ -3606,7 +3618,7 @@ class MultiTrackTaskOutput(io.ComfyNode):
         elif selected_prompt_format == "llm":
             user_prompt = llm_prompt
         else:
-            user_prompt = chat_user_prompt
+            user_prompt = _multitrack_prompt_value(content, use_source=True) if is_magi else chat_user_prompt
         output_system_prompt = (
             "" if selected_prompt_format in {"default", "promptRelay"} else chat_system_prompt
         )

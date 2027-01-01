@@ -17,6 +17,12 @@ import { synchronizeSharedTaskMods, taskMods } from './task-mod-utils'
 export const MULTITRACK_DEFAULT_FRAME_RATE = 24
 export const MULTITRACK_DEFAULT_TOTAL_LENGTH = 120
 export const MULTITRACK_MIN_DURATION_SECONDS = 5
+export function multiTrackTaskModes(format?: string) {
+  return MULTITRACK_TASK_MODES.filter(mode => format === 'magi'
+    ? mode === 'default' || mode === 'ref'
+    : mode !== 'passthrough' || format === 'MiniMax')
+}
+
 export const MULTITRACK_TASK_MODES = ['default', 'ref', 'edit', 'l2v', 'passthrough'] as const
 export const MULTITRACK_DEFAULT_TASK_MODE: MultiTrackTaskMode = 'default'
 export const MULTITRACK_CONTINUITY_MODES = ['shot', 'context', 'context_drift', 'context_window'] as const
@@ -30,6 +36,7 @@ export const MULTITRACK_DEFAULT_VOLUME_DB = 0
 export const MULTITRACK_MIN_VOLUME_DB = -20
 export const MULTITRACK_MAX_VOLUME_DB = 6
 export const MULTITRACK_MEDIA_TRACK_LIMIT = 3
+export const MAGI_FRAME_RATES = [12.5, 25] as const
 export const MULTITRACK_FRAME_RATE_OPTIONS = [12.5, 16, 20, 24, 25, 30, 50, 60] as const
 
 export function getMultiTrackTrackHeight(type: string, taskOverview = false): number {
@@ -1726,6 +1733,16 @@ export function parseMultiTrackPreviewResolution(
   resolution: unknown,
   firstVideoMetadata: MultiTrackVideoMetadata | null,
 ): MultiTrackPreviewResolution {
+  const parsed = previewResolution(resolution, firstVideoMetadata)
+  if (!resolution || typeof resolution !== 'object' || !('format' in resolution) || resolution.format !== 'magi') return parsed
+  const align = (size: number) => Math.max(32, Math.ceil(size / 16) * 16)
+  return { ...parsed, width: align(parsed.width), height: align(parsed.height) }
+}
+
+function previewResolution(
+  resolution: unknown,
+  firstVideoMetadata: MultiTrackVideoMetadata | null,
+): MultiTrackPreviewResolution {
   const values = typeof resolution === 'string'
     ? { resolution }
     : resolution && typeof resolution === 'object'
@@ -1751,6 +1768,7 @@ export function parseMultiTrackPreviewResolution(
       Cosmos: 16,
       Wan: 8,
       MiniMax: 32,
+      magi: 16,
     }
     const multiple = typeof values.format === 'string' ? formatMultiples[values.format] ?? 1 : 1
     const scale = Math.sqrt(megapixels * 1024 * 1024 / (widthRatio * heightRatio))

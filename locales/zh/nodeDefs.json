@@ -1555,11 +1555,11 @@
   },
   "easy multitrackProject": {
     "display_name": "多轨项目",
-    "description": "执行多轨 MiniMax H3 项目的一采与可选二采，并保存片段产物。",
+    "description": "执行 Tela MAGI-2 单阶段采样或 MiniMax H3 多轨采样，并保存片段。",
     "inputs": {
       "model_loader": {
         "name": "模型加载器",
-        "tooltip": "连接 FastUse 或模型加载器打包节点输出的 FAST_MODEL_LOADER。"
+        "tooltip": "连接 Tela、FastUse 或模型加载器打包节点输出的 FAST_MODEL_LOADER。"
       },
       "tracks_info": {
         "name": "多轨信息",
@@ -1582,7 +1582,7 @@
 
       "sampling_plan": {
         "name": "采样方案",
-        "tooltip": "选择采样调度方案，默认；外接采样器或 Sigmas 后，执行阶段会自动采用 custom。",
+        "tooltip": "MAGI-2 按方案和 DMD2 LoRA 自动选择步数，自定义时连接视频 SIGMAS，无需连接采样器。H3 外接采样器或 Sigmas 后采用 custom。",
         "options": {
           "custom": "自定义",
           "light": "轻度",

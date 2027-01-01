@@ -39,6 +39,7 @@ import {
   normalizeTrackData,
   reconcileReferenceVideoTiming,
   remapFrameToRate,
+  MAGI_FRAME_RATES,
   remapTrackDataFrameRate,
   resizeTaskSegmentEnd,
   secondsToFrame,
@@ -149,7 +150,12 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
   const resolutionInput = useMultiTrackResolutionInput(node)
   const normalizedData = useMemo(() => ensureTrackData(value), [value])
   const committedData = useMemo(
-    () => reconcileReferenceVideoTiming(normalizedData, resolutionInput.format),
+    () => {
+      if (resolutionInput.format === 'magi' && !MAGI_FRAME_RATES.some(fps => fps === normalizedData.frame_rate)) {
+        return remapTrackDataFrameRate(normalizedData, MAGI_FRAME_RATES[0])
+      }
+      return reconcileReferenceVideoTiming(normalizedData, resolutionInput.format)
+    },
     [normalizedData, resolutionInput.format],
   )
   useEffect(() => {

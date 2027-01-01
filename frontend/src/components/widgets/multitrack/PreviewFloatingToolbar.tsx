@@ -10,6 +10,7 @@ import { useT } from '@/lib/i18n'
 import {
   formatMultiTrackDurationTimecode,
   MULTITRACK_DEFAULT_FRAME_RATE,
+  MAGI_FRAME_RATES,
   MULTITRACK_FRAME_RATE_OPTIONS,
   MULTITRACK_MAX_VOLUME_DB,
   MULTITRACK_MIN_VOLUME_DB,
@@ -19,6 +20,7 @@ import {
 import type { MultiTrackSegment, MultiTrackSegmentContent, TrackData } from '@/types/multitrack'
 
 interface PreviewFloatingToolbarProps {
+  magi?: boolean
   globalMuted: boolean
   globalVolumeDb: number
   frameRate: number
@@ -43,18 +45,19 @@ function SettingsRow({ label, title, children }: { label: string; title?: string
   )
 }
 
-function nearestFrameRateIndex(frameRate: number): number {
-  const exactIndex = MULTITRACK_FRAME_RATE_OPTIONS.findIndex((option) => option === frameRate)
+function nearestFrameRateIndex(frameRate: number, rates: readonly number[]): number {
+  const exactIndex = rates.findIndex((option) => option === frameRate)
   if (exactIndex >= 0) return exactIndex
-  const fallbackIndex = MULTITRACK_FRAME_RATE_OPTIONS.findIndex((option) => option === MULTITRACK_DEFAULT_FRAME_RATE)
+  const fallbackIndex = rates.findIndex((option) => option === MULTITRACK_DEFAULT_FRAME_RATE)
   if (!Number.isFinite(frameRate) || frameRate <= 0) return Math.max(0, fallbackIndex)
-  return MULTITRACK_FRAME_RATE_OPTIONS.reduce((bestIndex, option, index) => {
-    const best = MULTITRACK_FRAME_RATE_OPTIONS[bestIndex] ?? MULTITRACK_DEFAULT_FRAME_RATE
+  return rates.reduce((bestIndex, option, index) => {
+    const best = rates[bestIndex] ?? MULTITRACK_DEFAULT_FRAME_RATE
     return Math.abs(option - frameRate) < Math.abs(best - frameRate) ? index : bestIndex
   }, Math.max(0, fallbackIndex))
 }
 
 export function PreviewFloatingToolbar({
+  magi = false,
   globalMuted,
   globalVolumeDb,
   frameRate,
@@ -69,6 +72,7 @@ export function PreviewFloatingToolbar({
   onSelectedSegmentContentChange,
   onSelectedSegmentDurationChange,
 }: Readonly<PreviewFloatingToolbarProps>) {
+  const rates = magi ? MAGI_FRAME_RATES : MULTITRACK_FRAME_RATE_OPTIONS
   const t = useT()
   const hasSelectedMedia = selectedMediaVolumeDb !== null
   const audioLabel = t(hasSelectedMedia ? 'multitrack.audio' : 'multitrack.globalAudio')
@@ -101,8 +105,8 @@ export function PreviewFloatingToolbar({
   }
 
   function updateFrameRateIndex(index: number) {
-    const nextIndex = Math.max(0, Math.min(MULTITRACK_FRAME_RATE_OPTIONS.length - 1, Math.round(index)))
-    const nextFrameRate = MULTITRACK_FRAME_RATE_OPTIONS[nextIndex] ?? MULTITRACK_DEFAULT_FRAME_RATE
+    const nextIndex = Math.max(0, Math.min(rates.length - 1, Math.round(index)))
+    const nextFrameRate = rates[nextIndex] ?? MULTITRACK_DEFAULT_FRAME_RATE
     if (nextFrameRate !== frameRate) onGlobalSettingsChange({ frame_rate: nextFrameRate })
   }
 
@@ -116,10 +120,10 @@ export function PreviewFloatingToolbar({
     if (duration !== selectedMediaDuration) onSelectedSegmentDurationChange(duration)
   }
 
-  const frameRateIndex = nearestFrameRateIndex(frameRate)
+  const frameRateIndex = nearestFrameRateIndex(frameRate, rates)
   const referenceFps = referenceVideo?.content.reference_fps ?? frameRate
   const outputFpsLabel = t(referenceVideo ? 'multitrack.outputFps' : 'multitrack.frameRate')
-  const displayedFrameRate = referenceVideo ? frameRate : MULTITRACK_FRAME_RATE_OPTIONS[frameRateIndex]
+  const displayedFrameRate = referenceVideo ? frameRate : rates[frameRateIndex]
 
   return (
     <div
@@ -210,9 +214,9 @@ export function PreviewFloatingToolbar({
                   className="cursor-pointer"
                   value={[frameRateIndex]}
                   min={0}
-                  max={MULTITRACK_FRAME_RATE_OPTIONS.length - 1}
+                  max={rates.length - 1}
                   step={1}
-                  ticks={MULTITRACK_FRAME_RATE_OPTIONS.map((fps, index) => ({
+                  ticks={rates.map((fps, index) => ({
                     value: index,
                     label: String(fps),
                   }))}

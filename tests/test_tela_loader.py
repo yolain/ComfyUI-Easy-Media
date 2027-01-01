@@ -997,6 +997,10 @@ def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, m
     profile = control.bind_components(sdk.profile("easy-media"), base["engine"]["components"])
     args = sdk.service._serve_args(profile, profile["endpoint"])
     assert "--video-vae-decode" not in args
+    save_file({f"block.layers.0.attn.qkv.lora_{side}": torch.zeros(1) for side in "AB"},
+              tmp_path / "loras/magi2_dmd2.safetensors")
+    adapted, = nodes.EasyTelaLoraLoader.execute(base, "magi2_dmd2.safetensors").values
+    assert adapted["engine"]["loras"][0]["mode"] == "branch"
     for flag, name in expected.items():
         assert args[args.index(flag) + 1] == str(tmp_path / name)
     converted = Path(args[args.index("--audio-vae") + 1])

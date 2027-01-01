@@ -44,7 +44,7 @@ import {
   MULTITRACK_DEFAULT_FRAME_RATE,
   MULTITRACK_DEFAULT_REF_IMAGE_SIZE,
   MULTITRACK_REF_IMAGE_SIZES,
-  MULTITRACK_TASK_MODES,
+  multiTrackTaskModes,
   normalizeContextOverlapFrames,
   parseMultiTrackDurationTimecode,
   segmentDuration,
@@ -1458,7 +1458,7 @@ export function TaskSegmentEditor({
               </Tooltip>
             </TooltipProvider>
             <SelectContent>
-              {MULTITRACK_TASK_MODES.filter((taskMode) => taskMode !== 'passthrough' || format === 'MiniMax').map((taskMode) => (
+              {multiTrackTaskModes(format).map((taskMode) => (
                 <SelectItem key={taskMode} value={taskMode}>
                   <span className="text-[10px]">
                     {t(`multitrackTaskModes.${getMultiTrackTaskType(taskMode, images.length, segmentHasVideoInRange)}`)}

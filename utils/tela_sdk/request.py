@@ -143,6 +143,64 @@ def _lora_options(loras: list[dict]) -> list[str]:
     return options
 
 
+def magi_frame_count(duration: int, fps: float) -> int:
+    """Match MAGI-2 schedule.h, with at least two temporal tokens for video."""
+    if type(duration) is not int or duration < 1 or fps not in (12.5, 25):
+        raise ValueError("MAGI-2 需要正整数帧数和 12.5 或 25 fps。")
+    base = 2 if fps == 25 else 1
+    return base + 4 * max(1, (duration - base + 3) // 4)
+
+
+def _magi_request(engine: dict, task: dict, media: bytes | tuple[References, ...]) -> tuple[dict, list[str]]:
+    w, h = task["output_size"]
+    if any(type(n) is not int or n < 32 or n % 16 for n in (w, h)):
+        raise ValueError("MAGI-2 宽高至少为 32 且为 16 的倍数。")
+    if task["frames"] != magi_frame_count(task["frames"], task["fps"]):
+        raise ValueError("MAGI-2 帧数未对齐。")
+    if type(task["steps"]) is not int or task["steps"] < 1:
+        raise ValueError("MAGI-2 采样步数必须为正整数。")
+    if engine.get("spectral", "off") != "off":
+        raise ValueError("MAGI-2 不支持 Spectral，请关闭。")
+    if task["sampling_mode"] != "single" or task["upscale"] or task["task_mode"] not in ("default", "ref"):
+        raise ValueError("MAGI-2 仅支持 Single 默认或参考任务。")
+    if isinstance(media, bytes):
+        media = (References(images=(media,)),)
+    if len(media) != 1:
+        raise ValueError("MAGI-2 每次只处理一个镜头。")
+    group = media[0]
+    if task["audio"] == "forced" and len(group.audios) != 1:
+        raise ValueError("MAGI-2 锁定音频需要一条独立音轨。")
+    warnings = list(engine["warnings"])
+    options = _lora_options(engine["loras"])
+    options.extend(attention_options(engine.get("attention"), warnings))
+    options.append("audio-shift=3.0")
+    if "sigmas" in task:
+        # Tela applies the video shift to knots. Invert it once so the supplied
+        # video sigmas survive and the audio schedule remains coupled.
+        sigmas = task["sigmas"]
+        if (not isinstance(sigmas, list) or len(sigmas) != task["steps"] + 1
+                or not all(number(s) and 0 <= s <= 1 for s in sigmas)
+                or sigmas[-1] != 0 or any(a <= b for a, b in zip(sigmas, sigmas[1:]))):
+            raise ValueError("MAGI-2 视频 SIGMAS 无效。")
+        knots = [s / (7.0 - 6.0 * s) for s in sigmas]
+        options.extend(["shift=7.0", "knots=" + ",".join(map(str, knots))])
+    if task["task_mode"] == "default" and group.images:
+        if len(group.images) != 1:
+            raise ValueError("MAGI-2 首帧模式仅支持一张图片，多图请使用参考模式。")
+        options.append("first-frame=data:image/png;base64," + b64encode(group.images[0]).decode("ascii"))
+        group = References(videos=group.videos, audios=group.audios)
+    fields = reference_fields((group,)) if group.images or group.audios or group.videos else {}
+    prompt = task["prompt"]
+    for tag, alias in (("图片|图像|Picture|Image", "figure"), ("视频|Video", "video"), ("音频|Audio", "audio")):
+        prompt = re.sub(rf"(?:@(?:{tag})\s*([1-9]\d*)|<(?:{tag})\s*([1-9]\d*)>)",
+                        lambda m: f"{alias}_{m[1] or m[2]}", prompt, flags=re.I)
+    return {
+        "model": asset(engine["model_id"]), "prompt": prompt, "size": f"{w}x{h}",
+        "frames": task["frames"], "fps": task["fps"], "steps": task["steps"],
+        "seed": task["seed"], "audio": task["audio"], "options": options, **fields,
+    }, warnings
+
+
 def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...]) -> tuple[dict, list[str]]:
     if engine.get("kind") != "tela" or engine.get("version") != 1 or task.get("version") != 1:
         raise ValueError("Easy Media Tela 需要 Tela v1 模型描述和任务")
@@ -165,9 +223,15 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         "upscale",
         "version",
     }
-    if "window" in task:
+    magi = task.get("family") == "magi"
+    if magi:
+        required.difference_update(("sampler", "sigmas", "input_size"))
+        required.update(("family", "task_mode", "steps"))
+        if "sigmas" in task:
+            required.add("sigmas")
+    if not magi and "window" in task:
         required.add("window")
-    if "extend" in task:
+    if not magi and "extend" in task:
         required.add("extend")
     if required != task.keys():
         fields = ", ".join(sorted(required.symmetric_difference(task)))
@@ -180,7 +244,7 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
         or task["segment_index"] < 0
     ):
         raise ValueError("Project 请提供有效的 project_node_id 和 segment_index")
-    if task["fps"] != 24 or task["ref_image_size"] not in ("match", "max"):
+    if (not magi and task["fps"] != 24) or task["ref_image_size"] not in ("match", "max"):
         raise ValueError("Project 仅支持 24 fps 和 match 或 max 参考图")
     if not isinstance(task.get("prompt"), str) or not task["prompt"].strip():
         raise ValueError("Project 请提供 USER_PROMPT")
@@ -189,6 +253,10 @@ def build_request(engine: dict, task: dict, png: bytes | tuple[References, ...])
     if type(task.get("frames")) is not int or task["frames"] <= 0:
         raise ValueError("Project frames 必须为正整数")
     audio = task["audio"]
+    if magi:
+        if audio not in ("generate", "forced"):
+            raise ValueError("MAGI-2 音频模式无效。")
+        return _magi_request(engine, task, png)
     if audio not in ("generate", "forced"):
         match = re.fullmatch(r"forced:([0-9]{1,10})ms-([0-9]{1,10})ms", audio) if isinstance(audio, str) else None
         if not match or "window" not in task or task["upscale"]:

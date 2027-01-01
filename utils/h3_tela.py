@@ -76,14 +76,14 @@ def tela_extend_task(task: dict[str, Any], project: str, duration: int, length: 
     task["frames"] = minimax_frame_count(duration + prefix, round_up=True)
 
 
-def trim_tela_video(source: Path, frames: int, size: list[int], start: int = 0) -> None:
+def trim_tela_video(source: Path, frames: int, size: list[int], start: int = 0, fps: float = 24) -> None:
     """Drop continuation anchors and grid padding before saving the segment."""
     from .video import ffprobe_info, render_single_video_segment_with_ffmpeg
 
     trimmed = source.with_suffix(".trim.mp4")
     try:
         if not render_single_video_segment_with_ffmpeg(
-            str(source), start, frames, 24, *size, "stretch", destination=trimmed,
+            str(source), start, frames, fps, *size, "stretch", destination=trimmed,
         ):
             raise RuntimeError("Tela 需要 FFmpeg 将视频裁剪至时间线长度。")
         probe = ffprobe_info(str(trimmed))
