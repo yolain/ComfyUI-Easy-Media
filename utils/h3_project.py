@@ -1689,9 +1689,26 @@ def _h3_project_data(
                 continue
             seen_video_paths.add(candidate_path)
             media_info = ffprobe_info(str(candidate_source))
-            candidate_frame_count = (
+            target_frames = (
                 candidate.get("target_valid_frames") if candidate.get("joint_decode") is True else None
-            ) or media_info.get("frame_count")
+            )
+            if isinstance(target_frames, int) and target_frames > 0:
+                candidate_frame_count = target_frames
+            else:
+                media_frames = media_info.get("frame_count")
+                media_fps = media_info.get("fps")
+                if isinstance(media_frames, int) and media_frames > 0:
+                    if (
+                        isinstance(media_fps, (int, float))
+                        and media_fps > 0
+                        and abs(float(media_fps) - fps) > 1e-6
+                    ):
+                        candidate_frame_count = max(1, round(media_frames * fps / float(media_fps)))
+                    else:
+                        candidate_frame_count = media_frames
+                else:
+                    duration = media_info.get("duration")
+                    candidate_frame_count = max(1, round(float(duration) * fps)) if duration else 1
             if not isinstance(candidate_frame_count, int) or candidate_frame_count <= 0:
                 duration = media_info.get("duration")
                 candidate_frame_count = max(1, round(float(duration) * fps)) if duration else 1
