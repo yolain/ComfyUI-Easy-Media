@@ -173,7 +173,7 @@ def _magi_request(engine: dict, task: dict, media: bytes | tuple[References, ...
     warnings = list(engine["warnings"])
     options = _lora_options(engine["loras"])
     options.extend(attention_options(engine.get("attention"), warnings))
-    options.append("audio-shift=3.0")
+    options.extend(["audio-shift=3.0", "window-rope=global"])
     if "sigmas" in task:
         # Tela applies the video shift to knots. Invert it once so the supplied
         # video sigmas survive and the audio schedule remains coupled.

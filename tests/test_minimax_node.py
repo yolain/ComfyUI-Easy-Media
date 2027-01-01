@@ -9179,6 +9179,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
     assert payload["size"] == "1376x768" and payload["audio"] == "generate"
     assert len(payload.get("refs", [])) == (2 if mode == "ref" else 0)
     assert any(o.startswith("first-frame=data:image/png;base64,") for o in payload["options"]) == (image_count == 1)
+    assert "window-rope=global" in payload["options"]
     assert not any(o.startswith(("sampler=", "knots=", "latent-upscaler=")) for o in payload["options"])
 
 
