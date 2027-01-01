@@ -286,101 +286,93 @@ def _listener_pids(url: SplitResult) -> set[int | None]:
     }
 
 
-def _recover_orphan(client: Client, base: Path) -> None:
-    # Called only under both locks. ComfyUI can delete the previous work directory
-    # on exit, and the old stdout pipe has lost its reader, so start a fresh server.
-    endpoint, p = client.endpoint, client.profile
-    url = urlsplit(endpoint)
-    state = base.with_suffix(".json")
-    conflict = f"{endpoint} 端口已占用，无法确认是已退出宿主的 Tela，未停止任何进程"
-    if not state.is_file() or base.with_suffix(".shared").exists():
-        raise TelaError(conflict)
-    saved = state.read_text()
-    stage = "查询监听进程"
-    pid = None
-    try:
-        listeners = _listener_pids(url)
-        if len(listeners) != 1 or None in listeners:
-            raise TelaError(conflict)
-        pid = listeners.pop()
-        stage = "检查进程和父进程"
-        proc = psutil.Process(pid)
-        parent = proc.parent()
-        if parent is not None and (os.name == "nt" or parent.pid != 1):
-            raise TelaError(f"{conflict}，父进程 PID={parent.pid} 仍在运行")
-        stage = "检查进程用户"
-        if proc.username() != psutil.Process().username():
-            raise TelaError(conflict)
-        stage = "读取启动参数"
-        argv = proc.cmdline()
-        # A profile edit can change the next launch. Authenticate the previous
-        # launch against its saved digest and verify the entire command below.
-        stage = "检查可执行文件"
-        if len(argv) < 9 or Path(proc.exe()) != Path(argv[0]):
-            raise TelaError(conflict)
-        residency = argv[8] if argv[7] == "--residency" else "server"
-        if residency not in ("server", "keep", "park"):
-            raise TelaError(conflict)
-        previous = dict(p, executable=argv[0], models_dir=argv[6], residency=residency)
-        if "--vram-budget" in argv:
-            index = argv.index("--vram-budget")
-            previous["vram_budget"] = argv[index + 1] if index + 1 < len(argv) else ""
-        else:
-            previous.pop("vram_budget", None)
-        legacy = argv[-4:-2] == ["--lora", "none"]
-        if saved == _signature(p, legacy=legacy):
-            previous = p
-        elif saved != _signature(previous, legacy=legacy):
-            raise TelaError(f"{conflict}，旧进程启动参数与托管记录不匹配")
-        expected = _serve_args(previous, endpoint)
-        if legacy:
-            expected.extend(["--lora", "none"])
-        if argv[:-1] != [*expected, "--work-dir"]:
-            raise TelaError(conflict)
-        work = Path(argv[-1])
-        if work.parent != _temp_root() or not work.name.startswith("tela_serve_"):
-            raise TelaError(conflict)
-        # An older server may still own the port during an upgrade. Only probe
-        # its idle state here. New launches and all renders check MIN_VERSION.
-        stage = "检查服务状态"
-        health = client.get("/health")
-        if health.get("ready") is not True or not health.get("version"):
-            raise TelaError(conflict)
-        _require_idle(health)
-        if not proc.is_running():
-            return
-        log.info("Tela 回收已退出宿主的空闲服务 %s PID=%s", endpoint, proc.pid)
-        stage = "终止旧进程"
-        proc.terminate()
-        stage = "等待旧进程退出"
+def _process_looks_like_tela(proc: psutil.Process, profile: dict) -> bool:
+    def basename(value: object) -> str:
         try:
-            proc.wait(timeout=5)
-        except psutil.TimeoutExpired:
-            if _available(url):
-                return
-            stage = "再次确认旧进程空闲"
-            if _listener_pids(url) != {pid} or not proc.is_running():
-                raise TelaError(f"{endpoint} 监听进程已变化，取消强制终止")
-            current = client.get("/health")
-            if current.get("ready") is not True or current.get("version") != health["version"]:
-                raise TelaError(f"{endpoint} 无法确认旧服务状态，取消强制终止")
-            _require_idle(current)
-            stage = "强制终止旧进程"
-            proc.kill()
-            stage = "等待强制终止完成"
-            proc.wait(timeout=5)
-    except psutil.NoSuchProcess:
-        # The caller rechecks port availability before launching.
-        log.info("Tela %s 进程 PID=%s 已退出", endpoint, pid)
+            return Path(str(value)).name.lower()
+        except (TypeError, ValueError):
+            return ""
+
+    configured_name = basename(profile.get("executable", ""))
+    try:
+        exe = proc.exe()
+    except (psutil.Error, OSError):
+        exe = ""
+    if exe:
+        if basename(exe) in ("tela", "tela.exe"):
+            return True
+        configured = str(profile.get("executable") or "")
+        if configured:
+            try:
+                if Path(exe).resolve() == Path(configured).resolve():
+                    return True
+            except OSError:
+                pass
+        return False
+
+    names: list[str] = []
+    try:
+        names.append(basename(proc.name()))
+    except (psutil.Error, OSError):
+        pass
+    try:
+        argv = proc.cmdline()
+    except (psutil.Error, OSError):
+        argv = []
+    if argv:
+        names.append(basename(argv[0]))
+    return any(
+        name in ("tela", "tela.exe") or (configured_name and name == configured_name)
+        for name in names if name
+    )
+
+
+def _recover_orphan(client: Client, base: Path) -> None:
+    # Called only under both locks. A stale Tela listener may outlive a crashed
+    # ComfyUI host or a previous profile, so terminate the occupying Tela
+    # process instead of refusing to start on a busy managed port.
+    del base
+    endpoint, profile = client.endpoint, client.profile
+    url = urlsplit(endpoint)
+    listeners = _listener_pids(url)
+    if not listeners or None in listeners:
+        raise TelaError(f"{endpoint} 端口已占用，但无法定位监听进程")
+    targets: list[psutil.Process] = []
+    try:
+        for pid in sorted(listeners):
+            assert pid is not None
+            proc = psutil.Process(pid)
+            if not _process_looks_like_tela(proc, profile):
+                try:
+                    name = proc.name()
+                except (psutil.Error, OSError):
+                    name = "未知进程"
+                raise TelaError(
+                    f"{endpoint} 端口被非 Tela 进程占用 (PID={pid}, {name})，未终止该进程"
+                )
+            targets.append(proc)
+        for proc in targets:
+            log.info("Tela %s 端口被占用，强制终止原进程 PID=%s", endpoint, proc.pid)
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except psutil.TimeoutExpired:
+                    log.info("Tela %s 进程 PID=%s 未退出，执行强制终止", endpoint, proc.pid)
+                    proc.kill()
+                    proc.wait(timeout=5)
+            except psutil.NoSuchProcess:
+                log.info("Tela %s 进程 PID=%s 已退出", endpoint, proc.pid)
+    except TelaError:
+        raise
     except (psutil.Error, OSError) as exc:
-        if _available(url):
-            log.info("Tela %s 端口已释放，%s 时发生 %s", endpoint, stage, type(exc).__name__)
-            return
         hint = "，请检查 ComfyUI 与 Tela 的用户和权限" if isinstance(
             exc, (psutil.AccessDenied, PermissionError)
         ) else ""
-        log.exception("Tela %s %s失败 PID=%s", endpoint, stage, pid)
-        raise TelaError(f"{endpoint} {stage}失败，{type(exc).__name__}，PID={pid}{hint}") from exc
+        log.exception("Tela %s 终止占用端口的进程失败", endpoint)
+        raise TelaError(
+            f"{endpoint} 强制终止占用端口的进程失败，{type(exc).__name__}{hint}"
+        ) from exc
 
 
 def _managed(

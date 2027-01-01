@@ -8769,9 +8769,9 @@ def test_tela_vram_budget_profile_and_launch_args(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("case", [
-    "timeout", "exited", "denied", "timeout_busy",
-    "idle", "legacy", "changed_profile", "changed_busy", "busy", "queued", "unknown", "shared", "live_parent",
-    "other_exe", "other_args", "other_temp", "other_config", "no_state", "no_pid",
+    "timeout", "exited", "denied", "idle", "legacy", "changed_profile", "changed_busy",
+    "busy", "queued", "unknown", "shared", "live_parent", "other_args", "other_temp",
+    "other_config", "no_state", "other_exe", "no_pid",
 ])
 def test_tela_restart_recovery(monkeypatch, tmp_path, case):
     from unittest.mock import Mock
@@ -8811,29 +8811,32 @@ def test_tela_restart_recovery(monkeypatch, tmp_path, case):
     if case in {"changed_profile", "changed_busy"}:
         client.profile = dict(profile, executable=str(tmp_path / "new-tela.exe"),
                               models_dir=str(tmp_path), residency="server")
-    if case in {"timeout", "timeout_busy"}:
-        proc.wait.side_effect = [service.psutil.TimeoutExpired(5), None]
-        monkeypatch.setattr(service, "_available", lambda url: False)
-        client.get.side_effect = [health, dict(health, jobs_queued=int(case == "timeout_busy"))]
-        if case == "timeout_busy":
-            with pytest.raises(service.TelaError, match="正忙"):
-                service._recover_orphan(client, base)
-            proc.kill.assert_not_called()
-        else:
-            service._recover_orphan(client, base)
-            proc.kill.assert_called_once()
-            assert proc.wait.call_count == 2
-        return
-    if case == "denied":
-        proc.cmdline.side_effect = service.psutil.AccessDenied(proc.pid)
-        monkeypatch.setattr(service, "_available", lambda url: False)
-        with pytest.raises(service.TelaError, match="读取启动参数失败.*AccessDenied.*321"):
+    if case == "other_exe":
+        with pytest.raises(service.TelaError, match="非 Tela 进程"):
             service._recover_orphan(client, base)
         proc.terminate.assert_not_called()
         return
+    if case == "no_pid":
+        with pytest.raises(service.TelaError, match="无法定位监听进程"):
+            service._recover_orphan(client, base)
+        proc.terminate.assert_not_called()
+        return
+    if case == "timeout":
+        proc.wait.side_effect = [service.psutil.TimeoutExpired(5), None]
+        service._recover_orphan(client, base)
+        proc.terminate.assert_called_once()
+        proc.kill.assert_called_once()
+        assert proc.wait.call_count == 2
+        return
+    if case == "denied":
+        proc.cmdline.side_effect = service.psutil.AccessDenied(proc.pid)
+        service._recover_orphan(client, base)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+        return
     if case == "exited":
         proc.wait.side_effect = service.psutil.NoSuchProcess(proc.pid)
-    if case in {"idle", "legacy", "changed_profile", "exited"}:
+    if case in {"idle", "legacy", "changed_profile", "exited", "shared"}:
         from contextlib import nullcontext
 
         monkeypatch.setattr(service, "_startup_lock", lambda *args: nullcontext(base))
@@ -8844,14 +8847,17 @@ def test_tela_restart_recovery(monkeypatch, tmp_path, case):
         monkeypatch.setattr(service, "_wait_ready", Mock(return_value=health))
         assert service._managed(client, lambda: None, []) == (health, False)
         service._owned.pop(endpoint).lease.close()
-        client.get.assert_called_once_with("/health")
+        client.get.assert_not_called()
         proc.terminate.assert_called_once()
         proc.wait.assert_called_once_with(timeout=5)
         launch.assert_called_once()
+        if case == "shared":
+            assert not base.with_suffix(".shared").exists()
     else:
-        with pytest.raises(service.TelaError):
-            service._recover_orphan(client, base)
-        proc.terminate.assert_not_called()
+        service._recover_orphan(client, base)
+        proc.terminate.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=5)
+
 
 @pytest.mark.parametrize("version, supported", [
     ("0.5.22", False), ("0.5.23rc1", False), ("0.5.23", True), ("0.5.100", True),
