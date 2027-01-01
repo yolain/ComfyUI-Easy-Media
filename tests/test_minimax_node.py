@@ -8690,6 +8690,7 @@ def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
     for key in ("TELA_WORK_DIR", "TEMP", "TMP", "TMPDIR"):
         assert launch.call_args.kwargs["env"][key] == str(directory)
     assert os.environ["TELA_WORK_DIR"] == str(tmp_path)
+    assert launch.call_args.kwargs["cwd"] is None
     assert str(directory) in caplog.text
     with pytest.raises(service.TelaError, match="exit=1") as exc:
         service._wait_ready(client, child, deadline, lambda: None)
@@ -8702,6 +8703,32 @@ def test_tela_startup_logs(monkeypatch, tmp_path, caplog, system):
         with pytest.raises(service.TelaError, match="ComfyUI temp"):
             service._launch(client, deadline)
         launch.assert_not_called()
+
+
+def test_tela_magi2_launch_resolves_bare_lora_names(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    _load_minimax_node(monkeypatch)
+    service = import_module("easy_media.utils.tela_sdk.service")
+    monkeypatch.setattr(service.platform, "system", lambda: "Linux")
+    root = tmp_path / "temp"
+    monkeypatch.setattr(sys.modules["folder_paths"], "get_temp_directory", lambda: str(root))
+    loras = tmp_path / "models" / "loras"
+    loras.mkdir(parents=True)
+    profile = dict(
+        id="local",
+        executable=sys.executable,
+        models_dir=str(tmp_path / "models"),
+        residency="park",
+        component_paths={"turbo_vae": str(tmp_path / "models/vae/turbo_vae.safetensors")},
+    )
+    client = types.SimpleNamespace(profile=profile, endpoint="http://127.0.0.1:8765", key="")
+    monkeypatch.setattr(service.subprocess, "run", Mock(return_value=types.SimpleNamespace(
+        returncode=0, stdout=b"sfumato tela 0.6.0 (abi v1)")))
+    launch = Mock(return_value=Mock(pid=123, stdout=BytesIO(b"")))
+    monkeypatch.setattr(service.subprocess, "Popen", launch)
+    service._launch(client, service.time.monotonic() + 5)
+    assert launch.call_args.kwargs["cwd"] == loras
 
 
 @pytest.mark.parametrize("case", [

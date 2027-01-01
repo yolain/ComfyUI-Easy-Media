@@ -169,6 +169,12 @@ def _launch(client: Client, deadline: float) -> subprocess.Popen:
             raise TelaError(f"无法在 ComfyUI temp 目录 {root} 创建 Tela 工作目录，请检查写入权限") from exc
         args.extend(["--work-dir", work_dir])
         env.update(TELA_WORK_DIR=work_dir, TMPDIR=work_dir, TEMP=work_dir, TMP=work_dir)
+        cwd = None
+        if "turbo_vae" in p.get("component_paths", {}):
+            # Tela's MAGI-2 pipeline opens job LoRA names relative to the server process.
+            loras = models / "loras"
+            if loras.is_dir():
+                cwd = loras
         log.info(
             "Tela %s 启动 %s 监听=%s 模型目录=%s 工作目录=%s 常驻=%s",
             p["id"], exe, listen, models, work_dir, p["residency"],
@@ -176,6 +182,7 @@ def _launch(client: Client, deadline: float) -> subprocess.Popen:
         return subprocess.Popen(
             args,
             shell=False,
+            cwd=cwd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
