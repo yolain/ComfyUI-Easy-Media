@@ -30,7 +30,7 @@ export const MULTITRACK_DEFAULT_VOLUME_DB = 0
 export const MULTITRACK_MIN_VOLUME_DB = -20
 export const MULTITRACK_MAX_VOLUME_DB = 6
 export const MULTITRACK_MEDIA_TRACK_LIMIT = 3
-export const MULTITRACK_FRAME_RATE_OPTIONS = [16, 20, 24, 25, 30, 50, 60] as const
+export const MULTITRACK_FRAME_RATE_OPTIONS = [12.5, 16, 20, 24, 25, 30, 50, 60] as const
 
 export function getMultiTrackTrackHeight(type: string, taskOverview = false): number {
   if (type === 'task') return taskOverview ? 64 : 30
@@ -213,21 +213,23 @@ export function formatMultiTrackDurationTimecode(duration: number, frameRate: nu
   const totalSeconds = Math.floor(totalFrames / safeFrameRate)
   const minutes = Math.floor(totalSeconds / 60)
   const seconds = totalSeconds % 60
-  const frames = totalFrames % safeFrameRate
+  const frames = totalFrames - Math.ceil(totalSeconds * safeFrameRate)
   return [minutes, seconds, frames].map((value) => value.toString().padStart(2, '0')).join(':')
 }
 
 export function parseMultiTrackDurationTimecode(value: string, frameRate: number): number | null {
-  if (!Number.isInteger(frameRate) || frameRate <= 0) return null
+  if (!Number.isFinite(frameRate) || frameRate <= 0) return null
   const match = /^(\d{2,}):([0-5]\d):(\d{2})$/.exec(value.trim())
   if (!match) return null
 
   const minutes = Number.parseInt(match[1], 10)
   const seconds = Number.parseInt(match[2], 10)
   const frames = Number.parseInt(match[3], 10)
-  if (frames >= frameRate) return null
-
-  const duration = (minutes * 60) + seconds + (frames / frameRate)
+  // At 12.5 fps consecutive seconds contain 13 and 12 frame starts.
+  const second = minutes * 60 + seconds
+  const frame = Math.ceil(second * frameRate) + frames
+  if (frame >= Math.ceil((second + 1) * frameRate)) return null
+  const duration = frame / frameRate
   return duration > 0 ? duration : null
 }
 
@@ -250,7 +252,7 @@ export function formatMultiTrackTime(
   const secondsLabel = wholeSeconds.toString().padStart(2, '0')
 
   if (options.showFrames && frameRate > 0) {
-    const frameLabel = (totalFrames % frameRate).toString().padStart(2, '0')
+    const frameLabel = (totalFrames - Math.ceil(totalSeconds * frameRate)).toString().padStart(2, '0')
     if (options.showHours !== false && hours > 0) {
       return `${hours.toString().padStart(2, '0')}:${minutesLabel}:${secondsLabel}:${frameLabel}`
     }
@@ -376,8 +378,8 @@ export function calculateTotalLength(
   tracks: MultiTrack[],
   frameRate: number = MULTITRACK_DEFAULT_FRAME_RATE,
 ): number {
-  const safeFrameRate = Math.max(1, Math.round(frameRate))
-  const minimumLength = MULTITRACK_MIN_DURATION_SECONDS * safeFrameRate
+  const safeFrameRate = Math.max(1, frameRate)
+  const minimumLength = Math.round(MULTITRACK_MIN_DURATION_SECONDS * safeFrameRate)
   const maxEnd = calculateMaxSegmentEnd(tracks)
   return maxEnd > 0 ? maxEnd : minimumLength
 }
@@ -1508,7 +1510,7 @@ export function updateMultiTrackSegmentDuration(
 }
 
 export function remapTrackDataFrameRate(data: TrackData, nextFrameRate: number): TrackData {
-  const safeNextFrameRate = Math.max(1, Math.round(nextFrameRate))
+  const safeNextFrameRate = Math.max(1, nextFrameRate)
   if (safeNextFrameRate === data.frame_rate) return data
 
   const tracks = data.tracks.map((track) => ({
@@ -1973,7 +1975,7 @@ export function createDefaultTrackData(): TrackData {
 }
 
 export function normalizeTrackData(raw: LegacyTrackData): TrackData {
-  const frameRate = Math.max(1, Math.round(raw.frame_rate ?? MULTITRACK_DEFAULT_FRAME_RATE))
+  const frameRate = Math.max(1, raw.frame_rate ?? MULTITRACK_DEFAULT_FRAME_RATE)
   const tracks = raw.tracks.map((track) => {
     const normalizedTrack = omitLegacyVolume(track)
     const legacyAudioLocked = (track.type === 'audio' || track.type === 'video') && track.segments.some((segment) => (

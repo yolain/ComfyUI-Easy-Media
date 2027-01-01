@@ -112,6 +112,8 @@ describe('PreviewFloatingToolbar', () => {
     )
 
     fireEvent.click(screen.getByRole('button', { name: 'fps settings' }))
+    fireEvent.keyDown(screen.getByRole('slider', { name: 'FPS' }), { key: 'Home' })
+    expect(onGlobalSettingsChange).toHaveBeenCalledWith({ frame_rate: 12.5 })
     fireEvent.keyDown(screen.getByRole('slider', { name: 'FPS' }), { key: 'ArrowRight' })
     rerender(
       <PreviewFloatingToolbar

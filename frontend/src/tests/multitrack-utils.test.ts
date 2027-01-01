@@ -2380,3 +2380,14 @@ describe('multitrack utilities', () => {
     expect(cloned?.content.joint_decode).toBe(true)
   })
 })
+
+it('preserves 12.5 fps across retiming, normalization and integer frame timecodes', () => {
+  const data = remapTrackDataFrameRate(createDefaultTrackData(), 12.5)
+  expect(normalizeTrackData(data).frame_rate).toBe(12.5)
+  expect(Number.isInteger(data.total_length)).toBe(true)
+  for (let frame = 1; frame <= 760; frame++) {
+    const label = formatMultiTrackDurationTimecode(frame / 12.5, 12.5)
+    expect(formatMultiTrackTime(frame, { frameRate: 12.5, showFrames: true })).toBe(label)
+    expect(parseMultiTrackDurationTimecode(label, 12.5)).toBe(frame / 12.5)
+  }
+})

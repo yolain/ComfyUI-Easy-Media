@@ -34,7 +34,7 @@ export function SplitTaskSegmentDialog({
   const t = useT()
   const [seconds, setSeconds] = useState(DEFAULT_SPLIT_SECONDS)
   const durationFrames = segment ? segmentDuration(segment) : 0
-  const safeFrameRate = Math.max(1, Math.round(frameRate))
+  const safeFrameRate = Math.max(1, frameRate)
 
   useEffect(() => {
     if (!open || !segment) return
