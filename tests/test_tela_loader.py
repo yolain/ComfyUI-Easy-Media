@@ -1031,7 +1031,9 @@ def test_slim_catalog_fallback_and_cold_install(tela, monkeypatch, success):
 
 
 @pytest.mark.parametrize("model", ["MAGI2.safetensors", "magi-2-w4a8"])
-def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, model):
+@pytest.mark.parametrize("audio_dir", ["vae", "audio_vae"])
+@pytest.mark.parametrize("turbo", ["turbo_vae/model.safetensors", "magi2_video_vae.safetensors"])
+def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, model, audio_dir, turbo):
     nodes, _, sdk, control = tela
     model_path = tmp_path / "diffusion_models" / model
     if model_path.suffix:
@@ -1043,8 +1045,8 @@ def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, m
     expected = {
         "--text-encoder": "text_encoders/qwen3.5_27b_w4a8_int.safetensors",
         "--tokenizer": "tokenizer/qwen3.5_27b/tokenizer.json",
-        "--turbo-vae": "vae/turbo_vae/model.safetensors",
-        "--audio-latent-stats": "vae/audio_latent_stats.safetensors",
+        "--turbo-vae": f"vae/{turbo}",
+        "--audio-latent-stats": f"{audio_dir}/audio_latent_stats.safetensors",
         "--video-vae": "vae/wan2.2_vae.safetensors",
     }
     for name in expected.values():
@@ -1053,7 +1055,7 @@ def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, m
         path.touch()
     for name in (tmp_path / "vae").glob("minimax*"):
         name.unlink()
-    ear = tmp_path / "vae/ear_vae.pyt"
+    ear = tmp_path / audio_dir / "ear_vae.pyt"
     ear.touch()
     shared = torch.ones(2)
     load = Mock(return_value={"a": shared, "b": shared})
@@ -1077,12 +1079,41 @@ def test_magi2_auto_components_and_pyt_conversion(tela, tmp_path, monkeypatch, m
     assert converted.is_file() and converted.suffix == ".safetensors"
     nodes.EasyTelaLoader.execute(model, audio_vae=ear.name)
     load.assert_called_once_with(ear, map_location="cpu", weights_only=True)
+    if audio_dir == "audio_vae":
+        converted_ear = ear.with_suffix(".safetensors")
+        converted_ear.touch()
+        choices = nodes.component_options()["audio_vae"]
+        assert converted_ear.name in choices
+        assert "audio_latent_stats.safetensors" not in choices
+        for selection in ("auto", converted_ear.name):
+            _, result = nodes.EasyTelaLoader.execute(model, audio_vae=selection).values
+            bound = control.bind_components(sdk.profile("easy-media"), result["engine"]["components"])
+            assert bound["component_paths"]["audio_vae"] == str(converted_ear)
+    if turbo == "magi2_video_vae.safetensors":
+        other = tmp_path / "vae/turbo_vae/model.safetensors"
+        other.parent.mkdir(exist_ok=True)
+        other.touch()
+        _, selected = nodes.EasyTelaLoader.execute(model, video_vae=turbo).values
+        paths = control.bind_components(sdk.profile("easy-media"), selected["engine"]["components"])["component_paths"]
+        assert paths["video_vae"] == str(tmp_path / expected["--video-vae"])
+        assert paths["turbo_vae"] == str(tmp_path / expected["--turbo-vae"])
+        other.unlink()
+        (tmp_path / expected["--video-vae"]).unlink()
+        options = nodes.component_options()["video_vae"]
+        assert options[0] == "auto" and turbo in options
+        for selection in ("auto", turbo):
+            _, result = nodes.EasyTelaLoader.execute(model, video_vae=selection).values
+            bound = control.bind_components(sdk.profile("easy-media"), result["engine"]["components"])
+            args = sdk.service._serve_args(bound, bound["endpoint"])
+            assert "--video-vae" not in args
+            assert args[args.index("--turbo-vae") + 1] == str(tmp_path / expected["--turbo-vae"])
     (tmp_path / expected["--tokenizer"]).unlink()
     with pytest.raises(ValueError, match="tokenizer"):
         nodes.EasyTelaLoader.execute(model)
 
 
-def test_magi2_external_nested_layout_and_manual_overrides(tela, tmp_path, monkeypatch):
+@pytest.mark.parametrize("tokenizer_dir", ["Qwen3.5-27B", "qwen35_tokenizer"])
+def test_magi2_external_nested_layout_and_manual_overrides(tela, tmp_path, monkeypatch, tokenizer_dir):
     nodes, _, sdk, control = tela
     base = tmp_path / "other_models"
     folders = sys.modules["folder_paths"]
@@ -1093,7 +1124,7 @@ def test_magi2_external_nested_layout_and_manual_overrides(tela, tmp_path, monke
     (diffusion / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"foo": "part.safetensors"}}))
     (diffusion / "part.safetensors").touch()
     for name in ("diffusion_models/audio_latent_stats.safetensors",
-                 "text_encoders/Qwen3.5-27B/tokenizer.json", "text_encoders/local/qwen3.5_27b_w4a8_int.safetensors",
+                 f"text_encoders/{tokenizer_dir}/tokenizer.json", "text_encoders/local/qwen3.5_27b_w4a8_int.safetensors",
                  "vae/sand-ai/MAGI-2-TurboVAED/model.safetensors", "vae/Wan2.2_VAE.pth",
                  "vae/ear_vae/pretrained_weight/ear_vae_44k.pyt", "vae/custom/video.safetensors",
                  "vae/custom/audio.safetensors", "text_encoders/manual/encoder.safetensors",
@@ -1119,7 +1150,7 @@ def test_magi2_external_nested_layout_and_manual_overrides(tela, tmp_path, monke
         assert paths["turbo_vae"] == str(base / "vae/sand-ai/MAGI-2-TurboVAED/model.safetensors")
         encoder = "manual/encoder.safetensors" if manual else "local/qwen3.5_27b_w4a8_int.safetensors"
         assert paths["text_encoder"] == str(base / "text_encoders" / encoder)
-        assert paths["tokenizer"] == str(base / "text_encoders" / ("manual" if manual else "Qwen3.5-27B") / "tokenizer.json")
+        assert paths["tokenizer"] == str(base / "text_encoders" / ("manual" if manual else tokenizer_dir) / "tokenizer.json")
         assert paths["video_vae"] == str(base / "vae" / ("custom/video.safetensors" if manual else "Wan2.2_VAE.pth"))
         assert paths["audio_vae"] == str(base / "vae" / ("custom/audio.safetensors" if manual else "ear_vae/pretrained_weight/ear_vae_44k.pyt"))
 

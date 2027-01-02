@@ -88,6 +88,8 @@ def component_options() -> dict[str, list[str]]:
     vaes = model_names("vae", root)
     for key in _DEFAULT_WEIGHTS:
         available = root and (_has_default(key, root) or magi2.find_weight(root, key))
+        if root and key == "video_vae" and not available:
+            available = magi2.find_weight(root, "turbo_vae")
         choices = vaes if COMPONENTS[key] == "vae" else model_names(COMPONENTS[key], root)
         if root:
             choices = sorted(set(choices).union(magi2.extra_files(root, key)))
@@ -232,7 +234,8 @@ def _selected_path(root: Path, key: str, name: str) -> Path:
         path = magi2.extra_files(root, key).get(name)
         if path:
             return path
-    for base in magi2.roots(root, folder):
+    bases = magi2.weight_roots(root, key) if key == "audio_vae" else magi2.roots(root, folder)
+    for base in bases:
         path = base / name
         if folder in _SHARDED_FOLDERS and path.is_dir():
             if not shard_map(path):
@@ -255,22 +258,29 @@ def bind_components(p: dict, components: dict) -> dict:
         if not isinstance(name, str):
             raise ValueError(f"Tela 请重新选择 {key}")
         if key != "diffusion_model" and name == AUTO:
-            if magi:
+            if magi and key != "video_vae":
                 paths[key] = magi2.require_weight(root, key, paths)
-            elif not _has_default(key, root):
+            elif not magi and not _has_default(key, root):
                 raise ValueError(f"Tela 未找到 {key} 默认权重，请手动选择文件")
             continue
         path = _selected_path(root, key, name)
         if key == "diffusion_model":
             magi = magi2.is_magi2(name) or magi2.has_signature(path, shard_map(path) if path.is_dir() else None)
+        elif magi and key == "video_vae" and magi2.is_video_decoder(path):
+            paths["turbo_vae"] = str(path)
+            continue
         elif not magi and path.suffix.lower() in (".pyt", ".pth", ".gguf"):
             raise ValueError(f"Tela {key} 仅 MAGI-2 支持此格式")
         paths[key] = str(path)
     if magi:
         for key in ("turbo_vae", "tokenizer", "audio_latent_stats"):
-            paths[key] = magi2.require_weight(root, key, paths)
-        for key in ("video_vae", "audio_vae"):
-            paths[key] = magi2.convert_vae(Path(paths[key]))
+            if key not in paths:
+                paths[key] = magi2.require_weight(root, key, paths)
+        # Text-only generation needs only TurboVAED. Wan encodes visual inputs.
+        encoder = Path(paths["video_vae"]) if "video_vae" in paths else magi2.find_weight(root, "video_vae")
+        if encoder:
+            paths["video_vae"] = magi2.convert_vae(encoder)
+        paths["audio_vae"] = magi2.convert_vae(Path(paths["audio_vae"]))
     return dict(p, component_paths=paths)
 
 

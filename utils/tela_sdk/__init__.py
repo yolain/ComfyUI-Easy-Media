@@ -48,6 +48,8 @@ def _model_log_entries(p: dict, engine: dict, task: dict) -> list[tuple[str, str
     components = engine.get("components") or {}
     for key in _COMPONENT_PATH_KEYS:
         value = paths.get(key)
+        if not value and key == "video_vae" and "turbo_vae" in paths:
+            continue
         if not value:
             component = components.get(key)
             if component == "auto":

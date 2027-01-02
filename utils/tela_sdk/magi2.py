@@ -18,7 +18,8 @@ _DEFAULTS = {
     "audio_vae": tuple(f"vae/{stem}.{ext}" for ext in ("safetensors", "pyt")
                        for stem in ("ear_vae", "ear_vae_44k")),
     "turbo_vae": ("vae/turbo_vae/model.safetensors", "vae/turbo-vaed/model.safetensors",
-                  "vae/turbovaed.safetensors", "vae/turbo_vae.safetensors"),
+                  "vae/turbovaed.safetensors", "vae/turbo_vae.safetensors",
+                  "vae/magi2_video_vae.safetensors"),
     "audio_latent_stats": ("vae/audio_latent_stats.safetensors",),
     "tokenizer": ("tokenizer/qwen3.5_27b/tokenizer.json", "tokenizer/qwen3.5-27b/tokenizer.json"),
 }
@@ -56,8 +57,8 @@ def roots(root: Path, folder: str) -> list[Path]:
         try:
             paths.extend(Path(p) for p in folder_paths.get_folder_paths(folder))
         except KeyError:
-            # Tokenizer is not registered by stock ComfyUI.
-            if folder != "tokenizer":
+            # These optional folders may be unregistered.
+            if folder not in ("tokenizer", "audio_vae"):
                 raise
     paths.append(root / folder)
     if folder == "tokenizer":
@@ -65,15 +66,33 @@ def roots(root: Path, folder: str) -> list[Path]:
     return list(dict.fromkeys(paths))
 
 
+def weight_roots(root: Path, key: str) -> list[Path]:
+    folders = roots(root, "text_encoders" if key == "text_encoder" else "vae")
+    if key == "audio_latent_stats":
+        folders += roots(root, "diffusion_models")
+    if key in ("audio_vae", "audio_latent_stats"):
+        folders += roots(root, "audio_vae")
+    return list(dict.fromkeys(folders))
+
+
 def extra_files(root: Path, key: str) -> dict[str, Path]:
     suffix = {"audio_vae": ".pyt", "video_vae": ".pth", "text_encoder": ".gguf"}.get(key)
     files = {}
     if suffix:
-        for base in roots(root, "text_encoders" if key == "text_encoder" else "vae"):
+        for base in weight_roots(root, key):
             for path in base.rglob("*" + suffix):
                 if path.is_file() and (key != "text_encoder" or _QWEN.search(path.name)):
                     files.setdefault(str(path.relative_to(base)), path)
+    if key == "audio_vae":
+        for base in roots(root, "audio_vae"):
+            for path in base.rglob("*.safetensors"):
+                if path.is_file() and re.sub(r"[-_. ]", "", path.stem.lower()) != "audiolatentstats":
+                    files.setdefault(str(path.relative_to(base)), path)
     return files
+
+
+def is_video_decoder(path: Path) -> bool:
+    return re.fullmatch(r"magi[-_. ]?2[-_. ]?video[-_. ]?vae\.safetensors", path.name, re.I) is not None
 
 
 def find_weight(root: Path, key: str, paths: dict[str, str] | None = None) -> Path | None:
@@ -90,7 +109,7 @@ def find_weight(root: Path, key: str, paths: dict[str, str] | None = None) -> Pa
                     return candidate
         for base in roots(root, "tokenizer") + roots(root, "text_encoders"):
             for path in sorted(base.rglob("tokenizer.json")):
-                if path.is_file() and _QWEN.search(str(path)):
+                if path.is_file() and (path.parent.name.casefold() == "qwen35_tokenizer" or _QWEN.search(str(path))):
                     return path
         return None
 
@@ -101,10 +120,7 @@ def find_weight(root: Path, key: str, paths: dict[str, str] | None = None) -> Pa
             if stats.is_file():
                 return stats
 
-    folders = roots(root, "text_encoders" if key == "text_encoder" else "vae")
-    if key == "audio_latent_stats":
-        folders += roots(root, "diffusion_models")
-    for base in folders:
+    for base in weight_roots(root, key):
         for default in _DEFAULTS[key]:
             path = base / default.split("/", 1)[1]
             if path.is_file():
@@ -124,7 +140,7 @@ def find_weight(root: Path, key: str, paths: dict[str, str] | None = None) -> Pa
             elif key == "audio_vae":
                 match = "earvae" in stem and suffix in (".safetensors", ".pyt")
             elif key == "turbo_vae":
-                match = suffix == ".safetensors" and ("turbovae" in stem or (
+                match = suffix == ".safetensors" and (is_video_decoder(path) or "turbovae" in stem or (
                     stem == "model" and re.search(r"turbo[-_ ]?vae", path.parent.name, re.I)))
             else:
                 match = stem == "audiolatentstats" and suffix == ".safetensors"
