@@ -8,12 +8,12 @@ import math
 import re
 from collections.abc import Iterable
 
-# (base, DMD2). The v3/v4 distillation guide advises against four steps.
+# Steps per preset (base, active DMD2 LoRA).
 MAGI_STEPS = {
-    "ultra_light": (8, 6),
-    "light": (12, 8),
-    "medium": (16, 10),
-    "high": (24, 12),
+    "ultra_light": (6, 4),
+    "light": (8, 6),
+    "medium": (16, 8),
+    "high": (24, 10),
 }
 
 

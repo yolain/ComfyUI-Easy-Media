@@ -9199,7 +9199,8 @@ def test_tela_context_chain_and_restart(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("fps,duration,frames", [(12.5, 63, 65), (25, 125, 126)])
 @pytest.mark.parametrize("mode,image_count", [("default", 0), ("default", 1), ("ref", 2)])
-def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, image_count):
+@pytest.mark.parametrize("strength,expected_steps", [(0, 8), (1, 6)])
+def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, image_count, strength, expected_steps):
     project = _load_minimax_node(monkeypatch)._project_module
     inputs = _tela_inputs()
     info = inputs["tracks_info"][0]
@@ -9209,7 +9210,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
     segment["content"]["task_mode"] = mode
     loader = inputs["model_loader"][0]
     loader["engine"]["model_id"] = "magi-2-w4a8"
-    loader["engine"]["loras"] = [dict(name="magi2_dmd2_v4_4-6step_WIP_g0120.safetensors", strength=1, mode="branch")]
+    loader["engine"]["loras"] = [dict(name="magi2_dmd2_v4_4-6step_WIP_g0120.safetensors", strength=strength, mode="branch")]
     graph = project.EasyMultiTrackProject.execute(**inputs).expand
     nodes = {node["class_type"]: node["inputs"] for node in graph.values()}
     assert nodes["easy telaArtifact"]["timeline_frames"] == duration
@@ -9219,7 +9220,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
     request = import_module("easy_media.utils.tela_sdk.request")
     payload, _ = request.build_request(loader["engine"], task, refs)
     assert payload["prompt"] == ("figure_1 figure_2" if mode == "ref" else "scene")
-    assert payload["fps"] == fps and payload["frames"] == frames and payload["steps"] == 8
+    assert payload["fps"] == fps and payload["frames"] == frames and payload["steps"] == expected_steps
     assert payload["size"] == "1376x768" and payload["audio"] == "generate"
     assert len(payload.get("refs", [])) == (2 if mode == "ref" else 0)
     assert any(o.startswith("first-frame=data:image/png;base64,") for o in payload["options"]) == (image_count == 1)
@@ -9230,7 +9231,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
 
 
 @pytest.mark.parametrize("plan,base,dmd", [
-    ("ultra_light", 8, 6), ("light", 12, 8), ("medium", 16, 10), ("high", 24, 12),
+    ("ultra_light", 6, 4), ("light", 8, 6), ("medium", 16, 8), ("high", 24, 10),
 ])
 def test_magi_sampling_policy(monkeypatch, plan, base, dmd):
     _load_minimax_node(monkeypatch)
