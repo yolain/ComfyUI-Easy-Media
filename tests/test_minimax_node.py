@@ -8433,12 +8433,14 @@ def test_tela_upscaler_registration_merges_latest_profile(monkeypatch, tmp_path)
     assert json.loads(path.read_text()) == config
 
 
-@pytest.mark.parametrize("audio_mode, dual, version, client_id", [
-    ("generate", False, "0.5.23", "client-a"),
-    ("forced", False, "0.5.26", None),
-    ("generate", True, "0.5.26", "client-a"),
+@pytest.mark.parametrize("audio_mode, dual, version, client_id, magi, expect_preview", [
+    ("generate", False, "0.5.23", "client-a", False, False),
+    ("forced", False, "0.5.26", None, False, False),
+    ("generate", True, "0.5.26", "client-a", False, True),
+    ("generate", False, "0.6.3", "client-a", True, False),
+    ("generate", False, "0.6.4", "client-a", True, True),
 ])
-def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, version, client_id):
+def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, version, client_id, magi, expect_preview):
     import base64
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -8504,7 +8506,7 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             self.reply({
                 "/readyz": {"ready": True},
                 "/health": {"ready": True, "version": version},
-                "/v1/models": {"data": [{"id": "h3"}]},
+                "/v1/models": {"data": [{"id": "magi-2" if magi else "h3"}]},
                 "/v1/videos/vid_test/content": b"local fixture",
             }[self.path])
 
@@ -8527,9 +8529,17 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            loader = _tela_inputs()["model_loader"][0]
+            inputs = _tela_inputs()
+            loader = inputs["model_loader"][0]
             plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
                         seed=99717929091005, size=[128, 96], target=[128, 96])
+            if magi:
+                monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(unique_id="24"), raising=False)
+                inputs["tracks_info"][0].update(format="Magi", frame_rate=25)
+                loader["engine"]["model_id"] = "magi-2"
+                graph = project.EasyMultiTrackProject.execute(**inputs).expand
+                plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+                assert plan["family"] == "magi"
             if dual:
                 loader["engine"]["spectral"] = "on"
                 plan.update(mode="dual", upscaler="up.safetensors", target=[256, 192])
@@ -8550,7 +8560,7 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             bar = _ProgressBar.instances[-1]
             assert bar.total == 100
             assert [value for value, _ in bar.updates] == [0, 20, 37, 41, 52, 82, 95, 100]
-            if version == "0.5.26" and client_id:
+            if expect_preview:
                 assert payloads[0]["preview"] is True
                 assert calls.count(("GET", "/v1/videos/vid_test/preview")) == 5
                 assert [event[1]["step"] for event in events] == [3, 4, 8]

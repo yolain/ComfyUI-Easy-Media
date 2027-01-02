@@ -15,6 +15,7 @@ from .profiles import api_key
 
 MIN_VERSION = Version("0.5.23")
 PREVIEW_VERSION = Version("0.5.26")
+MAGI_PREVIEW_VERSION = Version("0.6.4")
 MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 PreviewCallback = Callable[[bytes, int, int], None]
 log = logging.getLogger("easy_media.tela")
@@ -65,7 +66,7 @@ class Client:
         self.endpoint = profile["endpoint"]
         self.key = api_key(profile)
         self.timeout = profile["request_timeout_s"]
-        self.supports_preview = False
+        self.server_version: Version | None = None
 
     @contextmanager
     def stream(
@@ -108,8 +109,12 @@ class Client:
         health = self.get("/health", timeout)
         if not supports_version(health.get("version")) or not health.get("ready"):
             raise TelaError(f"{self.endpoint} 需要就绪的 Tela >= {MIN_VERSION} 服务，请检查版本和端口")
-        self.supports_preview = Version(health["version"]) >= PREVIEW_VERSION
+        self.server_version = Version(health["version"])
         return health
+
+    def supports_preview(self, family: str | None) -> bool:
+        minimum = MAGI_PREVIEW_VERSION if family == "magi" else PREVIEW_VERSION
+        return self.server_version is not None and self.server_version >= minimum
 
     def submit(self, payload: dict) -> str:
         try:

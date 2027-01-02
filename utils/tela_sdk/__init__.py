@@ -137,7 +137,7 @@ def render(
     with active_job(client.endpoint):
         if ensure_ready(client, payload["model"], interrupt, assets):
             warnings.append("Tela 常驻策略或目录变更待重启，沿用当前服务。")
-        if not client.supports_preview:
+        if not client.supports_preview(task.get("family")):
             preview = None
         if preview is not None:
             payload["preview"] = True

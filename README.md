@@ -239,7 +239,7 @@ The install and update dialog opens on Slim CI. For Linux, select Upstream. Slim
 
 **Choose the base model with FastUse.** Connect the first output of `easy telaLoader` (**Tela service config**) to the **开始加载** input of `fast h3Loader`. Connect the H3 loader to MultiTrack Project directly or through LoRA loaders. Choose a single diffusion model in H3 and set the text encoder, both VAEs, Spark and Spectral in Tela Loader. Queue the project to start Tela automatically. Stop the engine before switching weights. The panel shows the local version when available even while stopped.
 
-**Tela live preview.** When you run a project from ComfyUI with [Tela v0.5.26](https://github.com/sfumato-ai/tela/releases/tag/v0.5.26) or later, the project node automatically refreshes a still image and shows the current sampling step. Click the image to pause updates or jump back to the latest frame. Rendering continues while paused. Tela v0.5.23–0.5.25 shows job progress only.
+**Tela live preview.** When you run a project from ComfyUI with [Tela v0.5.26](https://github.com/sfumato-ai/tela/releases/tag/v0.5.26) or later for H3 or [Tela v0.6.4](https://github.com/sfumato-ai/tela/releases/tag/v0.6.4) or later for MAGI-2, the project node automatically refreshes a still image and shows the current sampling step. Click the image to pause updates or jump back to the latest frame. Rendering continues while paused. Earlier versions show job progress only.
 
 #### Encoding and Sampling
 
