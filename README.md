@@ -393,6 +393,15 @@ Both nodes under `EasyUse/Video` output a chronological `IMAGE` batch. The defau
   - Place searches use [Photon](https://github.com/komoot/photon) and [OpenStreetMap](https://www.openstreetmap.org/copyright) data. Coordinates are handled locally. Moving inside the preview does not change the saved location. The export uses the saved coordinates or URL and turns clockwise starting at the heading in the link, or north when omitted. Pitch is fixed at 0° and horizontal field of view at 90°. The default search radius is 50 m. Capture requires at least 640×360 and 12 frames in total.
   - No API key is required. Run `python -m pip install playwright` and `python -m playwright install chromium` in the ComfyUI Python environment. On execution the server opens Street View in an isolated Chromium and captures a full turn frame by frame. Use a location with full coverage and authorization for video export. Page changes, slow loading and consent screens may interrupt capture.
 
+## NVIDIA VFG Frame Interpolation
+
+[Example workflow](example_workflows/NVIDIA%20VFG.json) · Select your clip in Load Video, then connect VIDEO → **NVIDIA VFG Frame Interpolation** → Save Video. Under EasyUse/Video, choose `multiplier` (default 2×, e.g. 12.5 → 25 fps) or `target_fps` (e.g. 24 → 60 fps). The effective ratio must be 1–8×. At 1× the original VIDEO passes through. Audio is preserved and duration is rounded to the nearest output frame.
+
+Install [NVIDIA’s proprietary SDK](https://pypi.org/project/nvidia-vfx/) in ComfyUI’s Python environment with `pip install "nvidia-vfx>=0.2.0.0"`. The wheel (~420 MB) is downloaded separately under NVIDIA’s license. This repository does not redistribute it.
+
+- Windows x64 requires Ada or Blackwell and driver 570.65+. Linux x64 supports Ada, Hopper or Blackwell with driver 570.190+, 580.82+ or 590.44+. RTX 30 series and older GPUs are unsupported.
+- Output is 8-bit SDR at the original resolution. The node decodes the full input into memory and rejects estimated output tensors above 8 GiB. Shorten the clip, split it or lower its resolution.
+
 ## Development & Testing
 
 1. Create a `config.yaml` file in the ComfyUI-Easy-Media directory and add the following content to enable frontend development mode:

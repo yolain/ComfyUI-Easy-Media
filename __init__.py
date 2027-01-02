@@ -99,6 +99,7 @@ class EasyMediaExtension(ComfyExtension):
             EasyMergeVideos,
             EasyMergeVideosFromPaths,
             EasyRTXVideoSuperResolution,
+            NvidiaVFGFrameInterpolation,
             # Split
             SplitImages,
             SplitAudios,

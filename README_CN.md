@@ -404,6 +404,15 @@ v1.3.0 新增多轨项目流水线，将时间线编排、逐段生成、上下�
   - 地名和地址搜索使用 [Photon](https://github.com/komoot/photon) 和 [OpenStreetMap](https://www.openstreetmap.org/copyright) 数据。坐标直接定位。街景内拖动和移动仅用于预览，导出位置以节点保存的坐标或链接为准。从链接中的朝向开始顺时针旋转，缺省朝向为正北。俯仰角固定为 0°，水平视场角为 90°。默认搜索半径 50 米。街景采集要求分辨率至少为 640×360，总帧数至少为 12 帧。
   - 无需 API 密钥。在 ComfyUI 所用的 Python 环境中运行 `python -m pip install playwright` 和 `python -m playwright install chromium`。执行工作流时，服务端在独立的 Chromium 中打开街景并逐帧录制。请确保所选位置有完整街景覆盖，并获得视频导出授权。网络速度、同意弹窗和页面改版可能影响录制。
 
+## NVIDIA VFG Frame Interpolation
+
+打开[示例工作流](example_workflows/NVIDIA%20VFG.json)，在 Load Video 中选择素材，连接 VIDEO → **NVIDIA VFG 视频补帧** → Save Video。节点位于 EasyUse/Video。`multiplier` 按倍率补帧（默认 2 倍，例如 12.5 → 25 fps），`target_fps` 直接指定目标帧率（例如 24 → 60 fps）。有效倍率为 1 至 8 倍，1 倍原样返回。音频原样透传，时长按最接近的输出帧数取整。
+
+在 ComfyUI 的 Python 环境中运行 `pip install "nvidia-vfx>=0.2.0.0"` 安装 [NVIDIA 专有 SDK](https://pypi.org/project/nvidia-vfx/)。约 420 MB 的 wheel 需单独下载，受 NVIDIA 许可协议约束，本仓库不分发该文件。
+
+- Windows x64 要求 Ada 或 Blackwell，驱动 ≥ 570.65。Linux x64 支持 Ada、Hopper 或 Blackwell，驱动要求为 570.190+、580.82+ 或 590.44+。RTX 30 系及更早显卡不支持。
+- 输出为原分辨率的 8 位 SDR。节点会将输入整段解码到内存，预估输出张量超过 8 GiB 时会停止。可缩短片段、分段处理或降低分辨率。
+
 ## 开发测试
 
 1. 在 ComfyUI-Easy-Media 目录下创建一个 `config.yaml` 文件，添加以下内容，表示使用前端开发环境：

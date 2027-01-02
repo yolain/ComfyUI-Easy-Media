@@ -1,0 +1,2 @@
+# NVIDIA VFG wheels are available only for x64 Windows and Linux.
+nvidia-vfx>=0.2.0.0 ; (sys_platform == "win32" and platform_machine == "AMD64") or (sys_platform == "linux" and platform_machine == "x86_64")

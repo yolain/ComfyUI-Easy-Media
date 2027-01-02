@@ -9,6 +9,7 @@ from .project import *
 from .video import *
 from .panorama import PanoramaToVideo, StreetViewToVideo
 from .rtx_vsr import *
+from .nvidia_vfg import NvidiaVFGFrameInterpolation
 from .subtitle import *
 from .wan import *
 from .face_beautify import *

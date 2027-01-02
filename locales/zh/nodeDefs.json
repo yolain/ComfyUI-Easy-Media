@@ -201,6 +201,37 @@
       }
     }
   },
+  "easy nvidiaVFGFrameInterpolation": {
+    "display_name": "NVIDIA VFG 视频补帧",
+    "description": "使用 NVIDIA VFG 提升视频帧率，保留音频，输出为 8 位 SDR。",
+    "inputs": {
+      "video": {
+        "name": "视频"
+      },
+      "mode": {
+        "name": "模式"
+      },
+      "multiplier": {
+        "name": "倍率",
+        "tooltip": "仅在 multiplier 模式下生效，输出帧率为源帧率乘以该值。"
+      },
+      "target_fps": {
+        "name": "目标帧率",
+        "tooltip": "仅在 target_fps 模式下生效，直接指定输出帧率。"
+      },
+      "quality": {
+        "name": "质量"
+      },
+      "shot_change_detection": {
+        "name": "自动检测镜头切换"
+      }
+    },
+    "outputs": {
+      "0": {
+        "name": "视频"
+      }
+    }
+  },
   "easy rtxVideoSuperResolution": {
     "display_name": "RTX 视频超分辨率",
     "description": "通过 NVDEC → NVIDIA RTX 视频超分辨率 → NVENC 流式处理 VIDEO。基于文件的 VIDEO 输入保持为视频/GPU 表面，而不会转换为 ComfyUI 图像批次。",
