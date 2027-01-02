@@ -40,6 +40,7 @@ import {
   reconcileReferenceVideoTiming,
   remapFrameToRate,
   MAGI_FRAME_RATES,
+  MULTITRACK_DEFAULT_FRAME_RATE,
   remapTrackDataFrameRate,
   resizeTaskSegmentEnd,
   secondsToFrame,
@@ -154,7 +155,10 @@ export function MultiTrackWidget({ value, onChange, app, node }: Readonly<ReactW
       if (resolutionInput.format === 'Magi' && !MAGI_FRAME_RATES.some(fps => fps === normalizedData.frame_rate)) {
         return remapTrackDataFrameRate(normalizedData, MAGI_FRAME_RATES[0])
       }
-      return reconcileReferenceVideoTiming(normalizedData, resolutionInput.format)
+      const timeline = resolutionInput.format === 'MiniMax' && normalizedData.frame_rate === MAGI_FRAME_RATES[0]
+        ? remapTrackDataFrameRate(normalizedData, MULTITRACK_DEFAULT_FRAME_RATE)
+        : normalizedData
+      return reconcileReferenceVideoTiming(timeline, resolutionInput.format)
     },
     [normalizedData, resolutionInput.format],
   )

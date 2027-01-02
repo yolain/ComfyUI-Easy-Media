@@ -1346,18 +1346,33 @@ describe('MultiTrackWidget', () => {
     expect(updated.tracks[0].segments.every((segment) => segment.content.user_prompt === 'Prompt')).toBe(true)
   })
 
-  it('remaps Magi timelines to 12.5 fps while retaining 25 fps', () => {
-    const data = createDefaultTrackData()
+  it.each([
+    ['Magi', 'MiniMax', 12.5, 24],
+    ['MiniMax', 'Magi', 24, 12.5],
+    ['Magi', 'MiniMax', 25, 25],
+    ['MiniMax', 'Magi', 25, 25],
+  ] as const)('switches %s to %s at %s fps, yielding %s fps', (from, to, fps, expected) => {
+    const value = { ...createDefaultTrackData(), frame_rate: fps, total_length: fps * 4 }
+    value.tracks[0].segments = [{
+      id: 'four-seconds',
+      start_frame: 0,
+      end_frame: value.total_length,
+      color: value.tracks[0].color,
+      content: { media_type: 'none', task_mode: 'default', user_prompt: 'Prompt' },
+    }]
     const onChange = vi.fn()
-    const props = {
-      ...widgetProps(), onChange,
-      node: { widgets: [{ name: 'format', value: 'Magi' }] } as ReactWidgetProps<TrackData>['node'],
-    }
-    const { rerender } = render(<MultiTrackWidget {...props} value={data} />)
-    expect(onChange.mock.lastCall?.[0].frame_rate).toBe(12.5)
-    onChange.mockClear()
-    rerender(<MultiTrackWidget {...props} value={{ ...data, frame_rate: 25 }} />)
+    const props = { ...widgetProps(), value, onChange }
+    const nodeFor = (format: string) => (
+      { widgets: [{ name: 'format', value: format }] } as ReactWidgetProps<TrackData>['node']
+    )
+    const { rerender } = render(<MultiTrackWidget {...props} node={nodeFor(from)} />)
     expect(onChange).not.toHaveBeenCalled()
+    rerender(<MultiTrackWidget {...props} node={nodeFor(to)} />)
+    if (fps === expected) {
+      expect(onChange).not.toHaveBeenCalled()
+    } else {
+      expect(onChange.mock.lastCall?.[0]).toMatchObject({ frame_rate: expected, total_length: expected * 4 })
+    }
   })
 
   it('updates the active task user prompt from the unselected preview area', () => {
