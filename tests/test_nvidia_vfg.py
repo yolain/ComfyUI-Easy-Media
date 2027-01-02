@@ -33,7 +33,7 @@ class Scheduling(unittest.TestCase):
             (81, Fraction(24), "target_fps", 60, 60, 203),
             (100, Fraction(30000, 1001), "target_fps", 59.94, Fraction(2997, 50), 200),
         ]:
-            rate = output_rate(src, mode, value, value)
+            rate = output_rate(src, mode, value)
             self.assertEqual(rate, expected)
             self.assertEqual(output_count(n, rate / src), count)
         for j in range(102):
@@ -45,7 +45,7 @@ class Scheduling(unittest.TestCase):
     def test_limits(self):
         for mode, value in [("multiplier", 8.01), ("target_fps", 24), ("target_fps", 201)]:
             with self.assertRaises(ValueError):
-                output_rate(Fraction(25), mode, value, value)
+                output_rate(Fraction(25), mode, value)
         with self.assertRaises(ValueError):
             output_count(1, Fraction(2))
         self.assertEqual(output_count(1, Fraction(1)), 1)
@@ -89,17 +89,30 @@ class Assembly(unittest.TestCase):
         self.enterContext(patch("comfy.model_management", self.manager, create=True))
         self.create = self.enterContext(patch.object(node, "_create_vfg", return_value=self.fake))
 
+    def test_mode_widgets(self):
+        mode = node.NvidiaVFGFrameInterpolation.define_schema().inputs[1]
+        self.assertIsInstance(mode, node.io.DynamicCombo.Input)
+        self.assertEqual(
+            [(opt.key, [child.id for child in opt.inputs]) for opt in mode.options],
+            [("multiplier", ["multiplier"]), ("target_fps", ["target_fps"])],
+        )
+
     def test_identity(self):
         video = MagicMock()
         video.get_frame_rate.return_value = Fraction(24)
         for mode in ("multiplier", "target_fps"):
-            self.assertIs(self.execute(video, mode, 1, 24, "HIGH", True)[0], video)
+            self.assertIs(
+                self.execute(video, {"mode": mode, mode: 1 if mode == "multiplier" else 24}, "HIGH", True)[0],
+                video,
+            )
         video.get_components.assert_not_called()
         self.create.assert_not_called()
 
     def test_assembly(self):
         node.NvidiaVFGFrameInterpolation.define_schema().validate()
-        result = self.execute(self.video, "target_fps", 2, 60, "HIGH", True)[0].get_components()
+        result = self.execute(self.video, {"mode": "target_fps", "target_fps": 60}, "HIGH", True)[
+            0
+        ].get_components()
         self.assertIs(result.audio, self.audio)
         self.assertEqual(result.metadata, {"a": 1})
         self.assertIsInstance(result.frame_rate, Fraction)
@@ -114,16 +127,18 @@ class Assembly(unittest.TestCase):
                 images=self.frames[..., :3], alpha=self.frames[..., 3], frame_rate=Fraction(24)
             )
         )
-        result = self.execute(video, "multiplier", 2, 25, "LOW", False)[0].get_components()
+        result = self.execute(video, {"mode": "multiplier", "multiplier": 2}, "LOW", False)[
+            0
+        ].get_components()
         torch.testing.assert_close(result.alpha, result.images[..., 0])
 
     def test_guard_and_cancel(self):
         with patch.object(node, "MAX_OUTPUT_BYTES", 1), self.assertRaisesRegex(ValueError, "GiB"):
-            self.execute(self.video, "multiplier", 2, 25, "HIGH", True)
+            self.execute(self.video, {"mode": "multiplier", "multiplier": 2}, "HIGH", True)
         self.create.assert_not_called()
         self.manager.throw_exception_if_processing_interrupted.side_effect = InterruptedError
         with self.assertRaises(InterruptedError):
-            self.execute(self.video, "multiplier", 2, 25, "HIGH", True)
+            self.execute(self.video, {"mode": "multiplier", "multiplier": 2}, "HIGH", True)
         self.fake.__exit__.assert_called_once()
 
 

@@ -1,13 +1,13 @@
 from fractions import Fraction
 
 
-def output_rate(source: Fraction, mode: str, multiplier: float, target_fps: float) -> Fraction:
+def output_rate(source: Fraction, mode: str, value: float) -> Fraction:
     if source <= 0:
         raise ValueError("Source frame rate must be positive.")
     if mode == "multiplier":
-        rate = source * Fraction(str(multiplier))
+        rate = source * Fraction(str(value))
     elif mode == "target_fps":
-        rate = Fraction(str(target_fps))
+        rate = Fraction(str(value))
     else:
         raise ValueError(f"Unknown frame rate mode: {mode}")
     if rate < source:

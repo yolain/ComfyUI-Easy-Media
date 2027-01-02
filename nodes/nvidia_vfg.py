@@ -5,7 +5,7 @@ import platform
 import time
 from dataclasses import replace
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 import torch
 from comfy_api.latest import Input, InputImpl, io
@@ -50,6 +50,16 @@ def _create_vfg(device: torch.device, quality: str, detection: bool) -> VideoFra
     )
 
 
+class MultiplierMode(TypedDict):
+    mode: Literal["multiplier"]
+    multiplier: float
+
+
+class TargetMode(TypedDict):
+    mode: Literal["target_fps"]
+    target_fps: float
+
+
 class NvidiaVFGFrameInterpolation(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -60,22 +70,36 @@ class NvidiaVFGFrameInterpolation(io.ComfyNode):
             description="Increase video FPS with NVIDIA VFG (8-bit SDR), preserving audio.",
             inputs=[
                 io.Video.Input("video"),
-                io.Combo.Input("mode", options=["multiplier", "target_fps"], default="multiplier"),
-                io.Float.Input(
-                    "multiplier",
-                    default=2.0,
-                    min=1,
-                    max=8,
-                    step=0.01,
-                    tooltip="Only in multiplier mode. Multiply the source FPS by this value.",
-                ),
-                io.Float.Input(
-                    "target_fps",
-                    default=25.0,
-                    min=1,
-                    max=240,
-                    step=0.001,
-                    tooltip="Only in target_fps mode. Set the output FPS directly.",
+                io.DynamicCombo.Input(
+                    "mode",
+                    options=[
+                        io.DynamicCombo.Option(
+                            "multiplier",
+                            [
+                                io.Float.Input(
+                                    "multiplier",
+                                    default=2.0,
+                                    min=1,
+                                    max=8,
+                                    step=0.01,
+                                    tooltip="Multiply the source FPS by this value.",
+                                ),
+                            ],
+                        ),
+                        io.DynamicCombo.Option(
+                            "target_fps",
+                            [
+                                io.Float.Input(
+                                    "target_fps",
+                                    default=25.0,
+                                    min=1,
+                                    max=240,
+                                    step=0.001,
+                                    tooltip="Set the output FPS directly.",
+                                ),
+                            ],
+                        ),
+                    ],
                 ),
                 io.Combo.Input("quality", options=["LOW", "MEDIUM", "HIGH"], default="HIGH"),
                 io.Boolean.Input("shot_change_detection", default=True),
@@ -87,21 +111,20 @@ class NvidiaVFGFrameInterpolation(io.ComfyNode):
     def execute(
         cls,
         video: Input.Video,
-        mode: str,
-        multiplier: float,
-        target_fps: float,
+        mode: MultiplierMode | TargetMode,
         quality: str,
         shot_change_detection: bool,
     ) -> io.NodeOutput:
         start = time.perf_counter()
-        if mode == "multiplier" and multiplier == 1:
+        value = mode["multiplier"] if mode["mode"] == "multiplier" else mode["target_fps"]
+        if mode["mode"] == "multiplier" and value == 1:
             return io.NodeOutput(video)
-        if mode == "target_fps" and video.get_frame_rate() == Fraction(str(target_fps)):
+        if mode["mode"] == "target_fps" and video.get_frame_rate() == Fraction(str(value)):
             return io.NodeOutput(video)
 
         components = video.get_components()
         source = components.frame_rate
-        rate = output_rate(source, mode, multiplier, target_fps)
+        rate = output_rate(source, mode["mode"], value)
         if rate == source:
             return io.NodeOutput(video)
 

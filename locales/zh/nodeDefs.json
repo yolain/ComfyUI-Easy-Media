@@ -209,15 +209,19 @@
         "name": "视频"
       },
       "mode": {
-        "name": "模式"
+        "name": "模式",
+        "options": {
+          "multiplier": "按倍率",
+          "target_fps": "指定目标帧率"
+        }
       },
       "multiplier": {
         "name": "倍率",
-        "tooltip": "仅在 multiplier 模式下生效，输出帧率为源帧率乘以该值。"
+        "tooltip": "输出帧率为源帧率乘以该值。"
       },
       "target_fps": {
         "name": "目标帧率",
-        "tooltip": "仅在 target_fps 模式下生效，直接指定输出帧率。"
+        "tooltip": "直接指定输出帧率。"
       },
       "quality": {
         "name": "质量"
