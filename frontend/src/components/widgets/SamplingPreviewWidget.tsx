@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ComfyApp } from '@comfyorg/comfyui-frontend-types'
-import { Eye, EyeOff } from 'lucide-react'
+import { Eye, EyeOff, Play } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   useSamplingPreviewFrames,
@@ -18,6 +18,7 @@ export interface SamplingPreviewPayload {
   prompt_id: string | null
   image: string
   images?: string[]
+  jpeg_crc32?: string
   mime: string
   step: number
   total: number
@@ -47,6 +48,10 @@ function eventTargetsNode(
   const currentNodeId = typeof nodeId === 'function' ? nodeId() : nodeId
   return [payload.display_node_id, payload.node_id]
     .some((candidate) => terminalNodeId(candidate) === String(currentNodeId))
+}
+
+function telaFrameInfo(payload: SamplingPreviewPayload) {
+  return `node=${payload.node_id} step=${payload.step}/${payload.total} jpeg_crc32=${payload.jpeg_crc32 ?? '-'}`
 }
 
 function previewBlob(image: string, mime: string) {
@@ -121,7 +126,11 @@ function SamplingPreviewWidgetInner({
       if (
         activePromptIdRef.current !== null
         && payload.prompt_id !== activePromptIdRef.current
-      ) return
+      ) {
+        if (payload.sampling_pass === 'tela') console.debug('[Tela] ignored stale prompt', telaFrameInfo(payload))
+        return
+      }
+      if (payload.sampling_pass === 'tela') console.debug('[Tela] received', telaFrameInfo(payload))
       setPreview(payload)
     }
     app.api.addCustomEventListener(EXECUTION_START_EVENT, handleExecutionStart)
@@ -143,9 +152,11 @@ function SamplingPreviewWidgetInner({
     onVisibilityChange?.(preview !== null)
   }, [onVisibilityChange, preview])
 
+  // A Tela step carries a single JPEG. Commit its source and label in the same render.
+  const isTela = displayedPreview?.sampling_pass === 'tela'
   const previewData = useMemo(
-    () => displayedPreview ? previewBlob(displayedPreview.image, displayedPreview.mime) : null,
-    [displayedPreview],
+    () => displayedPreview && !isTela ? previewBlob(displayedPreview.image, displayedPreview.mime) : null,
+    [displayedPreview, isTela],
   )
 
   useEffect(() => {
@@ -159,7 +170,7 @@ function SamplingPreviewWidgetInner({
   }, [previewData])
 
   useEffect(() => {
-    const legacyImages = displayedPreview?.images ?? []
+    const legacyImages = isTela ? [] : displayedPreview?.images ?? []
     if (legacyImages.length === 0) {
       setLegacyPreviewUrls([])
       return
@@ -169,7 +180,7 @@ function SamplingPreviewWidgetInner({
     ))
     setLegacyPreviewUrls(nextUrls)
     return () => nextUrls.forEach((url) => URL.revokeObjectURL(url))
-  }, [displayedPreview])
+  }, [displayedPreview, isTela])
 
   const decodedFrames = useSamplingPreviewFrames(
     previewData,
@@ -193,7 +204,16 @@ function SamplingPreviewWidgetInner({
   if (!displayedPreview) return null
   const passLabel = t(`samplingPreview.${displayedPreview.sampling_pass}`)
   // Tela replaces a single still on each update. It has no playback timeline.
-  const isTela = displayedPreview.sampling_pass === 'tela'
+  const telaImage = isTela ? (
+    <img
+      src={`data:image/jpeg;base64,${displayedPreview.image}`}
+      alt={t('samplingPreview.title')}
+      draggable={false}
+      onLoad={() => console.debug('[Tela] loaded', telaFrameInfo(displayedPreview))}
+      onError={() => console.error('[Tela] image load failed', telaFrameInfo(displayedPreview))}
+      className="absolute inset-0 h-full w-full object-contain"
+    />
+  ) : null
   const progress = isTela && displayedPreview.total > 0
     ? displayedPreview.step / displayedPreview.total * 100
     : playbackProgress
@@ -271,7 +291,7 @@ function SamplingPreviewWidgetInner({
             onClick={togglePlayback}
             className="relative min-h-0 flex-1 rounded-none p-0 hover:bg-black"
           >
-            {legacyPreviewUrl ? (
+            {telaImage ?? (legacyPreviewUrl ? (
               <img
                 src={legacyPreviewUrl}
                 alt={t('samplingPreview.title')}
@@ -303,11 +323,14 @@ function SamplingPreviewWidgetInner({
                   className="absolute inset-0 h-full w-full object-contain"
                 />
               </>
-            ) : null}
+            ) : null)}
+            {isTela && !isPlaying && (
+              <Play aria-hidden="true" className="absolute rounded-full bg-background/80 p-2 text-foreground size-10" />
+            )}
           </Button>
         ) : (
           <div className="relative min-h-0 flex-1">
-            {legacyPreviewUrl ? (
+            {telaImage ?? (legacyPreviewUrl ? (
               <img
                 src={legacyPreviewUrl}
                 alt={t('samplingPreview.title')}
@@ -321,7 +344,7 @@ function SamplingPreviewWidgetInner({
                 draggable={false}
                 className="absolute inset-0 h-full w-full object-contain"
               />
-            ) : null}
+            ) : null)}
           </div>
         )
       ) : (

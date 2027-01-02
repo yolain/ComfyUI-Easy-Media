@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import math
 import queue
 import sys
 import threading
+import zlib
 from collections.abc import Callable
 from contextlib import nullcontext
 from copy import copy
@@ -499,9 +501,18 @@ def send_preview(
             "segment_index": int(segment_index),
             "sampling_pass": str(sampling_pass),
         }
+        if sampling_pass == "tela":
+            # A still needs only one JPEG on the wire.
+            del payload["images"]
+            payload["jpeg_crc32"] = f"{zlib.crc32(encoded_frames[0]):08x}"
         # Transport identity is captured on the sampler thread. Reading these
         # mutable server fields here can target a later execution.
         server.send_sync(SAMPLING_PREVIEW_EVENT, payload, client_id)
+        if sampling_pass == "tela":
+            logging.getLogger("easy_media.tela").info(
+                "Tela preview queued node=%s step=%d/%d jpeg_crc32=%s",
+                node_id, payload["step"], total, payload["jpeg_crc32"],
+            )
     except Exception as error:  # Preview transport is optional sampler telemetry.
         print(f"[EasyMedia] Sampling preview unavailable: {error}", flush=True)  # noqa: T201
 

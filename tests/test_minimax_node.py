@@ -8444,6 +8444,7 @@ def test_easy_tela_sdk_owns_video_job(
     monkeypatch, tmp_path, caplog, audio_mode, dual, version, client_id, magi, expect_preview,
 ):
     import base64
+    import zlib
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -8598,7 +8599,10 @@ def test_easy_tela_sdk_owns_video_job(
                     assert data["total"] == (payloads[0]["steps"] if continuous else 8)
                     assert data["sampling_pass"] == "tela"
                     assert data["frame_count"] == 1 and data["fps"] is None
-                    assert Image.open(BytesIO(base64.b64decode(data["image"]))).size == (32, 16)
+                    jpeg = base64.b64decode(data["image"])
+                    assert "images" not in data
+                    assert data["jpeg_crc32"] == f"{zlib.crc32(jpeg):08x}"
+                    assert Image.open(BytesIO(jpeg)).size == (32, 16)
             else:
                 assert "preview" not in payloads[0]
                 assert not events and not any(path.endswith("/preview") for _, path in calls)
