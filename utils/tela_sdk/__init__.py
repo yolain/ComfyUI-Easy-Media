@@ -143,8 +143,9 @@ def render(
             payload["preview"] = True
         interrupt()
         if task.get("family") == "magi":
-            log.info("Tela MAGI-2 size=%s frames=%s fps=%s vram_budget=%s %s",
-                     payload["size"], task["frames"], task["fps"], p.get("vram_budget", "auto"),
+            log.info("Tela MAGI-2 size=%s frames=%s fps=%s steps=%s vram_budget=%s %s",
+                     payload["size"], task["frames"], task["fps"], payload["steps"],
+                     p.get("vram_budget", "auto"),
                      " ".join(o for o in payload["options"] if o.startswith("window-")))
         job_id = client.submit(payload)
         log.info("Tela Project %s segment %s job %s", task["project_node_id"], task["segment_index"], job_id)

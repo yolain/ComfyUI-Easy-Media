@@ -8440,7 +8440,9 @@ def test_tela_upscaler_registration_merges_latest_profile(monkeypatch, tmp_path)
     ("generate", False, "0.6.3", "client-a", True, False),
     ("generate", False, "0.6.4", "client-a", True, True),
 ])
-def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, version, client_id, magi, expect_preview):
+def test_easy_tela_sdk_owns_video_job(
+    monkeypatch, tmp_path, caplog, audio_mode, dual, version, client_id, magi, expect_preview,
+):
     import base64
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
@@ -8463,7 +8465,15 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
                   ("in_progress", 41, 2), ("in_progress", 52, 3), ("in_progress", 52, 3),
                   ("in_progress", 82, 4),
                   ("in_progress", 95, 5), ("completed", 100, None)])
-    previews = iter([2, None, 3, 4, 5])
+    caplog.set_level("INFO", logger="easy_media.tela")
+    continuous = magi and expect_preview
+    if continuous:
+        # The status sequence can lag the PNG header. A duplicate must not
+        # replace the first frame, and subsequent frames must still arrive.
+        polls = iter([("queued", 0, None), ("in_progress", 20, 1), ("in_progress", 37, 1),
+                      ("in_progress", 41, 1), ("in_progress", 52, 1), ("in_progress", 82, 3),
+                      ("in_progress", 95, 4), ("completed", 100, None)])
+    previews = iter([1, 1, 2, 3, 4] if continuous else [2, None, 3, 4, 5])
     png = BytesIO()
     Image.new("RGB", (32, 16), "red").save(png, "PNG")
     client_module = import_module("easy_media.utils.tela_sdk.client")
@@ -8481,9 +8491,11 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             self.send_response(status)
             if seq:
                 self.send_header("Content-Type", "image/png")
-                self.send_header("X-Tela-Preview-Seq", str(seq))
-                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else str(seq))
-                self.send_header("X-Tela-Preview-Steps", "8")
+                # The second step still carries the first sequence number.
+                self.send_header("X-Tela-Preview-Seq", str(1 if continuous and seq == 2 else seq))
+                step = seq - 1 if continuous else seq
+                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else str(step))
+                self.send_header("X-Tela-Preview-Steps", str(payloads[0]["steps"]) if continuous else "8")
             else:
                 self.send_header("Content-Type", "video/mp4" if binary else "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -8498,7 +8510,11 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
                 return
             if self.path == "/v1/videos/vid_test/preview":
                 seq = next(previews)
-                if seq is None:
+                if continuous:
+                    frame = BytesIO()
+                    Image.new("RGB", (32, 16), (50 * seq, 0, 0)).save(frame, "PNG")
+                    self.reply(frame.getvalue(), seq=seq)
+                elif seq is None:
                     self.reply({}, 404)
                 else:
                     self.reply(b"invalid" if seq == 4 else png.getvalue(), seq=seq)
@@ -8563,12 +8579,24 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             if expect_preview:
                 assert payloads[0]["preview"] is True
                 assert calls.count(("GET", "/v1/videos/vid_test/preview")) == 5
-                assert [event[1]["step"] for event in events] == [3, 4, 8]
+                if continuous:
+                    # A delayed sampling PNG at 95% still represents step four.
+                    assert [event[1]["step"] for event in events] == [1, 2, 3, 4]
+                    assert len({event[1]["image"] for event in events}) == 4
+                    step_logs = [msg for msg in caplog.messages if msg.startswith("Tela vid_test preview seq=")]
+                    assert step_logs == [
+                        f"Tela vid_test preview seq={seq} step={step}/{payloads[0]['steps']} progress={pct}%"
+                        for step, (seq, pct) in enumerate([(1, 20), (1, 52), (3, 82), (4, 95)], 1)
+                    ]
+                    assert "Tela vid_test progress=37% preview seq=1 无新预览" in caplog.messages
+                else:
+                    assert [event[1]["step"] for event in events] == [3, 4, 8]
                 for name, data, sid in events:
                     assert name == "easy_media.sampling_preview" and sid == client_id
                     assert data["node_id"] == data["display_node_id"] == "24"
                     assert data["prompt_id"] == "prompt-1" and data["segment_index"] == 0
-                    assert data["total"] == 8 and data["sampling_pass"] == "tela"
+                    assert data["total"] == (payloads[0]["steps"] if continuous else 8)
+                    assert data["sampling_pass"] == "tela"
                     assert data["frame_count"] == 1 and data["fps"] is None
                     assert Image.open(BytesIO(base64.b64decode(data["image"]))).size == (32, 16)
             else:
