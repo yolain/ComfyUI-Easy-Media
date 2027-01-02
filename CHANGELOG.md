@@ -2,6 +2,21 @@
 
 ---
 
+## [1.4.1] - 2027-01-02
+
+### ✨ New Features
+
+- Render MiniMax H3 and MAGI-2 MultiTrack projects with Tela. The loader supports engine management, resumable downloads and live previews.
+- Edit selected segment versions while preserving their timing. H3 also supports joint audio and video decoding.
+- Use NVIDIA VFG to interpolate frames from VIDEO inputs.
+
+### 🐛 Bug Fixes
+
+- Tela now logs a warning and restarts idle, unshared managed processes when weights or engine settings change.
+- Each project now keeps its own demo playlist. Synchronized playback restarts the playlist from the beginning.
+
+---
+
 ## [1.4.0] - 2026-12-13
 
 ### ✨ New Features
