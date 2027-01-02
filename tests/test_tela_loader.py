@@ -358,7 +358,7 @@ def test_installer_verifies_mirror_and_removes_previous_only_after_switch(tela, 
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX mock executable")
-def test_managed_process_roundtrip_without_fastuse(tela, tmp_path, monkeypatch):
+def test_managed_process_roundtrip_without_fastuse(tela, tmp_path, monkeypatch, caplog):
     import socket
     nodes, _, sdk, control = tela
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -407,8 +407,10 @@ HTTPServer(('127.0.0.1', int(listen.split(':')[1])), Handler).serve_forever()
         assert not initial.get("pid")
         info = control.control("start", {"components": components})
         assert info["state"] == "ready" and info["free"] == 512
-        with pytest.raises(sdk.TelaError, match="变更"):
-            control.control("start", {"components": dict(components, video_vae="video.safetensors")})
+        previous_pid = info["pid"]
+        info = control.control("start", {"components": dict(components, video_vae="video.safetensors")})
+        assert info["state"] == "ready" and info["pid"] != previous_pid
+        assert any(record.levelname == "WARNING" and "video_vae" in record.message for record in caplog.records)
         assert control.control("free", {})["free"] == 8192
         initial_endpoint = f"http://127.0.0.1:{port}"
         profile = sdk.service._owned[initial_endpoint].profile

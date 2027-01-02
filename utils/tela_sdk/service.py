@@ -402,8 +402,6 @@ def _managed(
                       if p.get(k) != old.get(k)]
             fields.extend(sorted(k for k in paths.keys() | previous.keys() if paths.get(k) != previous.get(k)))
             detail = ", ".join(fields) or "signature"
-            if "turbo_vae" not in paths or old["id"] != p["id"]:
-                raise TelaError(f"Tela 权重或引擎已变更 ({detail})，请先停止进程再启动")
             _check_files(p, assets)
             with _guard:
                 # The current ensure_ready caller already holds one active_job slot.
@@ -411,7 +409,7 @@ def _managed(
                     raise TelaError(f"Tela 配置已变更 ({detail})，共享或忙碌的进程无法自动重启")
                 _require_idle(Client(old).check())
                 interrupt()
-                log.info("Tela MAGI-2 配置变化 (%s)，重启空闲进程 PID=%s", detail, service.process.pid)
+                log.warning("Tela 权重或引擎已变更 (%s)，重启空闲进程 PID=%s", detail, service.process.pid)
                 _terminate(service.process)
                 _owned.pop(endpoint).lease.close()
         _check_files(p, assets)
