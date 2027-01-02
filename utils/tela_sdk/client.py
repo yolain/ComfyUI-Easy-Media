@@ -15,6 +15,7 @@ from .profiles import api_key
 
 MIN_VERSION = Version("0.5.23")
 PREVIEW_VERSION = Version("0.5.26")
+MAGI_PREVIEW_VERSION = Version("0.6.4")
 MAX_PREVIEW_BYTES = 4 * 1024 * 1024
 PreviewCallback = Callable[[bytes, int, int], None]
 log = logging.getLogger("easy_media.tela")
@@ -65,7 +66,7 @@ class Client:
         self.endpoint = profile["endpoint"]
         self.key = api_key(profile)
         self.timeout = profile["request_timeout_s"]
-        self.supports_preview = False
+        self.server_version: Version | None = None
 
     @contextmanager
     def stream(
@@ -108,8 +109,12 @@ class Client:
         health = self.get("/health", timeout)
         if not supports_version(health.get("version")) or not health.get("ready"):
             raise TelaError(f"{self.endpoint} 需要就绪的 Tela >= {MIN_VERSION} 服务，请检查版本和端口")
-        self.supports_preview = Version(health["version"]) >= PREVIEW_VERSION
+        self.server_version = Version(health["version"])
         return health
+
+    def supports_preview(self, family: str | None) -> bool:
+        minimum = MAGI_PREVIEW_VERSION if family == "magi" else PREVIEW_VERSION
+        return self.server_version is not None and self.server_version >= minimum
 
     def submit(self, payload: dict) -> str:
         try:
@@ -132,7 +137,10 @@ class Client:
             if exc.status != 404:
                 raise
 
-    def _preview(self, job_id: str, sequence: int, progress: int, publish: PreviewCallback) -> int | None:
+    def _preview(
+        self, job_id: str, sequence: int, progress: int, publish: PreviewCallback,
+        previous: tuple[int, int],
+    ) -> tuple[int, int] | None:
         try:
             with self.stream("GET", f"/v1/videos/{job_id}/preview", timeout=1.0) as response:
                 headers = response.headers
@@ -142,16 +150,22 @@ class Client:
                 seq = int(headers.get("X-Tela-Preview-Seq", sequence))
                 step = int(headers.get("X-Tela-Preview-Step", ""))
                 steps = int(headers.get("X-Tela-Preview-Steps", ""))
-                if seq < sequence or steps <= 0 or not 0 <= step <= steps:
+                # Compare raw steps before mapping the zero-based final decode to the last step.
+                identity = (seq, step)
+                if seq < sequence or identity <= previous:
+                    return None
+                if steps <= 0 or not 0 <= step <= steps:
                     raise TelaError("预览序号或步数无效")
                 png = response.read(MAX_PREVIEW_BYTES + 1)
                 if len(png) > MAX_PREVIEW_BYTES:
                     raise TelaError("预览图片过大")
             # v0.5.26's final decode event reuses the zero-initialized step.
-            if progress >= 95 or step == steps:
+            if (progress >= 95 and step == 0) or step == steps:
                 step = steps - 1
+            log.info("Tela %s preview seq=%d step=%d/%d progress=%d%%", job_id, seq, step + 1, steps, progress)
             publish(png, step, steps)
-            return seq
+            log.debug("Tela %s preview callback completed seq=%d", job_id, seq)
+            return identity
         except HTTPError as exc:
             # The frame is discarded as soon as the job finishes.
             if exc.status != 404:
@@ -164,7 +178,10 @@ class Client:
         self, job_id: str, deadline: float, interrupt: Callable[[], None], progress: Callable[[int], None],
         preview: PreviewCallback | None = None,
     ) -> None:
-        last_sequence = 0
+        previous = (0, -1)
+        last_preview_check = -1
+        published = 0
+        highest_reported = 0
         last_progress = -1
         while True:
             interrupt()
@@ -176,6 +193,9 @@ class Client:
                 raise TelaError("轮询任务编号不匹配")
             status = job.get("status")
             if status == "completed":
+                if preview is not None and published <= 1:
+                    log.warning("Tela %s 预览更新 %d 次，服务端最高序号 %d，已处理序号 %d",
+                                job_id, published, highest_reported, previous[0])
                 progress(100)
                 return
             if status not in ("in_progress", "queued"):
@@ -194,13 +214,22 @@ class Client:
             remaining = deadline - time.monotonic()
             if live and job.get("preview_available") is True and remaining > 1 and preview is not None:
                 # The PNG response is authoritative if the status omits the sequence.
-                expected = sequence if type(sequence) is int else last_sequence + 1
-                if expected > last_sequence:
+                if type(sequence) is int:
+                    highest_reported = max(highest_reported, sequence)
+                # Recheck the PNG header if progress advances but status still advertises
+                # the previous frame. Never resend that frame as a new sampling step.
+                last_sequence = previous[0]
+                advertised = sequence if type(sequence) is int else last_sequence
+                if type(sequence) is not int or advertised > last_sequence or current >= last_preview_check + 10:
+                    last_preview_check = current
+                    expected = max(last_sequence, advertised)
                     interrupt()
-                    received = self._preview(job_id, expected, int(value), preview)
+                    received = self._preview(job_id, expected, current, preview, previous)
                     if received is not None:
-                        last_sequence = received
-                        log.debug("Tela %s preview seq=%d", job_id, received)
+                        previous = received
+                        published += 1
+                    elif advertised == last_sequence and type(sequence) is int:
+                        log.info("Tela %s progress=%d%% preview seq=%d 无新预览", job_id, current, advertised)
             # Tela retains only the latest PNG and discards it on completion.
             interval = 0.2 if live else 1.0
             time.sleep(max(0, min(interval, deadline - time.monotonic())))

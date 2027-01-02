@@ -79,6 +79,21 @@ describe('SamplingPreviewWidget', () => {
     expect(onVisibilityChange).toHaveBeenLastCalledWith(true)
   })
 
+  it('updates the Tela JPEG and label together for every step and the final decode', () => {
+    render(<SamplingPreviewWidget app={app} nodeId="42" />)
+    for (const seq of [1, 2, 3, 4, 5, 6, 7]) {
+      const step = Math.min(seq, 6)
+      const image = btoa(`frame-${seq}`)
+      publish({
+        sampling_pass: 'tela', frame_count: 1, fps: null, step, total: 6, image,
+        images: seq <= 3 ? [image] : undefined,
+      })
+      expect(screen.getByText(`Segment 2 · Tela · ${step}/6`)).not.toBeNull()
+      expect(screen.getByAltText('Sampling preview').getAttribute('src')).toBe(`data:image/jpeg;base64,${image}`)
+    }
+    expect(URL.createObjectURL).not.toHaveBeenCalled()
+  })
+
   it('shows the sampling step for Tela stills and resumes with the latest update', () => {
     render(<SamplingPreviewWidget app={app} nodeId="42" />)
     const still = { sampling_pass: 'tela', fps: null, frame_count: 1 }

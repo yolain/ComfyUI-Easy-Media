@@ -8433,13 +8433,18 @@ def test_tela_upscaler_registration_merges_latest_profile(monkeypatch, tmp_path)
     assert json.loads(path.read_text()) == config
 
 
-@pytest.mark.parametrize("audio_mode, dual, version, client_id", [
-    ("generate", False, "0.5.23", "client-a"),
-    ("forced", False, "0.5.26", None),
-    ("generate", True, "0.5.26", "client-a"),
+@pytest.mark.parametrize("audio_mode, dual, version, client_id, magi, expect_preview", [
+    ("generate", False, "0.5.23", "client-a", False, False),
+    ("forced", False, "0.5.26", None, False, False),
+    ("generate", True, "0.5.26", "client-a", False, True),
+    ("generate", False, "0.6.3", "client-a", True, False),
+    ("generate", False, "0.6.4", "client-a", True, True),
 ])
-def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, version, client_id):
+def test_easy_tela_sdk_owns_video_job(
+    monkeypatch, tmp_path, caplog, audio_mode, dual, version, client_id, magi, expect_preview,
+):
     import base64
+    import zlib
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
@@ -8461,7 +8466,15 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
                   ("in_progress", 41, 2), ("in_progress", 52, 3), ("in_progress", 52, 3),
                   ("in_progress", 82, 4),
                   ("in_progress", 95, 5), ("completed", 100, None)])
-    previews = iter([2, None, 3, 4, 5])
+    caplog.set_level("INFO", logger="easy_media.tela")
+    continuous = magi and expect_preview
+    if continuous:
+        # The status sequence can lag the PNG header. A duplicate must not
+        # replace the first frame, and subsequent frames must still arrive.
+        polls = iter([("queued", 0, None), ("in_progress", 20, 1), ("in_progress", 37, 1),
+                      ("in_progress", 41, 1), ("in_progress", 52, 1), ("in_progress", 82, 3),
+                      ("in_progress", 95, 4), ("completed", 100, None)])
+    previews = iter([1, 1, 2, 3, 4] if continuous else [2, None, 3, 4, 5])
     png = BytesIO()
     Image.new("RGB", (32, 16), "red").save(png, "PNG")
     client_module = import_module("easy_media.utils.tela_sdk.client")
@@ -8479,9 +8492,11 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             self.send_response(status)
             if seq:
                 self.send_header("Content-Type", "image/png")
-                self.send_header("X-Tela-Preview-Seq", str(seq))
-                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else str(seq))
-                self.send_header("X-Tela-Preview-Steps", "8")
+                # The second step still carries the first sequence number.
+                self.send_header("X-Tela-Preview-Seq", str(1 if continuous and seq == 2 else seq))
+                step = seq - 1 if continuous else seq
+                self.send_header("X-Tela-Preview-Step", "0" if seq == 5 else str(step))
+                self.send_header("X-Tela-Preview-Steps", str(payloads[0]["steps"]) if continuous else "8")
             else:
                 self.send_header("Content-Type", "video/mp4" if binary else "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -8496,7 +8511,11 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
                 return
             if self.path == "/v1/videos/vid_test/preview":
                 seq = next(previews)
-                if seq is None:
+                if continuous:
+                    frame = BytesIO()
+                    Image.new("RGB", (32, 16), (50 * seq, 0, 0)).save(frame, "PNG")
+                    self.reply(frame.getvalue(), seq=seq)
+                elif seq is None:
                     self.reply({}, 404)
                 else:
                     self.reply(b"invalid" if seq == 4 else png.getvalue(), seq=seq)
@@ -8504,7 +8523,7 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             self.reply({
                 "/readyz": {"ready": True},
                 "/health": {"ready": True, "version": version},
-                "/v1/models": {"data": [{"id": "h3"}]},
+                "/v1/models": {"data": [{"id": "magi-2" if magi else "h3"}]},
                 "/v1/videos/vid_test/content": b"local fixture",
             }[self.path])
 
@@ -8527,9 +8546,17 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            loader = _tela_inputs()["model_loader"][0]
+            inputs = _tela_inputs()
+            loader = inputs["model_loader"][0]
             plan = dict(node="24", index=0, preset="light", turbo=True, mode="single", policy="strict",
                         seed=99717929091005, size=[128, 96], target=[128, 96])
+            if magi:
+                monkeypatch.setattr(project.EasyMultiTrackProject, "hidden", types.SimpleNamespace(unique_id="24"), raising=False)
+                inputs["tracks_info"][0].update(format="Magi", frame_rate=25)
+                loader["engine"]["model_id"] = "magi-2"
+                graph = project.EasyMultiTrackProject.execute(**inputs).expand
+                plan = next(n["inputs"]["plan"] for n in graph.values() if n["class_type"] == "easy telaTask")
+                assert plan["family"] == "magi"
             if dual:
                 loader["engine"]["spectral"] = "on"
                 plan.update(mode="dual", upscaler="up.safetensors", target=[256, 192])
@@ -8550,17 +8577,32 @@ def test_easy_tela_sdk_owns_video_job(monkeypatch, tmp_path, audio_mode, dual, v
             bar = _ProgressBar.instances[-1]
             assert bar.total == 100
             assert [value for value, _ in bar.updates] == [0, 20, 37, 41, 52, 82, 95, 100]
-            if version == "0.5.26" and client_id:
+            if expect_preview:
                 assert payloads[0]["preview"] is True
                 assert calls.count(("GET", "/v1/videos/vid_test/preview")) == 5
-                assert [event[1]["step"] for event in events] == [3, 4, 8]
+                if continuous:
+                    # A delayed sampling PNG at 95% still represents step four.
+                    assert [event[1]["step"] for event in events] == [1, 2, 3, 4]
+                    assert len({event[1]["image"] for event in events}) == 4
+                    step_logs = [msg for msg in caplog.messages if msg.startswith("Tela vid_test preview seq=")]
+                    assert step_logs == [
+                        f"Tela vid_test preview seq={seq} step={step}/{payloads[0]['steps']} progress={pct}%"
+                        for step, (seq, pct) in enumerate([(1, 20), (1, 52), (3, 82), (4, 95)], 1)
+                    ]
+                    assert "Tela vid_test progress=37% preview seq=1 无新预览" in caplog.messages
+                else:
+                    assert [event[1]["step"] for event in events] == [3, 4, 8]
                 for name, data, sid in events:
                     assert name == "easy_media.sampling_preview" and sid == client_id
                     assert data["node_id"] == data["display_node_id"] == "24"
                     assert data["prompt_id"] == "prompt-1" and data["segment_index"] == 0
-                    assert data["total"] == 8 and data["sampling_pass"] == "tela"
+                    assert data["total"] == (payloads[0]["steps"] if continuous else 8)
+                    assert data["sampling_pass"] == "tela"
                     assert data["frame_count"] == 1 and data["fps"] is None
-                    assert Image.open(BytesIO(base64.b64decode(data["image"]))).size == (32, 16)
+                    jpeg = base64.b64decode(data["image"])
+                    assert "images" not in data
+                    assert data["jpeg_crc32"] == f"{zlib.crc32(jpeg):08x}"
+                    assert Image.open(BytesIO(jpeg)).size == (32, 16)
             else:
                 assert "preview" not in payloads[0]
                 assert not events and not any(path.endswith("/preview") for _, path in calls)
@@ -9161,7 +9203,8 @@ def test_tela_context_chain_and_restart(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("fps,duration,frames", [(12.5, 63, 65), (25, 125, 126)])
 @pytest.mark.parametrize("mode,image_count", [("default", 0), ("default", 1), ("ref", 2)])
-def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, image_count):
+@pytest.mark.parametrize("strength,expected_steps", [(0, 8), (1, 6)])
+def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, image_count, strength, expected_steps):
     project = _load_minimax_node(monkeypatch)._project_module
     inputs = _tela_inputs()
     info = inputs["tracks_info"][0]
@@ -9171,7 +9214,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
     segment["content"]["task_mode"] = mode
     loader = inputs["model_loader"][0]
     loader["engine"]["model_id"] = "magi-2-w4a8"
-    loader["engine"]["loras"] = [dict(name="magi2_dmd2_v4_4-6step_WIP_g0120.safetensors", strength=1, mode="branch")]
+    loader["engine"]["loras"] = [dict(name="magi2_dmd2_v4_4-6step_WIP_g0120.safetensors", strength=strength, mode="branch")]
     graph = project.EasyMultiTrackProject.execute(**inputs).expand
     nodes = {node["class_type"]: node["inputs"] for node in graph.values()}
     assert nodes["easy telaArtifact"]["timeline_frames"] == duration
@@ -9181,7 +9224,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
     request = import_module("easy_media.utils.tela_sdk.request")
     payload, _ = request.build_request(loader["engine"], task, refs)
     assert payload["prompt"] == ("figure_1 figure_2" if mode == "ref" else "scene")
-    assert payload["fps"] == fps and payload["frames"] == frames and payload["steps"] == 8
+    assert payload["fps"] == fps and payload["frames"] == frames and payload["steps"] == expected_steps
     assert payload["size"] == "1376x768" and payload["audio"] == "generate"
     assert len(payload.get("refs", [])) == (2 if mode == "ref" else 0)
     assert any(o.startswith("first-frame=data:image/png;base64,") for o in payload["options"]) == (image_count == 1)
@@ -9192,7 +9235,7 @@ def test_magi_tela_project_request(monkeypatch, fps, duration, frames, mode, ima
 
 
 @pytest.mark.parametrize("plan,base,dmd", [
-    ("ultra_light", 8, 6), ("light", 12, 8), ("medium", 16, 10), ("high", 24, 12),
+    ("ultra_light", 6, 4), ("light", 8, 6), ("medium", 16, 8), ("high", 24, 10),
 ])
 def test_magi_sampling_policy(monkeypatch, plan, base, dmd):
     _load_minimax_node(monkeypatch)
